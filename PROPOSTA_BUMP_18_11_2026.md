@@ -341,3 +341,20 @@ Commit `344d4d9`.
 - Push su `dev`; esito CI sotto.
 - CI su `4ffc146`: Docker, Docker SSH client, E2E (netns) verdi. `Workflow lint (actionlint)` rosso: `setup-go@v7` esporta `GOTOOLCHAIN=local` e actionlint v1.7.12 richiede go ≥ 1.25.0 → `go-version: "1.25"`. Job macOS cancellati da GitHub ("not acquired by Runner ... capacity constraints"): infrastruttura, rilanciati.
 - CI su `911f962`: tutti verdi — CI, E2E (netns), Mean Bean CI (macOS inclusi), Mean Bean Deploy, Docker (GHCR); Docker SSH client verde su `4ffc146` (stessi input, non ri-triggerato). Unico rosso al primo tentativo: `T-WEB-CROSS direct webkit` ("webkit committed the wrong path"), flake noto, verde al rerun.
+
+## 10. Ricontrollo 04/12/2026 — fase A
+
+Advisory DB del 04/12: `cargo audit` segnalava RUSTSEC-2026-0620 (`curve25519-dalek 5.0.0`, backend AVX-512: non attivo nei nostri build, nessun `target-feature`/`target-cpu=native`) e RUSTSEC-2026-0592 (`url 2.5.8`, `Url::origin()` su `blob:` annidati: non raggiungibile, `WebTransferBaseUrl::origin` è una stringa precalcolata), più `pin-project-lite 0.2.17` yanked.
+`cargo audit` ignora i path-dep: `crates/russh` verificato a mano (advisory russh tutte patched ≤ 0.65.0).
+
+Eseguito:
+- `cargo update` (49 voci): `curve25519-dalek 5.1.0`, `url 2.5.9`, `pin-project-lite 0.2.19`, `rustls 0.23.48`, `hyper 1.13`, `h2 0.4.21`, `clap 4.6.10`, `sha2 0.11.3`, `blake3 1.8.9`, `tun-rs 2.8.20`, … `cargo audit`: solo `chrono` unmaintained.
+- `rustls 0.23.48` depreca `crypto::ring::default_provider` (nessun PQ). Provider invariato: unico punto `transport::ring_provider()` con `#[allow(deprecated)]` (invariante **T-1**). Passaggio ad aws-lc-rs (X25519MLKEM768) rimandato: tocca il toolchain C su ogni target cross.
+- russh vendored 0.65.2 → **0.65.4** (hardening upstream senza advisory: doppia `CHANNEL_OPEN_CONFIRMATION` rifiutata, `CHANNEL_OPEN_FAILURE` non chiude un canale stabilito, verifica algoritmo host key lato client, `USERAUTH_FAILURE` non sollecitato rifiutato). Patch rigenerate e verificate byte per byte (`crates/russh/HOL_FIX.md`).
+- CI: `setup-go` `go-version` 1.25 → 1.27 (1.25 fuori supporto); actionlint v1.7.12 verde con go 1.27.
+- Web: `@zip.js/zip.js` 2.25.1, `@playwright/test` 1.65.2; `dist/app.js` ricostruito; `npm audit` 0.
+
+Gate: fmt; clippy all-features, vpn, windows-gnu (vpn, in Docker) verdi; build release; test main 1473/0, doc, ssh 50/0, transfer_link 22/0 ×2, web_transfer 41/0, admin UI 125/0, russh in-crate 273/0 (+doc senza `load_public_key`), netns `ssh_gateway_test.sh` 21/0, web unit 228/0 (un fallimento singolo sotto carico durante `npm install`, non riprodotto in 4 run), e2e chromium 67 passati/1 skipped (prima serve `npx playwright install` per i browser 1.65.2); MSRV `cargo +1.89.0 check --all-features --all-targets` verde.
+Preesistente, non toccato: `cargo clippy --no-default-features --all-targets` fallisce (`spray` nei test di `holepunch.rs` non gated su `udp`; la CI non esegue quella combinazione).
+
+Fase B (non eseguita): `nix 0.32`, `windows-sys 0.101`, `rstest 0.29`; pin per digest/versione di `alpine:latest`, `rust:alpine`, `messense/cargo-zigbuild:latest`; clippy su Rust 1.100.1.

@@ -773,9 +773,10 @@ jobs:
       # setup-go v6+ exports GOTOOLCHAIN=local (no automatic toolchain
       # download), and actionlint v1.7.12 requires go >= 1.25.0: the Go
       # version here must satisfy the pinned module's `go` directive.
+      # 1.27 = a supported Go release (1.25 is out of support since 1.27).
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.25"
+          go-version: "1.27"
       - run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
@@ -791,5 +792,5 @@ jobs:
         with:
           tool: cargo-audit
       # No ignores: RUSTSEC-2023-0071 (rsa, Marvin) is fixed by rsa 0.10.0
-      # (vendored russh 0.65.2). Add an --ignore only with a written rationale.
+      # (vendored russh 0.65.4). Add an --ignore only with a written rationale.
       - run: cargo audit

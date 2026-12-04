@@ -8,9 +8,11 @@
 # (toolchain + cargo-chef) is itself identical across builds, so it is cached
 # and `cargo-chef` is compiled at most once per platform (cold cache only).
 # build-base provides the C toolchain needed to compile `ring` (TLS) on musl.
-FROM rust:alpine AS chef
+# Base images are pinned to a Rust minor + distro release (patch updates still
+# flow in); bump them deliberately together with the toolchain.
+FROM rust:1.100-alpine3.24 AS chef
 RUN apk --no-cache add musl-dev build-base \
-    && cargo install cargo-chef --locked
+    && cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /home/rust/src
 
 # ── planner ──────────────────────────────────────────────────────────────────

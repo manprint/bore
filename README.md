@@ -212,7 +212,10 @@ outage or an IP change — see
 Server-side UDP, relay, Docker networking, carrier, and file-descriptor tuning notes are in
 [`docs/server/SERVER_UDP_OPTIMIZATION.md`](docs/server/SERVER_UDP_OPTIMIZATION.md).
 
-**Build from source** (Rust 1.89 or newer, `rust-version` in `Cargo.toml`):
+**Build from source** (Rust 1.89 or newer, `rust-version` in `Cargo.toml`; the Docker builds
+pin their base images — `rust:1.100-alpine3.24` for the server image, `rust:1.100-bookworm`
+for Android, `messense/cargo-zigbuild:0.24.1` for cross builds, `alpine:3.24` /
+`debian:trixie-slim` for client images — and are bumped deliberately):
 
 ```shell
 cargo install --git https://github.com/manprint/bore --locked bore-cli --features vpn,ssh-gateway

@@ -358,3 +358,14 @@ Gate: fmt; clippy all-features, vpn, windows-gnu (vpn, in Docker) verdi; build r
 Preesistente, non toccato: `cargo clippy --no-default-features --all-targets` fallisce (`spray` nei test di `holepunch.rs` non gated su `udp`; la CI non esegue quella combinazione).
 
 Fase B (non eseguita): `nix 0.32`, `windows-sys 0.101`, `rstest 0.29`; pin per digest/versione di `alpine:latest`, `rust:alpine`, `messense/cargo-zigbuild:latest`; clippy su Rust 1.100.1.
+
+## 11. Fase B — 04/12/2026
+
+- `nix` 0.31.4 → **0.32.0** (root e `crates/bore-android-tun`): nessuna modifica al codice; le uniche rotture della 0.32 (`accept`/`accept4` → `OwnedFd`, `vmsplice` unsafe) non sono usate. Restano nel grafo `nix 0.30.1` (`netconfig-rs`/`tun-rs`) e `0.31.4` (`russh-cryptovec`), non controllabili da noi.
+- `windows-sys` 0.61 → **0.101**: nessuna modifica al codice; clippy `x86_64-pc-windows-gnu` (vpn e all-features) verde in Docker.
+- `rstest` 0.28 → **0.29.1** (dev): nessuna modifica.
+- Rust **1.100.1**: `fmt` + clippy all-features e vpn verdi, nessun nuovo lint.
+- Immagini Docker fissate: `Dockerfile` `rust:1.100-alpine3.24` + `cargo-chef 0.1.78`; `Dockerfile.client` `alpine:3.24`; `docker/Dockerfile.android` `rust:1.100-bookworm`; `docker/Dockerfile.cross` `messense/cargo-zigbuild:0.24.1` (= digest di `latest` al 04/12). Policy: Rust minor + release della distro (le patch arrivano comunque), bump deliberato insieme al toolchain. README aggiornato.
+
+Gate: clippy all-features, vpn, `bore-android-tun` su `aarch64-linux-android`, windows-gnu; test main 1473/0, doc, vpn lib 951/0, ssh 50/0, transfer_link no-default 22/0, web_transfer 41/0. `docker buildx build` del `Dockerfile` (binario `--version` ok, `--ssh-gateway` presente) e di `Dockerfile.client` (alpine 3.24.4) verdi. Non costruite in locale: `Dockerfile.android` (NDK) e `Dockerfile.cross` (immagine 1.5 GB); la prima gira nel deploy di release, la seconda solo dai recipe del Justfile.
+Fuori perimetro, da valutare: NDK `r27c` in `Dockerfile.android`; passaggio rustls ad aws-lc-rs (PQ).

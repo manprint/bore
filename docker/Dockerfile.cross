@@ -6,7 +6,7 @@
 #   BIN       — output binary name (bore or bore.exe)
 #   RUSTFLAGS — extra flags (e.g. -C target-cpu=apple-m4)
 
-FROM messense/cargo-zigbuild:latest AS builder
+FROM messense/cargo-zigbuild:0.24.1 AS builder
 ARG TARGET
 ARG RUSTFLAGS=""
 ARG BORE_GIT_BRANCH=unknown

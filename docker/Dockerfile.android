@@ -6,7 +6,7 @@
 #   ANDROID_API  — minimum Android API level (default 24)
 #   NDK_VERSION  — Android NDK release (default r27c)
 
-FROM rust:bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 ARG ANDROID_API=24
 ARG NDK_VERSION=r27c
 

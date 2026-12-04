@@ -1,6 +1,6 @@
 # Vendored `russh` — per-channel head-of-line-blocking fix
 
-This is a copy of **pristine `russh` 0.65.2** (crates.io) plus two local
+This is a copy of **pristine `russh` 0.65.4** (crates.io) plus two local
 deltas (below): a fix for **per-channel head-of-line (HOL) blocking** in the
 SSH session read loop, and a close-wake/abort delta. The security fixes that
 bore used to backport into 0.62.1 (GHSA-3hm4, -5xvq, -cqjc, -g6xm) are native
@@ -65,12 +65,12 @@ Mechanism:
 `bore` only uses the `russh` **server**; the PR's symmetric **client**-side
 changes are carried too, solely so the shared `session.rs` split compiles.
 
-## Files changed vs pristine 0.65.2 (HOL delta)
+## Files changed vs pristine 0.65.4 (HOL delta)
 
 `src/channels/mod.rs`, `src/channels/io/rx.rs`, `src/session.rs`,
 `src/server/session.rs`, `src/server/mod.rs`, `src/server/encrypted.rs`,
 `src/client/mod.rs`, `src/client/encrypted.rs`. Everything else is byte-for-byte
-upstream 0.65.2. A diff against a fresh 0.65.2 checkout isolates the change.
+upstream 0.65.4. A diff against a fresh 0.65.4 checkout isolates the change.
 
 ## Regression coverage
 
@@ -84,7 +84,7 @@ upstream 0.65.2. A diff against a fresh 0.65.2 checkout isolates the change.
 
 ## Re-applying on a `russh` version bump
 
-Both deltas are preserved as diffs against pristine **0.65.2**, applied in
+Both deltas are preserved as diffs against pristine **0.65.4**, applied in
 order, both with `-p1` from inside `crates/russh`:
 
 1. Replace `crates/russh` with the new pristine crate source.
@@ -105,12 +105,19 @@ re-derived and verified to reproduce `crates/russh` byte for byte.
 with zero fuzz on the source hunks; the HOL diff body is unchanged, the
 close-wake diff lost its two test-file hunks (upstream now ships the
 `VerifiedPublicKey<'_>` signatures). Re-derived, verified byte for byte.
+0.65.2 -> 0.65.4 (2026-12-04): upstream hardening (duplicate
+`CHANNEL_OPEN_CONFIRMATION` rejected, `CHANNEL_OPEN_FAILURE` cannot drop an established
+channel, client checks host-key/signature against the negotiated algorithm, unsolicited
+`USERAUTH_FAILURE` rejected, `generic-array` dropped from the MAC). Both diffs apply in
+order with `--fuzz=3`; the HOL diff only lost its `Reply::ChannelOpenFailure` send in
+`client/encrypted.rs` (variant removed upstream). Close-wake diff unchanged.
+Re-derived, verified byte for byte; in-crate tests 273/0, netns `T-SSH-*` 21/0.
 
 ---
 
 ## Second vendored delta (2026-07-06, I-SSH10): close-wake for blocked writers + abortable sessions
 
-Two further deviations from pristine 0.62.1 (carried unchanged onto 0.65.0 and 0.65.2), made for the bore ssh-gateway
+Two further deviations from pristine 0.62.1 (carried unchanged onto 0.65.0, 0.65.2 and 0.65.4), made for the bore ssh-gateway
 resilience fix (wedged-but-TCP-alive clients; see `CLAUDE.md` I-SSH10):
 
 1. **`WindowSizeRef.closed` + `close()` (`src/channels/mod.rs`,

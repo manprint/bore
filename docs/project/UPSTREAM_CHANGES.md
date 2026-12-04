@@ -510,6 +510,8 @@ aarch64-musl, android via NDK).
   cap below 6 and do not drop the vendored guards when merging a russh bump without
   re-checking that the target version has them (0.65.0 does). Rebased onto pristine 0.65.2
   on 2026-11-18 (same two deltas, `ssh-key` `=0.7.0-rc.12`, `rsa` 0.10 closes RUSTSEC-2023-0071).
+  Rebased onto pristine 0.65.4 on 2026-12-04 (upstream channel-open / auth state-machine
+  hardening, no advisory; same two deltas, `ssh-key` still `=0.7.0-rc.12`).
 
 ## Known limitations / candidate next steps
 

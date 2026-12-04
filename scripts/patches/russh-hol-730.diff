@@ -429,7 +429,7 @@
  
 --- a/src/client/encrypted.rs
 +++ b/src/client/encrypted.rs
-@@ -500,15 +500,15 @@
+@@ -522,15 +522,15 @@
                      return Err(crate::Error::Inconsistent.into());
                  };
  
@@ -451,7 +451,7 @@
                  } else {
                      error!("no channel for id {local_id:?}");
                  }
-@@ -536,11 +536,10 @@
+@@ -558,11 +558,10 @@
                  }
                  // Forward the close to the channel before removing it, so that
                  // consumers waiting on `Channel::wait()` receive an explicit
@@ -467,7 +467,7 @@
                  client.channel_close(channel_num, self).await
              }
              Some((&msg::CHANNEL_EOF, mut r)) => {
-@@ -550,9 +549,7 @@
+@@ -572,9 +571,7 @@
                  if !self.common.is_established_channel(channel_num) {
                      return Ok(());
                  }
@@ -478,8 +478,8 @@
                  client.channel_eof(channel_num, self).await
              }
              Some((&msg::CHANNEL_OPEN_FAILURE, mut r)) => {
-@@ -575,11 +572,7 @@
-                     return Ok(());
+@@ -595,75 +592,62 @@
+                     enc.channels.remove(&channel_num);
                  }
  
 -                if let Some(sender) = self.channels.remove(&channel_num) {
@@ -489,9 +489,7 @@
 -                }
 +                self.close_channel(channel_num, ChannelMsg::OpenFailure(reason_code.clone()));
  
-                 let _ = self.sender.send(Reply::ChannelOpenFailure);
- 
-@@ -587,65 +580,56 @@
+                 client
                      .channel_open_failure(channel_num, reason_code, &descr, &language, self)
                      .await
              }
@@ -594,7 +592,7 @@
              }
              Some((&msg::CHANNEL_REQUEST, mut r)) => {
                  let channel_num = map_err!(ChannelId::decode(&mut r))?;
-@@ -659,18 +643,14 @@
+@@ -677,18 +661,14 @@
                          map_err!(u8::decode(&mut r))?; // should be 0.
                          let client_can_do = map_err!(u8::decode(&mut r))? != 0;
                          map_err!(ensure_end(&r))?;
@@ -615,7 +613,7 @@
                          client.exit_status(channel_num, exit_status, self).await
                      }
                      "exit-signal" => {
-@@ -681,16 +661,15 @@
+@@ -699,16 +679,15 @@
                          let error_message = map_err!(String::decode(&mut r))?;
                          let lang_tag = map_err!(String::decode(&mut r))?;
                          map_err!(ensure_end(&r))?;
@@ -641,7 +639,7 @@
                          client
                              .exit_signal(
                                  channel_num,
-@@ -768,11 +747,12 @@
+@@ -786,11 +765,12 @@
                  }
                  if let Some(chan) = self.channels.get(&channel_num) {
                      chan.window_size().grow(amount).await;
@@ -658,7 +656,7 @@
                  client.window_adjusted(channel_num, new_size, self).await
              }
              Some((&msg::GLOBAL_REQUEST, mut r)) => {
-@@ -818,9 +798,7 @@
+@@ -838,9 +818,7 @@
                  if !self.common.is_established_channel(channel_num) {
                      return Ok(());
                  }
@@ -669,7 +667,7 @@
                  client.channel_success(channel_num, self).await
              }
              Some((&msg::CHANNEL_FAILURE, mut r)) => {
-@@ -829,9 +807,7 @@
+@@ -849,9 +827,7 @@
                  if !self.common.is_established_channel(channel_num) {
                      return Ok(());
                  }
@@ -680,7 +678,7 @@
                  client.channel_failure(channel_num, self).await
              }
              Some((&msg::CHANNEL_OPEN, mut r)) => {
-@@ -863,6 +839,7 @@
+@@ -883,6 +859,7 @@
                      channel_params.recipient_maximum_packet_size,
                      channel_params.recipient_window_size,
                      self.common.config.channel_buffer_size,
@@ -718,7 +716,7 @@
      target_window_size: u32,
      pending_reads: Vec<Vec<u8>>,
      pending_len: u32,
-@@ -107,7 +113,11 @@
+@@ -109,7 +115,11 @@
  
  impl Drop for Session {
      fn drop(&mut self) {
@@ -731,7 +729,7 @@
      }
  }
  
-@@ -319,6 +329,8 @@
+@@ -320,6 +330,8 @@
      join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
      channel_buffer_size: usize,
      agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
@@ -740,7 +738,7 @@
  }
  
  impl<H: Handler> Drop for Handle<H> {
-@@ -740,11 +752,12 @@
+@@ -741,11 +753,12 @@
      /// Wait for confirmation that a channel is open
      async fn wait_channel_confirmation(
          &self,
@@ -755,7 +753,7 @@
                  Some(ChannelMsg::Open {
                      id,
                      max_packet_size,
-@@ -759,7 +772,7 @@
+@@ -760,7 +773,7 @@
                              max_packet_size,
                              window_size: window_size_ref,
                          },
@@ -764,7 +762,7 @@
                      });
                  }
                  Some(ChannelMsg::OpenFailure(reason)) => {
-@@ -1235,6 +1248,7 @@
+@@ -1236,6 +1249,7 @@
          );
      }
      let channel_buffer_size = config.channel_buffer_size;
@@ -772,7 +770,7 @@
      let mut session = Session::new(
          config.window_size,
          CommonSession {
-@@ -1255,6 +1269,7 @@
+@@ -1256,6 +1270,7 @@
          },
          session_receiver,
          session_sender,
@@ -780,7 +778,7 @@
      );
      session.begin_rekey()?;
      let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
-@@ -1273,6 +1288,7 @@
+@@ -1274,6 +1289,7 @@
  
      Ok(Handle {
          sender: handle_sender,
@@ -788,7 +786,7 @@
          receiver: handle_receiver,
          join,
          channel_buffer_size,
-@@ -1316,6 +1332,7 @@
+@@ -1317,6 +1333,7 @@
          common: CommonSession<Arc<Config>>,
          receiver: Receiver<Msg>,
          sender: UnboundedSender<Reply>,
@@ -796,7 +794,7 @@
      ) -> Self {
          let (priority_sender, priority_receiver) = unbounded_channel();
          let (inbound_channel_sender, inbound_channel_receiver) = channel(10);
-@@ -1330,6 +1347,8 @@
+@@ -1331,6 +1348,8 @@
              inbound_channel_sender,
              inbound_channel_receiver,
              channels: HashMap::new(),
@@ -805,7 +803,7 @@
              pending_reads: Vec::new(),
              pending_len: 0,
              open_global_requests: VecDeque::new(),
-@@ -1338,6 +1357,26 @@
+@@ -1340,6 +1359,26 @@
          }
      }
  
@@ -832,7 +830,7 @@
      async fn run<H: Handler + Send, R: AsyncRead + AsyncWrite + Unpin + Send>(
          mut self,
          stream: SshRead<R>,
-@@ -1537,6 +1576,19 @@
+@@ -1539,6 +1578,19 @@
                          }
                      }
                  }
@@ -852,15 +850,15 @@
              };
  
              self.flush()?;
-@@ -2191,6 +2243,7 @@
+@@ -2193,6 +2245,7 @@
              },
              receiver,
              reply_sender,
 +            Arc::new(Notify::new()),
          );
+         session.pending_auth_requests = 1;
          (session, sender, reply_receiver)
-     }
-@@ -2498,6 +2551,7 @@
+@@ -2537,6 +2590,7 @@
              },
              receiver,
              reply_sender,
@@ -870,7 +868,7 @@
          let _ = receiver_sender;
 --- a/src/server/encrypted.rs
 +++ b/src/server/encrypted.rs
-@@ -829,10 +829,12 @@
+@@ -900,10 +900,12 @@
          let config = Arc::new(config);
          let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
          let (sender, receiver) = tokio::sync::mpsc::channel(1);
@@ -883,7 +881,7 @@
          };
  
          Session {
-@@ -859,6 +861,8 @@
+@@ -930,6 +932,8 @@
              pending_reads: Vec::new(),
              pending_len: 0,
              channels: std::collections::HashMap::new(),
@@ -892,7 +890,7 @@
              open_global_requests: std::collections::VecDeque::new(),
              kex: SessionKexState::Idle,
          }
-@@ -1453,11 +1457,10 @@
+@@ -1530,11 +1534,10 @@
                  }
                  // Forward the close to the channel before removing it, so that
                  // consumers waiting on `Channel::wait()` receive an explicit
@@ -908,7 +906,7 @@
                  debug!("handler.channel_close {channel_num:?}");
                  handler.channel_close(channel_num, self).await
              }
-@@ -1467,9 +1470,7 @@
+@@ -1544,9 +1547,7 @@
                  if !self.common.is_established_channel(channel_num) {
                      return Ok(());
                  }
@@ -919,7 +917,7 @@
                  debug!("handler.channel_eof {channel_num:?}");
                  handler.channel_eof(channel_num, self).await
              }
-@@ -1487,36 +1488,43 @@
+@@ -1564,36 +1565,43 @@
                  trace!("handler.data {ext:?} {channel_num:?}");
                  let data = map_err!(Bytes::decode(r))?;
                  map_err!(ensure_end(r))?;
@@ -986,7 +984,7 @@
              }
  
              msg::CHANNEL_WINDOW_ADJUST => {
-@@ -1546,11 +1554,12 @@
+@@ -1623,11 +1631,12 @@
                  }
                  if let Some(chan) = self.channels.get(&channel_num) {
                      chan.window_size().grow(amount).await;
@@ -1003,7 +1001,7 @@
                  debug!("handler.window_adjusted {channel_num:?}");
                  handler.window_adjusted(channel_num, new_size, self).await
              }
-@@ -1572,15 +1581,15 @@
+@@ -1652,15 +1661,15 @@
                      return Err(Error::Inconsistent.into());
                  };
  
@@ -1025,7 +1023,7 @@
                  } else {
                      error!("no channel for id {local_id:?}");
                  }
-@@ -1658,24 +1667,23 @@
+@@ -1738,24 +1747,23 @@
                          }
                          map_err!(ensure_end(r))?;
  
@@ -1067,7 +1065,7 @@
  
                          debug!("handler.pty_request {channel_num:?}");
                          #[allow(clippy::indexing_slicing)] // `modes` length checked
-@@ -1699,17 +1707,16 @@
+@@ -1779,17 +1787,16 @@
                          let x11_screen_number = map_err!(u32::decode(r))?;
                          map_err!(ensure_end(r))?;
  
@@ -1095,7 +1093,7 @@
                          debug!("handler.x11_request {channel_num:?}");
                          handler
                              .x11_request(
-@@ -1727,15 +1734,14 @@
+@@ -1807,15 +1814,14 @@
                          let env_value = map_err!(String::decode(r))?;
                          map_err!(ensure_end(r))?;
  
@@ -1119,7 +1117,7 @@
  
                          debug!("handler.env_request {channel_num:?}");
                          handler
-@@ -1744,21 +1750,19 @@
+@@ -1824,21 +1830,19 @@
                      }
                      "shell" => {
                          map_err!(ensure_end(r))?;
@@ -1149,7 +1147,7 @@
                          debug!("handler.agent_request {channel_num:?}");
  
                          let response = handler.agent_request(channel_num, self).await?;
-@@ -1772,14 +1776,13 @@
+@@ -1852,14 +1856,13 @@
                      "exec" => {
                          let req = map_err!(Bytes::decode(r))?;
                          map_err!(ensure_end(r))?;
@@ -1171,7 +1169,7 @@
                          debug!("handler.exec_request {channel_num:?}");
                          handler.exec_request(channel_num, &req, self).await
                      }
-@@ -1787,14 +1790,13 @@
+@@ -1867,14 +1870,13 @@
                          let name = map_err!(String::decode(r))?;
                          map_err!(ensure_end(r))?;
  
@@ -1193,7 +1191,7 @@
                          debug!("handler.subsystem_request {channel_num:?}");
                          handler.subsystem_request(channel_num, &name, self).await
                      }
-@@ -1805,16 +1807,15 @@
+@@ -1885,16 +1887,15 @@
                          let pix_height = map_err!(u32::decode(r))?;
                          map_err!(ensure_end(r))?;
  
@@ -1219,7 +1217,7 @@
  
                          debug!("handler.window_change {channel_num:?}");
                          handler
-@@ -1831,13 +1832,12 @@
+@@ -1911,13 +1912,12 @@
                      "signal" => {
                          let signal = Sig::from_name(&map_err!(String::decode(r))?);
                          map_err!(ensure_end(r))?;
@@ -1238,7 +1236,7 @@
                          debug!("handler.signal {channel_num:?} {signal:?}");
                          handler.signal(channel_num, signal, self).await
                      }
-@@ -1941,12 +1941,7 @@
+@@ -2024,12 +2024,7 @@
                      enc.channels.remove(&channel_num);
                  }
  
@@ -1252,7 +1250,7 @@
  
                  Ok(())
              }
-@@ -2059,6 +2054,7 @@
+@@ -2142,6 +2137,7 @@
              channel_params.recipient_maximum_packet_size,
              channel_params.recipient_window_size,
              self.common.config.channel_buffer_size,
@@ -1456,7 +1454,7 @@
  use ssh_encoding::Encode;
  use tokio::sync::oneshot;
  
-@@ -302,22 +302,42 @@
+@@ -318,22 +318,42 @@
          }
      }
  

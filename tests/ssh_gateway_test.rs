@@ -35,7 +35,6 @@ use tokio::time;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -80,7 +79,7 @@ impl ServerCertVerifier for TestNoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        bore_cli::transport::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -586,12 +585,13 @@ async fn start_unified_tls_vhost_server(
 /// Wrap an already-connected control-port TCP stream in a test TLS client
 /// session offering browser ALPN (`h2`/`http/1.1`).
 async fn control_tls_client(tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .context("failed to configure test TLS protocol versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TestNoVerifier))
-        .with_no_client_auth();
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(bore_cli::transport::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .context("failed to configure test TLS protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestNoVerifier))
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = ServerName::try_from("localhost".to_string())?;

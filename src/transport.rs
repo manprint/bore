@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
@@ -29,6 +29,16 @@ use tokio_rustls::rustls::{
     SignatureScheme,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+/// The rustls `ring` provider, the single construction point for every TLS
+/// and QUIC config. rustls 0.23.48 deprecates `ring::default_provider` only
+/// because ring has no post-quantum key exchange; the provider itself is
+/// unchanged. Switching to aws-lc-rs is a separate decision (C toolchain on
+/// every cross target).
+pub fn ring_provider() -> CryptoProvider {
+    #[allow(deprecated)]
+    ring::default_provider()
+}
 
 use crate::client::connect_with_timeout;
 use crate::shared::{CONTROL_PORT, NETWORK_TIMEOUT};
@@ -252,7 +262,7 @@ fn is_transient_tls_io(error: &io::Error) -> bool {
 }
 
 fn client_config(insecure: bool) -> Result<ClientConfig> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure TLS protocol versions")?;
     let mut config = if insecure {
@@ -280,7 +290,7 @@ fn client_config(insecure: bool) -> Result<ClientConfig> {
 /// not disable hostname verification.  An explicitly supplied empty or
 /// malformed PEM is rejected before any network dial.
 pub(crate) fn client_config_with_extra_roots(ca_pem: Option<&[u8]>) -> Result<ClientTlsConfig> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure TLS protocol versions")?;
     let roots = default_root_store(ca_pem)?;
@@ -324,7 +334,7 @@ pub(crate) fn insecure_tls_connector() -> Result<TlsConnector> {
     if let Some(connector) = CONNECTOR.get() {
         return Ok(connector.clone());
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure backend TLS protocol versions")?
         .dangerous()
@@ -351,7 +361,7 @@ pub fn server_tls_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAccepto
     anyhow::ensure!(!certs.is_empty(), "no certificates found in cert file");
     let key = PrivateKeyDer::from_pem_slice(key_pem).context("failed to parse private key PEM")?;
 
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure TLS protocol versions")?
         .with_no_client_auth()
@@ -403,7 +413,7 @@ impl ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

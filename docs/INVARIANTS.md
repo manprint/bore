@@ -91,6 +91,12 @@ Authoritative detailed invariants (rationale, field measurements, gates, red-che
   acceptor's task was busy with something slow (a DNS lookup, a broker round). Past the
   backlog the substream is dropped (`debug`); an acceptor that is gone clears it. Gate:
   `a_full_accept_queue_does_not_stall_open_substreams`.
+- **Every rustls/QUIC config takes its provider from `transport::ring_provider()` (T-1).**
+  rustls 0.23.48 deprecated `crypto::ring::default_provider` (ring has no post-quantum key
+  exchange); the provider is unchanged. The single `#[allow(deprecated)]` lives in that
+  function — never call `ring::default_provider` directly. ring keeps static/musl and every
+  cross target C-toolchain-light; moving to aws-lc-rs (X25519MLKEM768) is a separate,
+  cross-target-validated decision.
 - **musl builds use mimalloc with purge delay 0, and only through `crates/bore-alloc` (N-3).**
   musl's `malloc` takes one lock for every thread: on the static image that was the single
   largest CPU cost of the relay. The crate is target-gated (`musl` + `x86_64`/`aarch64`);

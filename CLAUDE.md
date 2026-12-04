@@ -80,6 +80,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 
 - **N-1 (1.4.0):** mux transport = `BufStream<ActivityIo<S>>` (`mux::mux_io`), `split_send_size` = `mux_buffer_size()` (256 KiB, `BORE_MUX_BUFFER_SIZE`, clamp 16 KiB–1 MiB = yamux frame limit). Activity counter stays inside the buffer; each side sizes only what it sends (never negotiate).
 - **N-2:** mux `drive` never awaits the acceptor: `PollSender` + local backlog (256) inside the `poll_fn`.
+- **T-1:** TLS/QUIC provider only via `transport::ring_provider()` (single `#[allow(deprecated)]`, rustls ≥0.23.48); never `ring::default_provider` directly. aws-lc-rs/PQ = separate decision.
 - **N-3:** musl x86_64/aarch64 = mimalloc via `crates/bore-alloc` only; `bore_alloc::configure()` first statement of `main` (purge delay 0 through the C shim). Other targets = `System`.
 
 ### Vhost

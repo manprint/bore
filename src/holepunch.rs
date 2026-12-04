@@ -4280,14 +4280,13 @@ fn transport_config(tuning: &UdpDirectTuning) -> quinn::TransportConfig {
 /// the certificate, authenticates the peer).
 #[cfg(feature = "udp")]
 fn client_config(tuning: &UdpDirectTuning) -> Result<ClientConfig> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("failed to configure QUIC TLS")?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(SkipVerify))
-    .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("failed to configure QUIC TLS")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerify))
+            .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -4305,17 +4304,16 @@ fn server_config(tuning: &UdpDirectTuning) -> Result<ServerConfig> {
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("failed to configure QUIC TLS")?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert_der],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(key_der),
-    )
-    .context("invalid QUIC server certificate")?;
+    let mut tls =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::transport::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("failed to configure QUIC TLS")?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert_der],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key_der),
+            )
+            .context("invalid QUIC server certificate")?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
@@ -4363,7 +4361,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerify {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::transport::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

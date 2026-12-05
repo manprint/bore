@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "bore-cli"
-version = "1.4.1-rc.1"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "argon2",

@@ -144,6 +144,8 @@ pub fn ssh_jump(server: &Server) -> Vec<SshJumpView> {
             direct_rx_bytes: entry.direct_rx_bytes.load(Ordering::Relaxed),
             local_host: entry.registration.local_host.clone(),
             local_port: entry.registration.local_port,
+            client_version_status: admin.client_version_status,
+            client_version: admin.client_version,
         });
     }
     views.sort_by(|left, right| left.hostname.cmp(&right.hostname));
@@ -230,6 +232,8 @@ pub fn tunnels(server: &Server) -> Vec<TunnelView> {
                 current_path,
                 transport: e.transport,
                 identity: e.identity,
+                client_version_status: e.client_version_status,
+                client_version: e.client_version,
             }
         })
         .collect()
@@ -268,6 +272,8 @@ pub fn secret(server: &Server) -> Vec<SecretView> {
             relay_rx_bytes: e.relay_rx_bytes,
             transport: e.transport,
             identity: e.identity,
+            client_version_status: e.client_version_status,
+            client_version: e.client_version,
             // P-10's rule, applied to the secret registry (S-1): an entry with
             // exactly ONE possible path must never report "unknown". An entry
             // that did not ask for `--udp` can only be on the relay, so it says
@@ -400,6 +406,11 @@ pub fn vhost(server: &Server) -> Vec<VhostView> {
             tls: server.vhost_has_tls(),
             transport: vhost_entry.transport,
             identity: vhost_entry.identity.clone(),
+            client_version_status: crate::admin::client_version_status(
+                vhost_entry.transport,
+                vhost_entry.client_version.as_deref(),
+            ),
+            client_version: vhost_entry.client_version.clone(),
         });
     }
     views.sort_by(|a, b| a.subdomain.cmp(&b.subdomain));
@@ -451,20 +462,23 @@ pub fn vpn(server: &Server) -> VpnSectionView {
                     let mut peer_list = Vec::new();
                     for (peer_id, slot) in &hub_st.peers {
                         // Find the peer's real address from the admin registry if available.
-                        let peer_addr = vpn_entries
-                            .iter()
-                            .find(|e| {
-                                e.role == Role::VpnConnector
-                                    && e.overlay.as_ref() == Some(&slot.overlay.to_string())
-                            })
-                            .map(|e| e.peer.clone())
-                            .unwrap_or_default();
+                        // The spoke's own admin row carries everything the
+                        // roster shows about the CLIENT (address, version).
+                        let spoke = vpn_entries.iter().find(|e| {
+                            e.role == Role::VpnConnector
+                                && e.overlay.as_ref() == Some(&slot.overlay.to_string())
+                        });
+                        let peer_addr = spoke.map(|e| e.peer.clone()).unwrap_or_default();
 
                         peer_list.push(VpnPeerView {
                             peer_id: *peer_id,
                             overlay: slot.overlay.to_string(),
                             peer: peer_addr,
                             advertised: provider.advertised.iter().map(|n| n.to_string()).collect(),
+                            client_version: spoke.and_then(|e| e.client_version.clone()),
+                            client_version_status: spoke
+                                .map(|e| e.client_version_status)
+                                .unwrap_or(crate::admin::ClientVersionStatus::Unknown),
                         });
                     }
                     peer_list
@@ -508,6 +522,8 @@ pub fn vpn(server: &Server) -> VpnSectionView {
             route_policy: entry.vpn_route_policy.clone(),
             nat_udp_port: entry.vpn_nat_udp_port,
             hub_peers,
+            client_version: entry.client_version.clone(),
+            client_version_status: entry.client_version_status,
         });
     }
 
@@ -986,6 +1002,7 @@ mod tests {
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         };
         let _relay = admin.register(entry(21300, false));
 
@@ -1060,6 +1077,7 @@ mod tests {
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         };
         let find = |views: &Vec<crate::admin_views::SecretView>, id: &str| {
             views
@@ -1429,6 +1447,7 @@ reservations:
                 max_conns: Some(1),
                 transport: Transport::Bore,
                 identity: None,
+                client_version: None,
             },
             Arc::clone(&entry.active),
             Arc::clone(&entry.relay_tx_bytes),
@@ -1632,6 +1651,7 @@ reservations:
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         };
         let provider_entry = crate::admin::NewEntry {
             role: Role::SecretProvider,
@@ -1665,6 +1685,7 @@ reservations:
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         };
         let consumer_entry = crate::admin::NewEntry {
             role: Role::SecretConsumer,
@@ -1698,6 +1719,7 @@ reservations:
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         };
 
         let _h1 = admin.register(public_entry);
@@ -1984,6 +2006,8 @@ reservations:
             relay_rx_bytes: 0,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
+            client_version_status: crate::admin::ClientVersionStatus::Unknown,
             current_path: "relay".into(),
             direct_fallbacks: 0,
             path_reason: None,
@@ -2031,6 +2055,8 @@ reservations:
             tls: true,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
+            client_version_status: crate::admin::ClientVersionStatus::Unknown,
         };
         let json = serde_json::to_value(&view).unwrap();
         assert!(json["request_header_pairs"].is_array());
@@ -2070,6 +2096,8 @@ reservations:
             tls: false,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
+            client_version_status: crate::admin::ClientVersionStatus::Unknown,
         };
         let json = serde_json::to_value(&view).unwrap();
         for key in [

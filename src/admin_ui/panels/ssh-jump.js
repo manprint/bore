@@ -3,7 +3,7 @@
  * intentionally absent from the API backing this panel.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -31,6 +31,7 @@ export default {
                 { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'secondary' }
             ]),
             'Peer': escapeHtml(entry.peer ?? 'N/A'),
+            'Client Version': versionCell(entry),
             'Path': badgeCell([
                 {
                     label: entry.udp_active
@@ -48,7 +49,7 @@ export default {
             _entry: entry
         }));
         const headers = [
-            'Hostname', 'Port', 'Provider', 'Peer', 'Path', 'Carriers',
+            'Hostname', 'Port', 'Provider', 'Peer', 'Client Version', 'Path', 'Carriers',
             'Connections', 'Uptime', 'TX', 'RX', 'Notes'
         ];
         const tbl = table(headers, rows);

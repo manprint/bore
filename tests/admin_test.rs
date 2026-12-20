@@ -536,6 +536,8 @@ fn t_views_serialize_stable() {
 
     // TunnelView (public tunnel).
     let tunnel = TunnelView {
+        client_version: Some("1.5.0 - main - 0123abcd".into()),
+        client_version_status: bore_cli::admin::ClientVersionStatus::Same,
         id: 1,
         peer: "192.0.2.1:54321".into(),
         public_port: Some(5000),
@@ -570,6 +572,8 @@ fn t_views_serialize_stable() {
 
     // SecretView (secret tunnel with secret_id field, which must be exempted).
     let secret = SecretView {
+        client_version: Some("1.5.0 - main - 0123abcd".into()),
+        client_version_status: bore_cli::admin::ClientVersionStatus::Same,
         id: 2,
         role: "SecretProvider".into(),
         peer: "192.0.2.2:54322".into(),
@@ -611,6 +615,8 @@ fn t_views_serialize_stable() {
 
     // VhostView.
     let vhost = VhostView {
+        client_version: Some("1.5.0 - main - 0123abcd".into()),
+        client_version_status: bore_cli::admin::ClientVersionStatus::Same,
         subdomain: "example".into(),
         peer: "192.0.2.3:54323".into(),
         notes: Some("vhost note".into()),
@@ -644,6 +650,8 @@ fn t_views_serialize_stable() {
     // Dedicated jump-host view contains operational state only: no bore secret,
     // password/key material, classic gateway username or target account.
     let jump = SshJumpView {
+        client_version: Some("1.5.0 - main - 0123abcd".into()),
+        client_version_status: bore_cli::admin::ClientVersionStatus::Same,
         id: 4,
         hostname: "vm-01.ssh.example.test".into(),
         ssh_port: 22,
@@ -720,6 +728,8 @@ fn t_views_serialize_stable() {
     #[cfg(feature = "vpn")]
     {
         let vpn_link = VpnLinkView {
+            client_version: Some("1.5.0 - main - 0123abcd".into()),
+            client_version_status: bore_cli::admin::ClientVersionStatus::Same,
             id: 3,
             link_id: "site-a".into(),
             role: "vpnlistener".into(),
@@ -749,6 +759,8 @@ fn t_views_serialize_stable() {
 
         // VpnLinkView with hub_peers (nested VpnPeerView objects).
         let vpn_hub = VpnLinkView {
+            client_version: Some("1.5.0 - main - 0123abcd".into()),
+            client_version_status: bore_cli::admin::ClientVersionStatus::Same,
             id: 4,
             link_id: "hub1".into(),
             role: "vpnlistener".into(),
@@ -773,12 +785,16 @@ fn t_views_serialize_stable() {
             nat_udp_port: None,
             hub_peers: Some(vec![
                 VpnPeerView {
+                    client_version: Some("1.5.0 - main - 0123abcd".into()),
+                    client_version_status: bore_cli::admin::ClientVersionStatus::Same,
                     peer_id: 1,
                     overlay: "10.99.0.2/32".into(),
                     peer: "192.0.2.100:12345".into(),
                     advertised: vec!["192.168.1.0/24".into()],
                 },
                 VpnPeerView {
+                    client_version: Some("1.5.0 - main - 0123abcd".into()),
+                    client_version_status: bore_cli::admin::ClientVersionStatus::Same,
                     peer_id: 2,
                     overlay: "10.99.0.3/32".into(),
                     peer: "192.0.2.101:12346".into(),
@@ -835,6 +851,7 @@ fn t_vpn_panel_groups_and_fields() {
             max_conns: None,
             transport: bore_cli::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         }
     }
 
@@ -1081,6 +1098,114 @@ async fn t_public_tunnel_relay_bytes_nonzero() -> Result<()> {
     assert!(
         rx == Some(11) || rx > Some(0),
         "relay_rx_bytes must be non-zero after traffic, got {rx:?}; body: {body}"
+    );
+
+    Ok(())
+}
+
+/// T-CLIENT-VERSION: every native client role reports its build on
+/// registration and the admin API shows it, with the verdict against the
+/// server's own build. Client and server are the same binary here, so the
+/// verdict is `same` and the string is exactly what `bore --version` prints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_client_version_reported_end_to_end() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    wait_port(CONTROL_PORT, false).await;
+
+    let mut server = Server::new(10000..=65535, None);
+    server.set_admin_token(Some(TOKEN.into()));
+    tokio::spawn(server.listen());
+    wait_port(CONTROL_PORT, true).await;
+
+    let echo = spawn_echo_service().await?;
+    let client = Client::new(
+        "localhost",
+        echo,
+        "localhost",
+        0,
+        None,
+        false,
+        Default::default(),
+        None,
+    )
+    .await?;
+    tokio::spawn(client.listen());
+
+    let provider = Client::new_secret_provider(
+        "localhost",
+        echo,
+        "localhost",
+        "versvc",
+        None,
+        false,
+        false,
+        None,
+        bore_cli::holepunch::GatherOptions::from_flags(false, false),
+        0,
+        0,
+        1024,
+        1,
+        ProviderMeta {
+            notes: None,
+            basic_auth: None,
+            auto_reconnect: false,
+            https_policy: None,
+            backend_tls: false,
+            backend_tls_sni: None,
+        },
+        None,
+    )
+    .await?;
+    tokio::spawn(provider.listen());
+
+    let proxy = Proxy::new(
+        "localhost",
+        "127.0.0.1:0".parse()?,
+        "versvc",
+        None,
+        false,
+        false,
+        None,
+        bore_cli::holepunch::GatherOptions::from_flags(false, false),
+        0,
+        0,
+        1,
+        None,
+        false,
+    )
+    .await?;
+    tokio::spawn(proxy.listen());
+    time::sleep(Duration::from_millis(300)).await;
+
+    let expected = bore_cli::shared::client_version_for_wire();
+    assert!(
+        expected.starts_with(env!("CARGO_PKG_VERSION")),
+        "the wire version leads with the crate version: {expected}"
+    );
+
+    for (endpoint, rows_expected) in [("/admin/api/v1/tunnels", 1), ("/admin/api/v1/secret", 2)] {
+        let s = TcpStream::connect(("127.0.0.1", CONTROL_PORT)).await?;
+        let resp = http_get(s, endpoint, Some(TOKEN)).await?;
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(body)
+            .unwrap_or_else(|e| panic!("{endpoint} is not a JSON array ({e}): {body}"));
+        assert_eq!(rows.len(), rows_expected, "{endpoint}: {body}");
+        for row in &rows {
+            assert_eq!(
+                row["client_version"].as_str(),
+                Some(expected.as_str()),
+                "{endpoint}: {row}"
+            );
+            assert_eq!(row["client_version_status"], "same", "{endpoint}: {row}");
+        }
+    }
+
+    // The legacy flat snapshot carries the same two fields.
+    let s = TcpStream::connect(("127.0.0.1", CONTROL_PORT)).await?;
+    let data = http_get(s, "/admin/status/data", Some(TOKEN)).await?;
+    assert!(
+        data.contains(&format!("\"client_version\":\"{expected}\"")),
+        "legacy snapshot must carry the version: {data}"
     );
 
     Ok(())
@@ -1454,6 +1579,7 @@ fn t_secret_counts_track_registry() {
             max_conns: None,
             transport: bore_cli::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         }
     }
 
@@ -1527,6 +1653,7 @@ fn admin_entry_transport_serialized() {
         max_conns: None,
         transport: bore_cli::admin::Transport::Bore,
         identity: None,
+        client_version: None,
     });
 
     let view = &reg.snapshot()[0];

@@ -16,7 +16,7 @@
  * stayed at zero.
  */
 
-import { table, badge, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell } from '../ui.js';
+import { table, badge, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -59,6 +59,7 @@ export default {
             const row = {
                 'Subdomain': escapeHtml(vhost.subdomain ?? 'N/A'),
                 'Peer': escapeHtml(vhost.peer ?? 'N/A'),
+                'Client Version': versionCell(vhost),
                 'Flags': badgeCell(flagBadges(vhost)),
                 'Connections': escapeHtml(String(vhost.active ?? 0)),
                 'Uptime': escapeHtml(fmtDuration(vhost.uptime_secs)),
@@ -74,7 +75,7 @@ export default {
         });
 
         const tbl = table(
-            ['Subdomain', 'Peer', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Notes', 'Direct Opens', 'Path', 'Headers'],
+            ['Subdomain', 'Peer', 'Client Version', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Notes', 'Direct Opens', 'Path', 'Headers'],
             rows
         );
 

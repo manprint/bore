@@ -15,7 +15,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -1139,6 +1139,7 @@ impl GatewayHandler {
                     max_conns: Some(max_conns),
                     transport: Transport::Ssh,
                     identity: Some(principal.clone()),
+                    client_version: state.client_version(),
                 },
                 Arc::clone(&entry.active),
                 Arc::clone(&entry.relay_tx_bytes),
@@ -1326,6 +1327,7 @@ impl GatewayHandler {
                 gateway_basic_auth,
                 transport: crate::admin::Transport::Ssh,
                 identity: Some(grant.identity.clone()),
+                client_version: state.client_version(),
             });
             match gateway.vhost_registry.entry(label.clone()) {
                 Entry::Occupied(_) => {
@@ -1410,6 +1412,7 @@ impl GatewayHandler {
                 max_conns: None,
                 transport: Transport::Ssh,
                 identity: Some(grant.identity.clone()),
+                client_version: state.client_version(),
             });
 
             // https/force-https are now APPLIED to vhost forwards (I-SSH8 flip):
@@ -1633,6 +1636,7 @@ impl GatewayHandler {
                 max_conns: None,
                 transport: Transport::Ssh,
                 identity: Some(grant.identity.clone()),
+                client_version: state.client_version(),
             });
 
             deliver_inapplicable_warnings(
@@ -1741,6 +1745,7 @@ impl GatewayHandler {
             max_conns: None,
             transport: Transport::Ssh,
             identity: Some(grant.identity.clone()),
+            client_version: self.state.client_version(),
         });
         let active = registration.active();
         let (relay_tx, relay_rx) = registration.relay_bytes();
@@ -1825,6 +1830,11 @@ struct ConnState {
     /// Wakes `serve_connection`'s eviction arm. Paired with `evicted` so a
     /// notify that fires before the waiter registers is never lost.
     evict_notify: tokio::sync::Notify,
+    /// The client's SSH identification string (`SSH-2.0-OpenSSH_9.6`), shown
+    /// as this session's "Client Version" on every admin row it creates. Set
+    /// once from a `Handler` callback (the only place the `Session` is in
+    /// hand); already sanitized. Display-only.
+    client_version: OnceLock<Option<String>>,
 }
 
 /// One SSH session's live admin entry for a secret id it consumes, shared by
@@ -1839,6 +1849,19 @@ struct ConsumerEntry {
 }
 
 impl ConnState {
+    /// Record the client's SSH identification string. First call wins; later
+    /// calls are no-ops (the string cannot change within a connection).
+    fn note_client_version(&self, session: &Session) {
+        self.client_version.get_or_init(|| {
+            crate::admin::sanitize_client_version(&String::from_utf8_lossy(session.remote_sshid()))
+        });
+    }
+
+    /// See [`ConnState::note_client_version`]; `None` until it has run.
+    fn client_version(&self) -> Option<String> {
+        self.client_version.get().cloned().flatten()
+    }
+
     /// Queue a line for delivery the next time (if ever) a session channel
     /// is open. See the `pending_messages` field doc for why this can't
     /// simply write to a channel directly. Prefer [`ConnState::deliver`] from
@@ -1999,6 +2022,16 @@ impl Handler for GatewayHandler {
         Ok(self.gateway.config.banner.clone())
     }
 
+    /// Authentication is the first point where a `Session` is in hand and the
+    /// last before any forward can register an admin row, so the client's
+    /// identification string is captured here. `tcpip_forward` and
+    /// `channel_open_direct_tcpip` repeat the (idempotent) call so the column
+    /// does not depend on russh invoking this hook.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.state.note_client_version(session);
+        Ok(())
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -2072,6 +2105,7 @@ impl Handler for GatewayHandler {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.state.note_client_version(session);
         if self
             .gateway
             .ssh_jump_base_domain
@@ -2321,6 +2355,7 @@ impl Handler for GatewayHandler {
         port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.state.note_client_version(session);
         let grant = self.grant();
         // `jump/` is an explicit namespace. Enforce classic username binding
         // before parsing its alias/port so a legacy-authenticated mismatch gets
@@ -2481,6 +2516,8 @@ impl Handler for GatewayHandler {
             // above) handle for I-SSH10 open-health accounting inside the
             // accept loop.
             let state_weak = Arc::downgrade(&state);
+            // Read before the drop below: the admin row outlives `state` here.
+            let client_version = state.client_version();
             drop(state);
             let tunnel_opts = crate::shared::TunnelOptions {
                 https: params.https,
@@ -2520,6 +2557,7 @@ impl Handler for GatewayHandler {
                 max_conns: Some(effective_max_conns),
                 transport: Transport::Ssh,
                 identity: Some(grant.identity.clone()),
+                client_version,
             });
             let active = registration.active();
             let (relay_tx, relay_rx) = registration.relay_bytes();

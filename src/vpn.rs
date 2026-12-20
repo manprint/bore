@@ -1030,6 +1030,7 @@ async fn run_listen_once(args: VpnListenArgs, progress: LinkProgress) -> Result<
         // Plan 005, D6: this client beats whenever the server accepts it
         // (`VpnReady.ctrl_heartbeat`, and while waiting once heartbeated).
         ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+        client_version: crate::shared::client_version_for_wire(),
     };
     ctrl.send(hello).await?;
 
@@ -2665,6 +2666,7 @@ async fn run_connect_once(args: VpnConnectArgs, progress: LinkProgress) -> Resul
         // Plan 005, D6: this client beats whenever the server accepts it
         // (`VpnReady.ctrl_heartbeat`, and while waiting once heartbeated).
         ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+        client_version: crate::shared::client_version_for_wire(),
     };
     ctrl.send(connect_msg).await?;
 

@@ -727,6 +727,7 @@ async fn admin_registry_reflects_connections() -> Result<()> {
 fn connect_secret(id: &str) -> ClientMessage {
     ClientMessage::ConnectSecret {
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
         id: id.into(),
         notes: None,
         carriers: 0,
@@ -860,6 +861,7 @@ async fn secret_provider_reaped_when_control_wedges() -> Result<()> {
     control
         .send(ClientMessage::HelloSecret {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             id: "svc-prov-reap".into(),
             notes: None,
             basic_auth: false,
@@ -1011,6 +1013,7 @@ async fn secret_consumer_carriers_make_one_admin_entry() -> Result<()> {
 fn connect_secret_carrier(id: &str) -> ClientMessage {
     ClientMessage::ConnectSecret {
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
         id: id.into(),
         notes: None,
         carriers: 0,

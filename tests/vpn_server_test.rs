@@ -96,6 +96,7 @@ fn pool_hello_vpn(id: &str) -> ClientMessage {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     }
 }
 
@@ -114,6 +115,7 @@ fn pool_connect_vpn(id: &str) -> ClientMessage {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     }
 }
 
@@ -567,6 +569,7 @@ async fn vpn_server_overlap_rejected() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -591,6 +594,7 @@ async fn vpn_server_overlap_rejected() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     })
     .await
     .unwrap();
@@ -639,6 +643,7 @@ async fn vpn_server_addr_mode_mismatch_rejected() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     })
     .await
     .unwrap();
@@ -677,6 +682,7 @@ async fn vpn_server_static_inconsistent_pair_rejected() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -705,6 +711,7 @@ async fn vpn_server_static_inconsistent_pair_rejected() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     })
     .await
     .unwrap();
@@ -1028,6 +1035,7 @@ async fn vpn_hub_broker_timeout_honours_the_configured_punch_timeout() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1515,6 +1523,7 @@ async fn vpn_carriers_negotiation() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1536,6 +1545,7 @@ async fn vpn_carriers_negotiation() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1711,6 +1721,7 @@ async fn vpn_server_hub_pairs_multiple_connectors() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1752,6 +1763,7 @@ async fn vpn_server_hub_pairs_multiple_connectors() {
                 route_policy: None,
                 nat_udp_preferred_port: 0,
                 ctrl_heartbeat_ms: 0,
+                client_version: String::new(),
             })
             .await
             .unwrap();
@@ -1828,6 +1840,7 @@ async fn vpn_server_hub_rejects_connector_advertise() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1849,6 +1862,7 @@ async fn vpn_server_hub_rejects_connector_advertise() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1884,6 +1898,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1908,6 +1923,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
                 route_policy: None,
                 nat_udp_preferred_port: 0,
                 ctrl_heartbeat_ms: 0,
+                client_version: String::new(),
             })
             .await
             .unwrap();
@@ -1943,6 +1959,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1978,6 +1995,7 @@ async fn vpn_relay_hub_injects_peer_id_header() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -1999,6 +2017,7 @@ async fn vpn_relay_hub_injects_peer_id_header() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -2032,6 +2051,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -2055,6 +2075,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -2080,6 +2101,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();

@@ -122,6 +122,12 @@ pub struct TunnelView {
     pub transport: crate::admin::Transport,
     /// Identity presented at authentication (SSH) or `None` (native `bore`).
     pub identity: Option<String>,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
 }
 
 /// Secret tunnel entry (role=SecretProvider or SecretConsumer).
@@ -177,6 +183,12 @@ pub struct SecretView {
     pub transport: crate::admin::Transport,
     /// Identity presented by SSH client authentication (SSH only; None for native Bore).
     pub identity: Option<String>,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
     /// Which data path this tunnel's connections actually use: `"direct"`,
     /// `"relay"` or `"unknown"` (S-1).
     ///
@@ -277,6 +289,12 @@ pub struct VhostView {
     pub transport: crate::admin::Transport,
     /// Identity presented by SSH client authentication (SSH only; None for native Bore).
     pub identity: Option<String>,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
 }
 
 /// Sanitized SSH jump-host provider state.
@@ -328,6 +346,12 @@ pub struct SshJumpView {
     pub local_host: String,
     /// Provider-local target port.
     pub local_port: u16,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
 }
 
 /// VPN link (listener or connector).
@@ -382,6 +406,12 @@ pub struct VpnLinkView {
     /// Hub peers (if this is a hub listener).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hub_peers: Option<Vec<VpnPeerView>>,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
 }
 
 /// VPN hub peer (member of a hub listener).
@@ -396,6 +426,12 @@ pub struct VpnPeerView {
     pub peer: String,
     /// Advertised routes (as strings).
     pub advertised: Vec<String>,
+    /// What the client says it is: `bore --version` of a native client, the SSH
+    /// identification string of a gateway client, `None` when not reported (a
+    /// `bore` older than the field). Client-declared, sanitized, display-only.
+    pub client_version: Option<String>,
+    /// How `client_version` compares with this server's build.
+    pub client_version_status: crate::admin::ClientVersionStatus,
 }
 
 /// TLS certificate expiry.
@@ -816,6 +852,8 @@ mod tests {
                 route_policy: None,
                 nat_udp_port: Some(443),
                 hub_peers: None,
+                client_version: None,
+                client_version_status: crate::admin::ClientVersionStatus::Unknown,
             };
             let json = serde_json::to_value(&vpn).unwrap();
             assert_eq!(json["path"], "relay");
@@ -1077,6 +1115,8 @@ mod tests {
             current_path: "direct".into(),
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
+            client_version_status: crate::admin::ClientVersionStatus::Unknown,
         };
         let json = serde_json::to_value(&tunnel).unwrap();
         assert!(json["public_port"].is_number());

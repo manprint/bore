@@ -1452,6 +1452,30 @@ SSH jump hosts have a dedicated **Jump Hosts** panel and token-guarded
 `/admin/api/v1/ssh-jump` endpoint. It reports operational metadata and counters only;
 classic usernames, credential material, the bore secret and private keys are never exposed.
 
+Every row also carries a **Client Version** column — Public, Secret (provider and each
+consumer), Jump Hosts, Vhost, both sides of a VPN link and every spoke of a VPN hub — so a
+fleet that is still on an old build is visible at a glance, without shell access to the
+clients:
+
+| What the column shows | When |
+|---|---|
+| `1.4.2` with `dev · 17b9091c` beneath | a bore client: the version, then the branch and commit it was built from (what `bore --version` prints on that machine) |
+| the same, plus an **older** / **newer** tag | the client's version differs from this server's (SemVer precedence, so `1.5.0-rc.1` is older than `1.5.0`) |
+| the same, plus an **other build** tag | same version as the server, different branch or commit |
+| `OpenSSH_9.6p1` with `SSH-2.0 · Ubuntu-3ubuntu13.5` beneath | a tunnel opened through `--ssh-gateway`: the SSH client's identification string. It is never tagged older/newer — it is not a bore version |
+| `—` *not reported* | a bore client older than this feature (≤ 1.4.2); it still works, it just does not say what it is |
+
+Hover the cell for the full string as reported; the row's detail modal shows it uncut. The
+API exposes the same two fields on every row of `/admin/api/v1/{tunnels,secret,vhost,ssh-jump,vpn}`
+(and on `hub_peers[]`): `client_version` (string or `null`) and `client_version_status`
+(`same` | `different-build` | `older` | `newer` | `ssh` | `unknown`), the verdict computed by
+the server against its own build. Nothing to configure, no new flag: a client reports its
+version on registration, and the two directions of a mixed-version pair keep working (an old
+server ignores the field, an old client is shown as *not reported*).
+
+The value is **declared by the client and is informational only** — it is not authenticated
+and gates nothing. The server keeps printable ASCII only, at most 64 characters.
+
 The Configuration panel — and `GET /admin/api/v1/config` — reports `server_version`, the
 running binary's own build string (`<semver> - <branch> - <sha8>`, exactly what
 `bore --version` prints). Use it to confirm a redeploy actually landed, and to name the

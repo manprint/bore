@@ -47,6 +47,162 @@ pub enum Transport {
     Ssh,
 }
 
+/// Longest client version string the server keeps (characters). A `bore`
+/// version is ~25 characters and an OpenSSH identification string ~45; RFC 4253
+/// caps the latter at 255, which would wreck a table column.
+pub const CLIENT_VERSION_MAX_LEN: usize = 64;
+
+/// Make a client-declared version string safe to store and render: printable
+/// ASCII only, surrounding whitespace trimmed, at most
+/// [`CLIENT_VERSION_MAX_LEN`] characters. `None` when nothing is left — the
+/// "not reported" state of a client that predates the field.
+///
+/// The value comes straight off the wire from a client that has only proven it
+/// knows the shared secret, so it is treated as text an operator will read and
+/// nothing else.
+pub fn sanitize_client_version(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let trimmed: String = cleaned
+        .trim()
+        .chars()
+        .take(CLIENT_VERSION_MAX_LEN)
+        .collect();
+    let trimmed = trimmed.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// How a client's reported version compares with the server's own build.
+///
+/// Computed server-side so every consumer of the admin API (the SPA, `curl`, a
+/// monitoring script) reads the same verdict instead of re-implementing semver
+/// precedence.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientVersionStatus {
+    /// Exactly the server's build (same version, branch and commit).
+    Same,
+    /// Same semantic version, different branch or commit.
+    DifferentBuild,
+    /// An older semantic version than the server.
+    Older,
+    /// A newer semantic version than the server.
+    Newer,
+    /// Not a `bore` client: the string is an SSH identification string, which
+    /// has no ordering against a `bore` version.
+    Ssh,
+    /// Not reported (a `bore` older than the field) or not parseable.
+    Unknown,
+}
+
+/// [`ClientVersionStatus`] of `client` against this server ([`crate::FULL_VERSION`]).
+pub fn client_version_status(transport: Transport, client: Option<&str>) -> ClientVersionStatus {
+    client_version_status_against(crate::FULL_VERSION, transport, client)
+}
+
+/// [`client_version_status`] against an explicit server version (testable).
+pub fn client_version_status_against(
+    server: &str,
+    transport: Transport,
+    client: Option<&str>,
+) -> ClientVersionStatus {
+    let Some(client) = client else {
+        return ClientVersionStatus::Unknown;
+    };
+    if transport == Transport::Ssh {
+        return ClientVersionStatus::Ssh;
+    }
+    if client == server {
+        return ClientVersionStatus::Same;
+    }
+    match (SemVer::parse(client), SemVer::parse(server)) {
+        (Some(c), Some(s)) => match c.cmp(&s) {
+            std::cmp::Ordering::Less => ClientVersionStatus::Older,
+            std::cmp::Ordering::Greater => ClientVersionStatus::Newer,
+            std::cmp::Ordering::Equal => ClientVersionStatus::DifferentBuild,
+        },
+        _ => ClientVersionStatus::Unknown,
+    }
+}
+
+/// The semantic version at the head of a `bore --version` string
+/// (`1.4.2-rc.1 - dev - 17b9091a` → `1.4.2-rc.1`), ordered by SemVer 2.0.0
+/// precedence (§11): numeric core first, a pre-release sorts BEFORE its
+/// release, build metadata is ignored.
+#[derive(Debug, PartialEq, Eq)]
+struct SemVer {
+    core: [u64; 3],
+    pre: Vec<PreId>,
+}
+
+/// One dot-separated pre-release identifier. Derived ordering is the SemVer
+/// one: numeric identifiers sort below alphanumeric ones.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+impl SemVer {
+    fn parse(full: &str) -> Option<Self> {
+        let token = full.split_whitespace().next()?;
+        let token = token.split('+').next()?;
+        let (core, pre) = match token.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (token, None),
+        };
+        let mut parts = core.split('.');
+        let mut next = || parts.next()?.parse::<u64>().ok();
+        let core = [next()?, next()?, next()?];
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => {
+                let ids: Vec<PreId> = pre
+                    .split('.')
+                    .map(|id| match id.parse::<u64>() {
+                        Ok(n) => PreId::Num(n),
+                        Err(_) => PreId::Text(id.to_string()),
+                    })
+                    .collect();
+                if ids
+                    .iter()
+                    .any(|id| matches!(id, PreId::Text(t) if t.is_empty()))
+                {
+                    return None;
+                }
+                ids
+            }
+        };
+        Some(SemVer { core, pre })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core.cmp(&other.core).then_with(|| {
+            // No pre-release outranks any pre-release; otherwise identifier by
+            // identifier, a longer list winning a shared prefix (Vec ordering).
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// [`Entry::secret_path`]: the consumer has not reported yet.
 ///
 /// A REAL state for a secret tunnel, not a placeholder for a missing feature:
@@ -183,6 +339,12 @@ pub struct Entry {
     /// Identity presented at authentication (SSH pubkey comment / fingerprint or
     /// password label). `None` for the native `bore` transport.
     pub identity: Option<String>,
+    /// What the client says it is: the `bore --version` string of a native
+    /// client, or the SSH identification string (`SSH-2.0-OpenSSH_9.6`) of a
+    /// gateway client. `None` when the client did not report one (a `bore`
+    /// older than the field). Display-only and CLIENT-DECLARED: it is stored
+    /// through [`sanitize_client_version`] and must never gate a decision.
+    pub client_version: Option<String>,
 }
 
 /// Descriptive fields used to create an [`Entry`]; the atomics are initialized by
@@ -250,6 +412,10 @@ pub struct NewEntry {
     pub transport: Transport,
     /// See [`Entry::identity`].
     pub identity: Option<String>,
+    /// See [`Entry::client_version`]. Sanitized again by
+    /// [`AdminRegistry::register`], so a caller may pass the wire value through
+    /// [`sanitize_client_version`] or build the `Option` itself.
+    pub client_version: Option<String>,
 }
 
 /// A serializable snapshot of one [`Entry`], produced by [`AdminRegistry::snapshot`].
@@ -337,6 +503,10 @@ pub struct EntryView {
     pub transport: Transport,
     /// See [`Entry::identity`].
     pub identity: Option<String>,
+    /// See [`Entry::client_version`].
+    pub client_version: Option<String>,
+    /// How [`EntryView::client_version`] compares with this server's build.
+    pub client_version_status: ClientVersionStatus,
 }
 
 /// Shared, cloneable handle to the live tunnel registry.
@@ -428,6 +598,10 @@ impl AdminRegistry {
             max_conns: new.max_conns,
             transport: new.transport,
             identity: new.identity,
+            client_version: new
+                .client_version
+                .as_deref()
+                .and_then(sanitize_client_version),
         });
         self.inner.entries.insert(id, Arc::clone(&entry));
         tracing::info!(
@@ -503,6 +677,11 @@ impl AdminRegistry {
                     max_conns: entry.max_conns,
                     transport: entry.transport,
                     identity: entry.identity.clone(),
+                    client_version: entry.client_version.clone(),
+                    client_version_status: client_version_status(
+                        entry.transport,
+                        entry.client_version.as_deref(),
+                    ),
                 }
             })
             .collect();
@@ -662,6 +841,7 @@ mod tests {
             max_conns: None,
             transport: Transport::Bore,
             identity: None,
+            client_version: None,
         }
     }
 
@@ -842,5 +1022,114 @@ mod tests {
         assert_eq!(view.notes.as_deref(), Some("site-a"));
         assert_eq!(view.vpn_advertised, vec!["10.10.0.0/24".to_string()]);
         assert_eq!(view.vpn_nat_udp_port, Some(443));
+    }
+
+    #[test]
+    fn client_version_is_sanitized_at_registration() {
+        let reg = AdminRegistry::default();
+        let mut new = sample(Role::Public);
+        new.client_version = Some("  1.4.2 - dev\n - <b>17b9091a</b>\u{202e}\t ".into());
+        let _h = reg.register(new);
+        assert_eq!(
+            reg.snapshot()[0].client_version.as_deref(),
+            Some("1.4.2 - dev - <b>17b9091a</b>"),
+            "control and non-ASCII characters are dropped, the rest is kept verbatim"
+        );
+
+        let mut blank = sample(Role::Public);
+        blank.client_version = Some(" \u{0} \n".into());
+        let _h2 = reg.register(blank);
+        let view = &reg.snapshot()[1];
+        assert_eq!(
+            view.client_version, None,
+            "nothing printable = not reported"
+        );
+        assert_eq!(view.client_version_status, ClientVersionStatus::Unknown);
+    }
+
+    #[test]
+    fn client_version_is_capped() {
+        let long = "x".repeat(CLIENT_VERSION_MAX_LEN * 4);
+        let kept = sanitize_client_version(&long).unwrap();
+        assert_eq!(kept.chars().count(), CLIENT_VERSION_MAX_LEN);
+        // The cap must not leave a trailing space behind.
+        let spaced = format!("{} tail", "y".repeat(CLIENT_VERSION_MAX_LEN - 1));
+        assert_eq!(
+            sanitize_client_version(&spaced).unwrap(),
+            "y".repeat(CLIENT_VERSION_MAX_LEN - 1)
+        );
+    }
+
+    #[test]
+    fn client_version_status_follows_semver_precedence() {
+        use ClientVersionStatus::*;
+        let server = "1.5.0 - main - aaaaaaaa";
+        let st =
+            |client: &str| client_version_status_against(server, Transport::Bore, Some(client));
+        assert_eq!(st("1.5.0 - main - aaaaaaaa"), Same);
+        assert_eq!(st("1.5.0 - dev - bbbbbbbb"), DifferentBuild);
+        assert_eq!(st("1.4.9 - main - aaaaaaaa"), Older);
+        assert_eq!(st("1.5.1 - main - aaaaaaaa"), Newer);
+        assert_eq!(
+            st("1.10.0 - main - aaaaaaaa"),
+            Newer,
+            "numeric, not lexical"
+        );
+        assert_eq!(st("2.0.0"), Newer, "a bare semver is enough");
+        // A pre-release sorts before its release, and rc.2 < rc.10.
+        assert_eq!(st("1.5.0-rc.1 - dev - cccccccc"), Older);
+        assert_eq!(st("1.5.1-rc.1 - dev - cccccccc"), Newer);
+        assert_eq!(
+            client_version_status_against(
+                "1.5.0-rc.10 - dev - a",
+                Transport::Bore,
+                Some("1.5.0-rc.2 - dev - b")
+            ),
+            Older
+        );
+        assert_eq!(
+            client_version_status_against(
+                "1.5.0-rc.1 - dev - a",
+                Transport::Bore,
+                Some("1.5.0 - main - b")
+            ),
+            Newer
+        );
+        // Build metadata never orders.
+        assert_eq!(st("1.5.0+local - dev - d"), DifferentBuild);
+        // Unparseable or absent: no verdict rather than a wrong one.
+        assert_eq!(st("banana"), Unknown);
+        assert_eq!(st("1.5 - main - a"), Unknown);
+        assert_eq!(st("1.5.0.1 - main - a"), Unknown);
+        assert_eq!(
+            client_version_status_against(server, Transport::Bore, None),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn ssh_identification_string_is_never_ordered() {
+        // Even one that happens to look like a version.
+        for id in ["SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "1.0.0"] {
+            assert_eq!(
+                client_version_status_against("1.5.0 - main - a", Transport::Ssh, Some(id)),
+                ClientVersionStatus::Ssh
+            );
+        }
+        assert_eq!(
+            client_version_status_against("1.5.0 - main - a", Transport::Ssh, None),
+            ClientVersionStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn client_version_status_serializes_kebab_case() {
+        let json = |s| serde_json::to_string(&s).unwrap();
+        assert_eq!(
+            json(ClientVersionStatus::DifferentBuild),
+            "\"different-build\""
+        );
+        assert_eq!(json(ClientVersionStatus::Same), "\"same\"");
+        assert_eq!(json(ClientVersionStatus::Unknown), "\"unknown\"");
     }
 }

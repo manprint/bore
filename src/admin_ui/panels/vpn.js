@@ -5,7 +5,7 @@
  * their peer roster.
  */
 
-import { badge, fmtBytes, fmtDuration, escapeHtml } from '../ui.js';
+import { badge, fmtBytes, fmtDuration, escapeHtml, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -57,6 +57,7 @@ function renderSide(link) {
             | Overlay: ${escapeHtml(link.overlay || 'N/A')}
         </div>
         <div class="vpn-side-body">
+            <div><strong>Client Version:</strong> ${versionCell(link, { inline: true }).outerHTML}</div>
             <div><strong>Advertised:</strong> ${advertised}</div>
             <div><strong>Carriers:</strong> ${escapeHtml(String(link.carriers ?? 1))}</div>
             ${notesHtml}
@@ -93,6 +94,7 @@ function renderHubPeers(peers) {
             <span class="vpn-peer-id">#${escapeHtml(String(peer.peer_id))}</span>
             <span class="vpn-peer-overlay">${escapeHtml(peer.overlay)}</span>
             <span class="vpn-peer-addr">${escapeHtml(peer.peer)}</span>
+            <span class="vpn-peer-version">${versionCell(peer, { inline: true }).outerHTML}</span>
             <span class="vpn-peer-adv">${escapeHtml((peer.advertised || []).join(', ') || 'None')}</span>
         `;
         list.appendChild(row);

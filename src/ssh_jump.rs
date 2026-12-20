@@ -164,6 +164,12 @@ pub struct SshJumpRegistration {
     pub local_host: String,
     /// Provider-local target port; equal to `ssh_port` in v1.
     pub local_port: u16,
+    /// What the provider says it is (`bore --version`, or the SSH
+    /// identification string of a pure-OpenSSH provider), already through
+    /// [`crate::admin::sanitize_client_version`]. Display-only; `None` = not
+    /// reported. Not an argument of [`SshJumpRegistration::new`] because it is
+    /// not validated metadata: the caller sets it after construction.
+    pub client_version: Option<String>,
 }
 
 impl SshJumpRegistration {
@@ -203,6 +209,7 @@ impl SshJumpRegistration {
             auto_reconnect,
             local_host: local_host.to_string(),
             local_port,
+            client_version: None,
         })
     }
 }
@@ -221,11 +228,12 @@ impl TryFrom<&ClientMessage> for SshJumpRegistration {
             local_host,
             local_port,
             ctrl_heartbeat_ms: _,
+            client_version,
         } = message
         else {
             bail!("client message is not an SSH jump registration");
         };
-        Self::new(
+        let mut registration = Self::new(
             alias,
             *ssh_port,
             notes.as_deref(),
@@ -234,7 +242,9 @@ impl TryFrom<&ClientMessage> for SshJumpRegistration {
             *auto_reconnect,
             local_host,
             *local_port,
-        )
+        )?;
+        registration.client_version = crate::admin::sanitize_client_version(client_version);
+        Ok(registration)
     }
 }
 
@@ -553,6 +563,7 @@ pub(crate) async fn serve_native_provider(
             max_conns: Some(max_conns),
             transport: Transport::Bore,
             identity: None,
+            client_version: registration.client_version.clone(),
         },
         Arc::clone(&entry.active),
         Arc::clone(&entry.relay_tx_bytes),

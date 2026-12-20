@@ -2584,6 +2584,7 @@ impl Server {
             }
             Some(ClientMessage::HelloSecret {
                 ctrl_heartbeat_ms,
+                client_version,
                 id,
                 notes,
                 basic_auth,
@@ -2628,6 +2629,7 @@ impl Server {
                         local_port,
                         local_proxy_port: 0,
                         carriers,
+                        client_version,
                     },
                     self.secret_ctrl_timeout,
                     reaper(ctrl_heartbeat_ms),
@@ -2636,6 +2638,7 @@ impl Server {
             }
             Some(ClientMessage::ConnectSecret {
                 ctrl_heartbeat_ms,
+                client_version,
                 id,
                 notes,
                 carriers,
@@ -2677,6 +2680,7 @@ impl Server {
                         local_port: 0,
                         local_proxy_port,
                         carriers,
+                        client_version,
                     },
                     self.secret_ctrl_timeout,
                     carrier,
@@ -2692,6 +2696,7 @@ impl Server {
             }
             Some(ClientMessage::HelloVhost {
                 ctrl_heartbeat_ms,
+                client_version,
                 subdomain,
                 client_id,
                 notes,
@@ -2755,6 +2760,7 @@ impl Server {
                     // request (same reason, same pattern).
                     auto_carriers,
                     reaper(ctrl_heartbeat_ms),
+                    crate::admin::sanitize_client_version(&client_version),
                 )
                 .await
             }
@@ -2912,6 +2918,7 @@ impl Server {
                 route_policy,
                 nat_udp_preferred_port,
                 ctrl_heartbeat_ms,
+                client_version,
             }) => {
                 #[cfg(feature = "vpn")]
                 if self.vpn_enabled {
@@ -2940,6 +2947,7 @@ impl Server {
                         route_policy,
                         nat_udp_preferred_port,
                         reaper(ctrl_heartbeat_ms),
+                        crate::admin::sanitize_client_version(&client_version),
                     )
                     .await;
                 }
@@ -2957,7 +2965,7 @@ impl Server {
                     nat_udp_preferred_port,
                 );
                 #[cfg(not(feature = "vpn"))]
-                let _ = (&advertised, &addr, &notes); // Suppress unused warnings when vpn feature is off
+                let _ = (&advertised, &addr, &notes, &client_version); // Suppress unused warnings when vpn feature is off
                 warn!(%id, "vpn not enabled on this server");
                 let _ = control
                     .send(ServerMessage::VpnError(
@@ -2980,6 +2988,7 @@ impl Server {
                 route_policy,
                 nat_udp_preferred_port,
                 ctrl_heartbeat_ms,
+                client_version,
             }) => {
                 #[cfg(feature = "vpn")]
                 if self.vpn_enabled {
@@ -3011,6 +3020,7 @@ impl Server {
                         route_policy,
                         nat_udp_preferred_port,
                         reaper(ctrl_heartbeat_ms),
+                        crate::admin::sanitize_client_version(&client_version),
                     )
                     .await;
                 }
@@ -3027,7 +3037,7 @@ impl Server {
                     nat_udp_preferred_port,
                 );
                 #[cfg(not(feature = "vpn"))]
-                let _ = (&advertised, &addr, &notes); // Suppress unused warnings when vpn feature is off
+                let _ = (&advertised, &addr, &notes, &client_version); // Suppress unused warnings when vpn feature is off
                 warn!(%id, "vpn not enabled on this server");
                 let _ = control
                     .send(ServerMessage::VpnError(
@@ -3180,6 +3190,7 @@ impl Server {
             max_conns: (opts.max_conns != 0).then_some(opts.max_conns),
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: crate::admin::sanitize_client_version(&opts.client_version),
         });
         let active = registration.active();
         // Per-tunnel relay byte counters (shown on /admin/status#/tunnels). These

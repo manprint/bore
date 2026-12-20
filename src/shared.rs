@@ -362,6 +362,20 @@ pub fn resolve_https_policy(policy: HttpsPolicy, capable: bool) -> (bool, bool, 
     }
 }
 
+/// This build's version as a client puts it on the wire
+/// (`client_version` of [`TunnelOptions`] and of every registering
+/// [`ClientMessage`]): [`crate::FULL_VERSION`], cut to
+/// [`crate::admin::CLIENT_VERSION_MAX_LEN`] characters. The cut is what keeps
+/// the worst-case registration frame independent of the branch name embedded
+/// at build time — it only ever bites a build from a very long branch, and
+/// the server would truncate the value to the same length anyway.
+pub fn client_version_for_wire() -> String {
+    crate::FULL_VERSION
+        .chars()
+        .take(crate::admin::CLIENT_VERSION_MAX_LEN)
+        .collect()
+}
+
 /// Per-tunnel options requested by the client for a public-port tunnel.
 ///
 /// No longer `Copy`: it now carries owned `String`s (basic-auth credentials and a
@@ -434,6 +448,13 @@ pub struct TunnelOptions {
     /// `ClientMessage::HelloVhost::ctrl_heartbeat_ms`.
     #[serde(default)]
     pub ctrl_heartbeat_ms: u32,
+    /// The client's build, as `bore --version` prints it
+    /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+    /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+    /// keeps the wire backward-compatible in both directions: a client that
+    /// predates the field reads as empty, i.e. "not reported".
+    #[serde(default)]
+    pub client_version: String,
     /// The public port this client held before reconnecting, asked for again
     /// when it requests port `0` (plan 005, D7), so a reconnect after an outage
     /// gets the same address back when it is still free. `None` = no
@@ -1462,6 +1483,13 @@ pub enum ClientMessage {
         /// backward-compatible in both directions.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Connect as a consumer of a named secret tunnel; data substreams opened on
@@ -1525,6 +1553,13 @@ pub enum ClientMessage {
         /// backward-compatible in both directions.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Offer this peer's UDP hole-punch candidate addresses to the server, which
@@ -1655,6 +1690,13 @@ pub enum ClientMessage {
         /// backward-compatible in both directions.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Ask the server to issue a fresh vhost-UDP nonce so the provider can
@@ -1717,6 +1759,13 @@ pub enum ClientMessage {
         /// keeps every legacy path byte-identical. `#[serde(default)]`.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Connect as the connector for a VPN link id.
@@ -1763,6 +1812,13 @@ pub enum ClientMessage {
         /// keeps every legacy path byte-identical. `#[serde(default)]`.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Report the active VPN data-plane path (`"relay"` or `"direct"`) for the
@@ -1808,6 +1864,13 @@ pub enum ClientMessage {
         /// backward-compatible in both directions.
         #[serde(default)]
         ctrl_heartbeat_ms: u32,
+        /// The client's build, as `bore --version` prints it
+        /// ([`crate::FULL_VERSION`]). Display-only: the server shows it in the
+        /// admin UI ("Client Version") and never acts on it. `#[serde(default)]`
+        /// keeps the wire backward-compatible in both directions: a client that
+        /// predates the field reads as empty, i.e. "not reported".
+        #[serde(default)]
+        client_version: String,
     },
 
     /// Ask the server for a fresh direct-path nonce for one SSH jump provider.
@@ -2988,6 +3051,7 @@ mod tests {
         // Round-trip a fully-populated ConnectSecret survives.
         let full = ClientMessage::ConnectSecret {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             id: "db".into(),
             notes: Some("n".into()),
             carriers: 4,
@@ -3237,6 +3301,7 @@ mod tests {
         // The new fields survive a full serialize/deserialize round-trip.
         let full = ClientMessage::HelloVhost {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             subdomain: "app".into(),
             client_id: "c".into(),
             notes: None,
@@ -3304,6 +3369,7 @@ mod tests {
         // And the capability survives a round-trip when it IS declared.
         let full = ClientMessage::HelloVhost {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             subdomain: "app".into(),
             client_id: "c".into(),
             notes: None,
@@ -3362,6 +3428,7 @@ mod tests {
         // Round-trip with the new field set survives.
         let full = TunnelOptions {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             preferred_port: None,
             https: true,
             force_https: true,
@@ -3887,6 +3954,7 @@ fn control_frame_summary_includes_test_udp_plan() {
 fn hello_vhost_round_trips_and_fits_frame() {
     let msg = ClientMessage::HelloVhost {
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
         subdomain: "myapp".to_string(),
         client_id: "client-a".to_string(),
         notes: Some("test note".to_string()),
@@ -3975,6 +4043,7 @@ fn serde_roundtrip_vpn_messages() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     };
     let json = serde_json::to_string(&msg).unwrap();
     let back: ClientMessage = serde_json::from_str(&json).unwrap();
@@ -4056,6 +4125,7 @@ fn t_vpnwire_hello_roundtrip_with_flags() {
         route_policy: Some("accept:2 refuse:1".to_string()),
         nat_udp_preferred_port: 8443,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     };
     let json = serde_json::to_string(&msg).unwrap();
     let back: ClientMessage = serde_json::from_str(&json).unwrap();
@@ -4232,6 +4302,7 @@ fn vpn_liveness_fields_default_and_roundtrip() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 2000,
+        client_version: String::new(),
     };
     let back: ClientMessage =
         serde_json::from_str(&serde_json::to_string(&hello).unwrap()).unwrap();
@@ -4271,6 +4342,7 @@ fn hello_vpn_serde_roundtrip_with_and_without_max_clients() {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
     };
     let json = serde_json::to_string(&msg).unwrap();
     let back: ClientMessage = serde_json::from_str(&json).unwrap();
@@ -4294,12 +4366,81 @@ fn t_wire_heartbeat_roundtrip() {
     assert!(matches!(auth, ClientMessage::Authenticate(_)));
 }
 
+/// `client_version` is additive on every registering message: a client that
+/// predates it (the key is simply absent) must decode as "not reported", and
+/// what a current client sends must survive the round trip. The other
+/// direction — a new client talking to an old server — rests on these types
+/// having no `deny_unknown_fields`, which the unknown-key half asserts.
+#[test]
+fn client_version_is_additive_on_every_registering_message() {
+    let current = client_version_for_wire();
+    assert!(current.chars().count() <= crate::admin::CLIENT_VERSION_MAX_LEN);
+    assert!(current.starts_with(env!("CARGO_PKG_VERSION")));
+
+    let messages = [
+        ClientMessage::Hello(
+            0,
+            TunnelOptions {
+                client_version: current.clone(),
+                ..TunnelOptions::default()
+            },
+        ),
+        serde_json::from_value(serde_json::json!({"HelloSecret": {"id": "s", "basic_auth": false, "client_version": current}})).unwrap(),
+        serde_json::from_value(serde_json::json!({"ConnectSecret": {"id": "s", "client_version": current}})).unwrap(),
+        serde_json::from_value(serde_json::json!({"HelloVhost": {"subdomain": "app", "client_id": "c", "basic_auth": false, "client_version": current}})).unwrap(),
+        serde_json::from_value(serde_json::json!({"HelloVpn": {"id": "v", "advertised": [], "addr": "Pool", "client_version": current}})).unwrap(),
+        serde_json::from_value(serde_json::json!({"ConnectVpn": {"id": "v", "advertised": [], "addr": "Pool", "client_version": current}})).unwrap(),
+        serde_json::from_value(serde_json::json!({"HelloSshJump": {
+            "alias": "vm", "ssh_port": 22, "local_host": "127.0.0.1", "local_port": 22,
+            "client_version": current,
+        }})).unwrap(),
+    ];
+
+    /// The `client_version` object inside a serialized message, wherever the
+    /// variant keeps it (`Hello` is a tuple: `[port, options]`).
+    fn fields(value: &mut serde_json::Value) -> &mut serde_json::Map<String, serde_json::Value> {
+        let (_variant, body) = value.as_object_mut().unwrap().iter_mut().next().unwrap();
+        match body {
+            serde_json::Value::Array(items) => items[1].as_object_mut().unwrap(),
+            other => other.as_object_mut().unwrap(),
+        }
+    }
+    fn version_of(message: &ClientMessage) -> String {
+        let mut value = serde_json::to_value(message).unwrap();
+        fields(&mut value)["client_version"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    for message in &messages {
+        let mut value = serde_json::to_value(message).unwrap();
+        assert_eq!(version_of(message), current, "{value}");
+
+        // An old client: no such key.
+        assert!(fields(&mut value).remove("client_version").is_some());
+        let legacy: ClientMessage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            version_of(&legacy),
+            "",
+            "absent key = not reported: {value}"
+        );
+
+        // A future client: a key this build has never heard of is ignored.
+        fields(&mut value).insert("field_from_the_future".into(), serde_json::json!(1));
+        serde_json::from_value::<ClientMessage>(value.clone())
+            .unwrap_or_else(|e| panic!("unknown key must be ignored ({e}): {value}"));
+    }
+}
+
 #[test]
 fn ssh_jump_wire_roundtrip_bounds_and_redaction() {
     let notes = "🦀".repeat(MAX_NOTES_LEN);
     let local_host = "h".repeat(crate::ssh_jump::MAX_LOCAL_HOST_LEN);
     let hello = ClientMessage::HelloSshJump {
         ctrl_heartbeat_ms: 0,
+        // Worst case: `client_version_for_wire` never sends more than this.
+        client_version: "v".repeat(crate::admin::CLIENT_VERSION_MAX_LEN),
         alias: "a".repeat(crate::ssh_jump::MAX_ALIAS_LEN),
         ssh_port: 2222,
         notes: Some(notes.clone()),
@@ -4321,6 +4462,7 @@ fn ssh_jump_wire_roundtrip_bounds_and_redaction() {
     assert_eq!(validated.local_port, 2222);
     let ClientMessage::HelloSshJump {
         ctrl_heartbeat_ms: _,
+        client_version: _,
         alias,
         ssh_port,
         notes: decoded_notes,
@@ -4379,6 +4521,7 @@ fn ssh_jump_unknown_to_legacy_peer_never_falls_back_to_another_mode() {
 
     let hello = ClientMessage::HelloSshJump {
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
         alias: "vm-test-01".to_string(),
         ssh_port: 22,
         notes: None,
@@ -4555,6 +4698,7 @@ fn tunnel_options_default_policy_none() {
 fn hello_vhost_serde_omits_default_policy() {
     let msg = ClientMessage::HelloVhost {
         ctrl_heartbeat_ms: 0,
+        client_version: String::new(),
         subdomain: "test".to_string(),
         client_id: "id".to_string(),
         notes: None,

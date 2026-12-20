@@ -102,6 +102,114 @@ export function flagBadges(e) {
     return b;
 }
 
+/** `SSH-2.0-` — the protocol prefix of an SSH identification string (RFC 4253 §4.2). */
+const SSH_ID_PREFIX = /^SSH-(\d+\.\d+)-/;
+
+/** What each server-computed `client_version_status` means, and how loud it is. */
+const CLIENT_VERSION_STATUS = {
+    'same': { tag: null, hint: 'Same build as this server.' },
+    'different-build': {
+        tag: { label: 'other build', kind: 'default' },
+        hint: 'Same version as this server, built from a different branch or commit.',
+    },
+    'older': { tag: { label: 'older', kind: 'warning' }, hint: 'Older than this server.' },
+    'newer': { tag: { label: 'newer', kind: 'primary' }, hint: 'Newer than this server.' },
+    'unknown': { tag: null, hint: 'Not a version this server can compare; shown as reported.' },
+};
+
+/**
+ * Describe an entry's client version for display. Pure (no DOM), so the rule is
+ * unit-testable and is the SINGLE one behind the "Client Version" column of
+ * every section, the VPN cards and the detail modal.
+ *
+ * The verdict (`older` / `newer` / …) is NOT computed here: the server sends it
+ * as `client_version_status`, so the SPA and any other API consumer agree.
+ *
+ * Returns { state, main, build, tag, title }:
+ *   state  'reported' | 'ssh' | 'unreported'  (drives the CSS modifier)
+ *   main   the prominent part: `1.4.2`, `OpenSSH_9.6p1`, or an em dash
+ *   build  the muted part: `dev · 17b9091a`, `SSH-2.0 · Ubuntu-3`, `not reported`
+ *   tag    { label, kind } | null — only when the build differs from the server's
+ *   title  the full string as reported plus a one-line explanation (tooltip)
+ */
+export function clientVersionInfo(entry) {
+    const raw = typeof entry?.client_version === 'string' ? entry.client_version.trim() : '';
+    if (!raw) {
+        return {
+            state: 'unreported',
+            main: '—',
+            build: 'not reported',
+            tag: null,
+            title: 'This client did not report a version (a bore release older than this column).',
+        };
+    }
+
+    const ssh = raw.match(SSH_ID_PREFIX);
+    if (entry.client_version_status === 'ssh' || ssh) {
+        // "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" → software + optional comment.
+        const rest = ssh ? raw.slice(ssh[0].length) : raw;
+        const space = rest.indexOf(' ');
+        const software = space === -1 ? rest : rest.slice(0, space);
+        const comment = space === -1 ? '' : rest.slice(space + 1).trim();
+        const proto = ssh ? `SSH-${ssh[1]}` : 'SSH';
+        return {
+            state: 'ssh',
+            main: software || raw,
+            build: comment ? `${proto} · ${comment}` : proto,
+            tag: null,
+            title: `${raw}\nSSH client identification string (not a bore version).`,
+        };
+    }
+
+    // "1.4.2 - dev - 17b9091a" → version + build (branch · commit).
+    const parts = raw.split(' - ').map(p => p.trim()).filter(Boolean);
+    const status = CLIENT_VERSION_STATUS[entry.client_version_status] ?? CLIENT_VERSION_STATUS.unknown;
+    return {
+        state: 'reported',
+        main: parts[0] ?? raw,
+        build: parts.slice(1).join(' · '),
+        tag: status.tag,
+        title: `${raw}\n${status.hint}`,
+    };
+}
+
+/**
+ * Render an entry's client version: the version prominent, the build muted
+ * beneath it (`inline: true` puts both on one line, for cards and the modal),
+ * and a tag only when the client is not on the server's build. Everything is
+ * set through `textContent`: the string is client-declared.
+ */
+export function versionCell(entry, { inline = false } = {}) {
+    const info = clientVersionInfo(entry);
+    const cell = document.createElement('span');
+    cell.className = `client-version cv-${info.state}${inline ? ' cv-inline' : ''}`;
+    cell.setAttribute('title', info.title);
+
+    // Flat children in reading order (version, build, tag); the stacked layout
+    // of a table cell is CSS grid placement, not DOM nesting.
+    const main = document.createElement('span');
+    main.className = 'cv-main';
+    main.textContent = info.main;
+    cell.appendChild(main);
+
+    if (info.build) {
+        cell.appendChild(document.createTextNode(' '));
+        const build = document.createElement('span');
+        build.className = 'cv-build';
+        build.textContent = info.build;
+        cell.appendChild(build);
+    }
+
+    if (info.tag) {
+        cell.appendChild(document.createTextNode(' '));
+        const tag = document.createElement('span');
+        tag.className = `badge badge-${info.tag.kind} cv-tag`;
+        tag.textContent = info.tag.label;
+        cell.appendChild(tag);
+    }
+    return cell;
+}
+
 /**
  * Render an array of badge specs ({label, kind}) into a single span of
  * space-separated badges (used for the "Flags" column in every section).

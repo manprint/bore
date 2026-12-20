@@ -11,7 +11,7 @@
  * therefore reads `unknown` by construction; read the consumer row.
  */
 
-import { badge, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell } from '../ui.js';
+import { badge, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -137,7 +137,7 @@ function renderEntryTable(entries) {
 
     const thead = document.createElement('thead');
     const headerRow = document.createElement('tr');
-    ['Peer', 'Local', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Path', 'Notes'].forEach(h => {
+    ['Peer', 'Client Version', 'Local', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Path', 'Notes'].forEach(h => {
         const th = document.createElement('th');
         th.textContent = escapeHtml(h);
         headerRow.appendChild(th);
@@ -154,6 +154,11 @@ function renderEntryTable(entries) {
         const peerCell = document.createElement('td');
         peerCell.textContent = escapeHtml(entry.peer ?? 'N/A');
         tr.appendChild(peerCell);
+
+        // Client Version (same cell as every other section: `versionCell`)
+        const versionTd = document.createElement('td');
+        versionTd.appendChild(versionCell(entry));
+        tr.appendChild(versionTd);
 
         // Local (provider: local_host:local_port, consumer: local_proxy_port)
         const localCell = document.createElement('td');

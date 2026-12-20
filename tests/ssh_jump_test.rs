@@ -1079,6 +1079,7 @@ async fn declared_silent_native_provider_is_transport_reaped() -> Result<()> {
     control
         .send(ClientMessage::HelloSshJump {
             ctrl_heartbeat_ms: 200,
+            client_version: String::new(),
             alias: "gone-vm".to_string(),
             ssh_port: 2222,
             notes: None,
@@ -1142,6 +1143,7 @@ async fn silent_native_provider_is_reaped_and_alias_can_be_reclaimed() -> Result
     control
         .send(ClientMessage::HelloSshJump {
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
             alias: "silent-vm".to_string(),
             ssh_port: 2222,
             notes: Some("silent raw provider".to_string()),

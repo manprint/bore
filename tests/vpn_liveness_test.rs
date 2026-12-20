@@ -168,6 +168,7 @@ fn hello(id: &str, max_clients: u16, ctrl_heartbeat_ms: u32) -> ClientMessage {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms,
+        client_version: String::new(),
     }
 }
 
@@ -186,6 +187,7 @@ fn connect(id: &str, ctrl_heartbeat_ms: u32) -> ClientMessage {
         route_policy: None,
         nat_udp_preferred_port: 0,
         ctrl_heartbeat_ms,
+        client_version: String::new(),
     }
 }
 

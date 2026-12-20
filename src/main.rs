@@ -2303,6 +2303,8 @@ async fn dispatch(command: Command) -> Result<()> {
                         // so the CLI does not get a say (DEC-VE2).
                         ctrl_heartbeat: false,
                         ctrl_heartbeat_ms: 0,
+                        // Filled by `Client::new`, like the heartbeat fields.
+                        client_version: String::new(),
                         // Filled per attempt by the connect closure (D7).
                         preferred_port: None,
                     };

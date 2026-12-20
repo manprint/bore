@@ -45,5 +45,5 @@ test('T-JH-UI: panel renders operational fields and escapes untrusted text', asy
     assert.ok(!hostname.includes('<script>'), 'hostname escaped');
     assert.equal(notes.innerHTML, '', 'notes never parsed as HTML');
     assert.equal(notes.textContent, SAMPLE[0].notes, 'notes rendered through textContent');
-    assert.equal(row.children[4].children[0].children[0].textContent, 'Relay fallback');
+    assert.equal(row.children[5].children[0].children[0].textContent, 'Relay fallback');
 });

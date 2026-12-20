@@ -622,6 +622,7 @@ pub async fn serve_vpn_listener(
     route_policy: Option<String>,
     nat_udp_preferred_port: u16,
     transport: Option<crate::liveness::TransportReaper>,
+    client_version: Option<String>,
 ) -> Result<()> {
     // Plan 005, D6: a listener that declared a heartbeat is heartbeated while
     // it waits, may beat back, and is reaped on transport silence. `None` is
@@ -814,6 +815,7 @@ pub async fn serve_vpn_listener(
         max_conns: None,
         transport: crate::admin::Transport::Bore,
         identity: None,
+        client_version: client_version.clone(),
     });
 
     info!(%id, "vpn listener registered, waiting for connector");
@@ -1170,6 +1172,7 @@ pub async fn serve_vpn_connector(
     route_policy: Option<String>,
     nat_udp_preferred_port: u16,
     transport: Option<crate::liveness::TransportReaper>,
+    client_version: Option<String>,
 ) -> Result<()> {
     info!(%id, "vpn connector connecting");
     // Plan 005, D6: a connector that declared a heartbeat may beat and is
@@ -1344,6 +1347,7 @@ pub async fn serve_vpn_connector(
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: client_version.clone(),
         });
         admin_reg.set_overlay(format!("{}/32", peer_slot.overlay));
 
@@ -1779,6 +1783,7 @@ pub async fn serve_vpn_connector(
         max_conns: None,
         transport: crate::admin::Transport::Bore,
         identity: None,
+        client_version: client_version.clone(),
     });
     admin_reg.set_overlay(format!("{connector_overlay}/30"));
 

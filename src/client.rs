@@ -464,6 +464,8 @@ impl Client {
         // ...and its interval, which is what lets a current server free the
         // port quickly once this connection dies (plan 005, D3).
         options.ctrl_heartbeat_ms = crate::liveness::ctrl_heartbeat_declared_ms();
+        // Display-only: the admin UI's "Client Version" column.
+        options.client_version = crate::shared::client_version_for_wire();
         control.send(ClientMessage::Hello(port, options)).await?;
         if let Some(secret) = secret {
             Authenticator::new(secret)
@@ -656,6 +658,7 @@ impl Client {
                 // This provider beats (`sends_ctrl_heartbeat: true` below), so
                 // the server may transport-reap it (plan 005, D3).
                 ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+                client_version: crate::shared::client_version_for_wire(),
             })
             .await?;
         if let Some(secret) = secret {
@@ -985,6 +988,7 @@ impl Client {
                 auto_carriers: carriers == 0,
                 // Same lockstep as `ctrl_heartbeat` (plan 005, D3).
                 ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+                client_version: crate::shared::client_version_for_wire(),
             })
             .await?;
 
@@ -1273,6 +1277,7 @@ impl Client {
                 // This provider beats (`sends_ctrl_heartbeat: true` below), so
                 // the server may transport-reap it (plan 005, D3).
                 ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+                client_version: crate::shared::client_version_for_wire(),
             })
             .await?;
         if let Some(secret) = secret {

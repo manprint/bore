@@ -15,10 +15,11 @@
  *   - Booleans → badge('Yes'/'No')
  *   - Arrays → joined with ', '
  *   - null/undefined → '—'
+ *   - `client_version` (+ `client_version_status`) → one "Client Version" row
  *   - Other → escaped string
  */
 
-import { fmtBytes, fmtDuration, badge, escapeHtml } from './ui.js';
+import { fmtBytes, fmtDuration, badge, escapeHtml, versionCell } from './ui.js';
 
 let _currentOverlay = null;
 
@@ -127,9 +128,24 @@ export function openModal(title, rows) {
  */
 export function detailRows(obj) {
     const rows = [];
+    let versionRow = null;
+    let versionAt = 0;
+    let peerAt = -1;
     for (const [key, value] of Object.entries(obj)) {
         // Skip internal metadata fields (those starting with _)
         if (key.startsWith('_')) continue;
+
+        if (key === 'peer') peerAt = rows.length;
+
+        // The client version renders exactly as in the tables (one rule, see
+        // `clientVersionInfo`), with its verdict folded in — so the raw
+        // `client_version_status` key gets no row of its own.
+        if (key === 'client_version_status') continue;
+        if (key === 'client_version') {
+            versionRow = { label: 'Client Version', value: versionCell(obj, { inline: true }) };
+            versionAt = rows.length;
+            continue;
+        }
 
         let label = key
             .replace(/_/g, ' ')
@@ -157,6 +173,12 @@ export function detailRows(obj) {
         }
 
         rows.push({ label, value: formatted });
+    }
+    // Who the client is and what it runs belong together: the version row
+    // goes right under "Peer" (wherever the API happens to put the key), or
+    // stays in key order when the object has no peer.
+    if (versionRow) {
+        rows.splice(peerAt >= 0 ? peerAt + 1 : versionAt, 0, versionRow);
     }
     return rows;
 }

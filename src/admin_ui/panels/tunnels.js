@@ -2,7 +2,7 @@
  * Tunnels panel: public tunnels table.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, badge } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, badge, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -49,6 +49,7 @@ export default {
             const row = {
                 'Port': escapeHtml(String(tunnel.public_port ?? 'N/A')),
                 'Peer': escapeHtml(tunnel.peer ?? 'N/A'),
+                'Client Version': versionCell(tunnel),
                 'Flags': badgeCell(flagBadges(tunnel)),
                 'Path': badge(pathLabel, pathKind),
                 'Connections': escapeHtml(String(tunnel.active ?? 0)),
@@ -62,7 +63,7 @@ export default {
         });
 
         const tbl = table(
-            ['Port', 'Peer', 'Flags', 'Path', 'Connections', 'Uptime', 'TX', 'RX', 'Notes'],
+            ['Port', 'Peer', 'Client Version', 'Flags', 'Path', 'Connections', 'Uptime', 'TX', 'RX', 'Notes'],
             rows
         );
 

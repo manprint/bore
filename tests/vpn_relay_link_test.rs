@@ -144,6 +144,7 @@ async fn vpn_relay_link_bulk_bidirectional_no_wedge() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -167,6 +168,7 @@ async fn vpn_relay_link_bulk_bidirectional_no_wedge() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -268,6 +270,7 @@ async fn pair_multi(
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -290,6 +293,7 @@ async fn pair_multi(
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -383,6 +387,7 @@ async fn vpn_relay_multi_carrier_one_stream_dies() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();
@@ -404,6 +409,7 @@ async fn vpn_relay_multi_carrier_one_stream_dies() {
             route_policy: None,
             nat_udp_preferred_port: 0,
             ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
         })
         .await
         .unwrap();

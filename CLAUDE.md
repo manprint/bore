@@ -54,6 +54,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - **P-11:** `udp_direct_slots()` = CONFIGURED total; the gauge is `udp_direct_slots_available` on metrics. FE uses a null check, never truthiness.
 - **P-10:** public `current_path` = `relay` when no direct entry and no `--udp`; `unknown` only for a `--udp` tunnel with no connection yet.
 - **P-12:** `fdlimit::reconcile_fd_limit(max_conns)` before the first bind; soft → `max_conns + 256`; silent when sufficient. `rlim_t` width varies by target — convert only at the boundary (`widen`/`narrow`, saturating).
+- **A-1 `client_version`:** display-only, client-declared, never gates/authorizes anything. Sent via `shared::client_version_for_wire()` (≤64 chars) on every registering message, none on carriers; stored only through `admin::sanitize_client_version` (in `Registry::register`). Verdict (`client_version_status`) computed by the SERVER; SSH rows hold the SSH id string, never ordered. UI: single renderer `versionCell` (`ui.js`), `textContent` only.
 - **W-1:** additive `#[serde(default)]` is NOT safe across a party that re-serializes typed structs (server forwarding `UdpTestPeerSummary`). Diagnostics never blame the peer alone.
 
 ### Secret tunnels / NAT traversal

@@ -8,12 +8,54 @@ Public, Secret and Vhost share a unified column layout and logic. The "Tunnels" 
 
 | Section  | Columns |
 |----------|---------|
-| **Tunnels** | Port \| Peer \| Flags \| Connections \| Uptime \| TX \| RX \| Notes (modal also: Local target, Max-conns) |
-| **Secret** | **Grouped by `secret_id` into cards** (mirrors VPN). Each card has a Provider block and a Consumer block; rows: Peer \| Local \| Flags \| Connections \| Uptime \| TX \| RX \| Notes |
-| **SSH Jump** | Hostname \| Port \| Provider \| Peer \| Path \| Connections \| Carriers \| Uptime \| Relay TX \| Relay RX \| Notes (modal: local target, limits, direct counters) |
-| **Vhost** | Subdomain \| Peer \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Direct Opens \| Headers (modal also: Local target) |
+| **Tunnels** | Port \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes (modal also: Local target, Max-conns) |
+| **Secret** | **Grouped by `secret_id` into cards** (mirrors VPN). Each card has a Provider block and a Consumer block; rows: Peer \| Client Version \| Local \| Flags \| Connections \| Uptime \| TX \| RX \| Notes |
+| **SSH Jump** | Hostname \| Port \| Provider \| Peer \| Client Version \| Path \| Connections \| Carriers \| Uptime \| Relay TX \| Relay RX \| Notes (modal: local target, limits, direct counters) |
+| **Vhost** | Subdomain \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Direct Opens \| Headers (modal also: Local target) |
 
 Every row is clickable and opens a detail modal listing all fields—a catch-all for vhost-only data (direct_pool, request/response header pairs) and any field without a dedicated column.
+
+### Client Version column
+
+Every section shows which build each client runs, next to the peer it describes. The VPN
+cards carry it as a `Client Version:` line on each side and as a column of the hub peer
+roster; the detail modal folds it into one row placed right under `Peer`.
+
+**Data.** Two fields on every row view (`TunnelView`, `SecretView`, `VhostView`,
+`SshJumpView`, `VpnLinkView`, `VpnPeerView`):
+
+| Field | Value |
+|---|---|
+| `client_version` | `string \| null`. A bore client sends `FULL_VERSION` (`<semver> - <branch> - <sha8>`) in its registering message (`TunnelOptions`, `HelloSecret`, `ConnectSecret`, `HelloVhost`, `HelloSshJump`, `HelloVpn`, `ConnectVpn`); an SSH-gateway row carries the client's SSH identification string (`Session::remote_sshid()`). `null` = not reported (a client that predates the field). |
+| `client_version_status` | `same` \| `different-build` \| `older` \| `newer` \| `ssh` \| `unknown` — computed by the SERVER (`admin::client_version_status`) against its own `FULL_VERSION`, SemVer 2.0.0 precedence. `ssh` for every `transport = ssh` row; `unknown` when nothing was reported or the string does not parse. |
+
+**Rendering.** One rule and one renderer in `src/admin_ui/ui.js`, used by every surface —
+a section must not format the version itself:
+
+- `clientVersionInfo(entry)` — pure; returns `{ state, main, build, tag, title }`.
+- `versionCell(entry, { inline })` — the element. Stacked by default (version + tag, build
+  beneath) to keep the table column narrow; `inline: true` for cards and the modal.
+
+| Reported | Prominent | Muted line | Tag |
+|---|---|---|---|
+| `1.4.2 - dev - 17b9091c`, status `same` | `1.4.2` | `dev · 17b9091c` | — |
+| …status `older` / `newer` | `1.3.9` | `main · 0a1b2c3d` | `older` (warning) / `newer` (primary) |
+| …status `different-build` | `1.4.2` | `feature/x · 89abcdef` | `other build` (default) |
+| `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5` | `OpenSSH_9.6p1` | `SSH-2.0 · Ubuntu-3ubuntu13.5` | — (never ordered against a bore version) |
+| `null` | `—` | *not reported* | — |
+
+The server's own build gets NO tag: in a healthy fleet the column is quiet and only the
+exceptions carry colour. The muted line is capped at `10rem` with an ellipsis in tables
+(a branch name or an SSH comment can be long); the tooltip and the modal show the full
+string. All text goes through `textContent` — the value is client-declared.
+
+**Layout budget.** The table gutter went from `1rem` to `0.625rem` when the column was
+added, so that Vhost (12 columns) still fits a 1440px window and Public a 1280px one with
+no horizontal scrollbar, as they did before. Adding another column means re-measuring that.
+
+Tests: `test/admin_ui/client-version.test.js` (rule, renderer, every surface),
+`admin::tests::client_version_*`, `shared::client_version_is_additive_on_every_registering_message`,
+`tests/admin_test.rs::t_client_version_reported_end_to_end`.
 
 ### Secret grouping (flag-parity)
 

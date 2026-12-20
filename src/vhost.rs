@@ -493,6 +493,9 @@ pub struct VhostEntry {
     pub transport: crate::admin::Transport,
     /// Identity presented by SSH client authentication (SSH only; None for native Bore).
     pub identity: Option<String>,
+    /// What the client says it is (see [`crate::admin::Entry::client_version`]):
+    /// already sanitized, display-only, `None` = not reported.
+    pub client_version: Option<String>,
 }
 
 /// Upper bound on QUIC direct connections pooled per vhost subdomain. The provider
@@ -963,6 +966,7 @@ pub async fn serve_vhost_provider(
     ctrl_timeout: Option<Duration>,
     auto_carriers: bool,
     transport: Option<crate::liveness::TransportReaper>,
+    client_version: Option<String>,
 ) -> Result<()> {
     // Validate against live config (resolve_route checks reservations).
     let cfg = vhost_config.read().unwrap().clone();
@@ -1040,6 +1044,7 @@ pub async fn serve_vhost_provider(
                 gateway_basic_auth: None,
                 transport: crate::admin::Transport::Bore,
                 identity: None,
+                client_version: client_version.clone(),
             });
             slot.insert(Arc::clone(&entry));
             (pool, entry)
@@ -1091,6 +1096,7 @@ pub async fn serve_vhost_provider(
         max_conns: None,
         transport: crate::admin::Transport::Bore,
         identity: None,
+        client_version: client_version.clone(),
     });
 
     // Compute and send the public URLs based on current config.
@@ -2742,6 +2748,7 @@ reservations:
             gateway_basic_auth,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         }
     }
 

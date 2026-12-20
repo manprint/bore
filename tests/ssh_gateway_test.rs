@@ -1208,6 +1208,16 @@ async fn t_ssh_pub1_fixed_port_forward_and_admin_entry() -> Result<()> {
         resp.contains(&format!("\"public_port\":{fwd_port}")),
         "admin data missing public_port {fwd_port}: {resp}"
     );
+    // An SSH row reports the client's SSH identification string as its
+    // "client version", and is never ordered against the server's build.
+    assert!(
+        resp.contains("\"client_version\":\"SSH-2.0-"),
+        "admin data missing the SSH identification string: {resp}"
+    );
+    assert!(
+        resp.contains("\"client_version_status\":\"ssh\""),
+        "an SSH row must carry the `ssh` status: {resp}"
+    );
 
     child.kill().await.ok();
     Ok(())

@@ -347,6 +347,9 @@ pub struct SecretDisplay {
     pub local_proxy_port: u16,
     /// `--carriers` requested.
     pub carriers: u16,
+    /// The client's reported build, straight off the wire (empty = not
+    /// reported); sanitized by [`SecretDisplay::fill`].
+    pub client_version: String,
 }
 
 impl SecretDisplay {
@@ -367,6 +370,7 @@ impl SecretDisplay {
         new.local_host = self.local_host;
         new.local_port = (self.local_port != 0).then_some(self.local_port);
         new.local_proxy_port = (self.local_proxy_port != 0).then_some(self.local_proxy_port);
+        new.client_version = crate::admin::sanitize_client_version(&self.client_version);
         new
     }
 }
@@ -446,6 +450,7 @@ pub async fn serve_provider(
         max_conns: None,
         transport: crate::admin::Transport::Bore,
         identity: None,
+        client_version: None,
     }));
     info!(%id, "secret provider registered");
     control.send(ServerMessage::Ok).await?;
@@ -643,6 +648,7 @@ pub async fn serve_consumer(
             max_conns: None,
             transport: crate::admin::Transport::Bore,
             identity: None,
+            client_version: None,
         })))
     };
     let active = admin_reg
@@ -1390,6 +1396,7 @@ impl Proxy {
                 carrier: false,
                 // The consumer's main connection beats (plan 005, D3, D10).
                 ctrl_heartbeat_ms: crate::liveness::ctrl_heartbeat_declared_ms(),
+                client_version: crate::shared::client_version_for_wire(),
             })
             .await?;
         if let Some(secret) = secret {
@@ -2261,6 +2268,8 @@ async fn open_consumer_carrier(
             carrier: true,
             // Carriers send no heartbeat, so they declare none.
             ctrl_heartbeat_ms: 0,
+            // A carrier owns no admin row, so there is nowhere to show it.
+            client_version: String::new(),
         })
         .await?;
     if let Some(secret) = secret {

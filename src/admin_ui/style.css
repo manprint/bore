@@ -72,8 +72,11 @@ thead {
     border-bottom: 2px solid #bdc3c7;
 }
 
+/* Horizontal gutter 0.625rem (was 1rem): the widest table (Vhost, 12 columns)
+   has to fit a 1440px window, and Public a 1280px one, without a horizontal
+   scrollbar — both did before the "Client Version" column. */
 th, td {
-    padding: 0.75rem 1rem;
+    padding: 0.75rem 0.625rem;
     text-align: left;
     border-bottom: 1px solid #ecf0f1;
 }
@@ -119,6 +122,79 @@ tr:hover {
 .badge-default {
     background-color: #ecf0f1;
     color: #7f8c8d;
+}
+
+/* Client version ("Client Version" column, VPN cards, detail modal).
+   Stacked by default — version + tag on the first line, build beneath — so the
+   column stays narrow in tables that already carry ten others; `.cv-inline`
+   lays the same three children on one line. The build line is capped and
+   ellipsized (a branch name or an SSH comment can be long); the full string is
+   the tooltip and the detail modal shows it uncut. */
+.client-version {
+    display: inline-grid;
+    /* The tag column takes the slack, so a long build line beneath never
+       pushes the tag away from the version it annotates. */
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    column-gap: 0.4rem;
+    row-gap: 0.15rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    vertical-align: middle;
+    font-variant-numeric: tabular-nums;
+}
+
+.cv-main {
+    grid-area: 1 / 1;
+    font-weight: 600;
+    color: #2c3e50;
+}
+
+.cv-build {
+    grid-area: 2 / 1 / 3 / 3;
+    max-width: 10rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.75rem;
+    color: #7f8c8d;
+}
+
+/* Smaller than a flag badge: it annotates the version, it is not a flag. */
+.cv-tag {
+    grid-area: 1 / 2;
+    justify-self: start;
+    padding: 0.05rem 0.45rem;
+    border-radius: 8px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.client-version.cv-inline {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.5rem;
+}
+
+.client-version.cv-inline .cv-build {
+    max-width: none;
+    overflow: visible;
+    font-size: 0.8rem;
+}
+
+.client-version.cv-inline .cv-tag {
+    align-self: center;
+}
+
+/* Nothing reported: recede, so a column of real versions stays scannable. */
+.client-version.cv-unreported .cv-main {
+    font-weight: 400;
+    color: #95a5a6;
+}
+
+.client-version.cv-unreported .cv-build {
+    font-style: italic;
+    color: #95a5a6;
 }
 
 .card {
@@ -354,7 +430,7 @@ tr:hover {
 
 .vpn-peer-row {
     display: grid;
-    grid-template-columns: 60px 1fr 1fr 2fr;
+    grid-template-columns: 60px 1fr 1fr 1.4fr 2fr;
     gap: 1rem;
     padding: 0.75rem 1rem;
     border-bottom: 1px solid #ecf0f1;

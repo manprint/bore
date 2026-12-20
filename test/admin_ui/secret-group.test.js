@@ -133,7 +133,7 @@ test('T-SECRETGROUP: consumer row shows local_proxy_port', async () => {
     const tbody = table.children[1];
     const row = tbody.children[0];
 
-    const localCell = row.children[1];
+    const localCell = row.children[2];
     assert.ok(localCell.textContent.includes('5432'), 'consumer row shows local_proxy_port');
 });
 
@@ -169,7 +169,7 @@ test('T-SECRETGROUP: provider row shows local_host:local_port', async () => {
     const tbody = table.children[1];
     const row = tbody.children[0];
 
-    const localCell = row.children[1];
+    const localCell = row.children[2];
     assert.ok(localCell.textContent.includes('localhost:8080'), 'provider row shows local_host:local_port');
 });
 
@@ -235,7 +235,7 @@ test('T-SECRETGROUP: badges render for entry flags', async () => {
     const table = body.children[0].children[1];
     const tbody = table.children[1];
     const row = tbody.children[0];
-    const flagsCell = row.children[2];
+    const flagsCell = row.children[3];
 
     const flagsHtml = flagsCell.innerHTML;
     assert.ok(flagsHtml.includes('x4 carriers'), 'carriers badge present');

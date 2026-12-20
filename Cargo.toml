@@ -16,7 +16,7 @@ categories = ["network-programming", "web-programming", "command-line-utilities"
 readme = "README.md"
 edition = "2021"
 # Proven with `cargo +1.89.0 check --all-features --all-targets` (the dependency
-# floor: serde-saphyr, russh 0.65.4, uuid). Raise it only after the same check.
+# floor: serde-saphyr, russh 0.66.2, uuid). Raise it only after the same check.
 rust-version = "1.89"
 # What ships in the crate, stated rather than inherited. `web/transfer/dist`
 # is COMMITTED and MUST travel: the binary embeds it at compile time
@@ -90,7 +90,7 @@ serde = { version = "1.0.136", features = ["derive"] }
 serde_json = "1.0.79"
 # YAML for `vhost.yml` (deserialize only). Replaces serde_yaml (unmaintained,
 # pulled unsafe-libyaml, RUSTSEC-2024-0449); pure Rust, forbids unsafe.
-serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 sha2 = "0.11.1"
 socket2 = "0.6.4"
 blake3 = "1.5.5"
@@ -130,14 +130,21 @@ igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"
 # Optional, enabled by the `ssh-gateway` feature (see [features]). `russh` defaults
 # to the aws-lc-rs crypto backend; disabled here in favor of `ring` so the binary
 # links exactly one crypto backend (tokio-rustls/quinn already use ring).
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"], optional = true }
+# 0.66 made every algorithm family a feature (all on by default). With
+# `default-features = false` they are listed here: the set below is exactly what
+# 0.65 compiled in unconditionally. Not enabled: `kex-mlkem-nistp`, `key-mldsa`,
+# `kex-sntrup` (new in 0.66), `cipher-3des`, `key-dsa`.
+russh = { version = "0.66.2", default-features = false, features = [
+    "ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption",
+    "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem", "hash-sha1",
+], optional = true }
 # Default features include `getrandom` (salt generation in `hash_password`).
 argon2 = { version = "0.6", optional = true }
-# Pulled in transitively by russh, but pinned here directly (exact-pinned to
-# match russh's own `=0.7.0-rc.12` requirement) to turn on its "rand_core"
-# feature — needed for `PrivateKey::random` (ed25519 host-key auto-gen, D9).
-# russh's own feature set has no passthrough for it.
-ssh-key = { version = "=0.7.0-rc.12", optional = true, features = ["rand_core"] }
+# Pulled in transitively by russh, but named here directly to turn on its
+# "rand_core" feature — needed for `PrivateKey::random` (ed25519 host-key
+# auto-gen, D9). russh's own feature set has no passthrough for it.
+ssh-key = { version = "0.7.1", optional = true, features = ["rand_core"] }
 rand = { version = "0.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -171,7 +178,7 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Vendored russh 0.65.4 carrying an UNMERGED upstream fix (Eugeny/russh#730,
+# Vendored russh 0.66.2 carrying an UNMERGED upstream fix (Eugeny/russh#730,
 # "gate WINDOW_ADJUST on consumption to fix per-channel HOL blocking") plus the
 # I-SSH10 close-wake/abort delta. Stock
 # russh forwards inbound CHANNEL_DATA to the per-channel mpsc with a blocking

@@ -1,6 +1,6 @@
 # Vendored `russh` — per-channel head-of-line-blocking fix
 
-This is a copy of **pristine `russh` 0.65.4** (crates.io) plus two local
+This is a copy of **pristine `russh` 0.66.2** (crates.io) plus two local
 deltas (below): a fix for **per-channel head-of-line (HOL) blocking** in the
 SSH session read loop, and a close-wake/abort delta. The security fixes that
 bore used to backport into 0.62.1 (GHSA-3hm4, -5xvq, -cqjc, -g6xm) are native
@@ -65,12 +65,12 @@ Mechanism:
 `bore` only uses the `russh` **server**; the PR's symmetric **client**-side
 changes are carried too, solely so the shared `session.rs` split compiles.
 
-## Files changed vs pristine 0.65.4 (HOL delta)
+## Files changed vs pristine 0.66.2 (HOL delta)
 
 `src/channels/mod.rs`, `src/channels/io/rx.rs`, `src/session.rs`,
 `src/server/session.rs`, `src/server/mod.rs`, `src/server/encrypted.rs`,
 `src/client/mod.rs`, `src/client/encrypted.rs`. Everything else is byte-for-byte
-upstream 0.65.4. A diff against a fresh 0.65.4 checkout isolates the change.
+upstream 0.66.2. A diff against a fresh 0.66.2 checkout isolates the change.
 
 ## Regression coverage
 
@@ -84,7 +84,7 @@ upstream 0.65.4. A diff against a fresh 0.65.4 checkout isolates the change.
 
 ## Re-applying on a `russh` version bump
 
-Both deltas are preserved as diffs against pristine **0.65.4**, applied in
+Both deltas are preserved as diffs against pristine **0.66.2**, applied in
 order, both with `-p1` from inside `crates/russh`:
 
 1. Replace `crates/russh` with the new pristine crate source.
@@ -111,13 +111,22 @@ channel, client checks host-key/signature against the negotiated algorithm, unso
 `USERAUTH_FAILURE` rejected, `generic-array` dropped from the MAC). Both diffs apply in
 order with `--fuzz=3`; the HOL diff only lost its `Reply::ChannelOpenFailure` send in
 `client/encrypted.rs` (variant removed upstream). Close-wake diff unchanged.
+0.65.4 -> 0.66.2 (2026-12-20): upstream made every algorithm family a cargo feature,
+moved packet parsing to `Decoder::new(r)` and split `server::run_stream` into
+`start_stream` + spawn. Two hunks needed a hand port, everything else applied with
+`--fuzz=3`: (1) HOL, `client/encrypted.rs` — the merged `CHANNEL_DATA |
+CHANNEL_EXTENDED_DATA` arm now starts with `let mut r = map_err!(Decoder::new(r))?`;
+(2) close-wake, `server/mod.rs` — `tokio::spawn(session)` in `run_stream` (was
+`tokio::spawn(session.run(stream, handler))`). Both diffs regenerated against pristine
+0.66.2 and verified: pristine + the two diffs with `--fuzz=0` is byte-identical to this
+tree. `ssh-key` is the stable 0.7.1 (the `=0.7.0-rc.12` pin is gone).
 Re-derived, verified byte for byte; in-crate tests 273/0, netns `T-SSH-*` 21/0.
 
 ---
 
 ## Second vendored delta (2026-07-06, I-SSH10): close-wake for blocked writers + abortable sessions
 
-Two further deviations from pristine 0.62.1 (carried unchanged onto 0.65.0, 0.65.2 and 0.65.4), made for the bore ssh-gateway
+Two further deviations from pristine 0.62.1 (carried unchanged onto 0.65.0, 0.65.2, 0.65.4 and 0.66.2), made for the bore ssh-gateway
 resilience fix (wedged-but-TCP-alive clients; see `CLAUDE.md` I-SSH10):
 
 1. **`WindowSizeRef.closed` + `close()` (`src/channels/mod.rs`,

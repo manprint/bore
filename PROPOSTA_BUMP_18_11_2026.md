@@ -369,3 +369,19 @@ Fase B (non eseguita): `nix 0.32`, `windows-sys 0.101`, `rstest 0.29`; pin per d
 
 Gate: clippy all-features, vpn, `bore-android-tun` su `aarch64-linux-android`, windows-gnu; test main 1473/0, doc, vpn lib 951/0, ssh 50/0, transfer_link no-default 22/0, web_transfer 41/0. `docker buildx build` del `Dockerfile` (binario `--version` ok, `--ssh-gateway` presente) e di `Dockerfile.client` (alpine 3.24.4) verdi. Non costruite in locale: `Dockerfile.android` (NDK) e `Dockerfile.cross` (immagine 1.5 GB); la prima gira nel deploy di release, la seconda solo dai recipe del Justfile.
 Fuori perimetro, da valutare: NDK `r27c` in `Dockerfile.android`; passaggio rustls ad aws-lc-rs (PQ).
+
+## 12. Ricontrollo 20/12/2026
+
+Advisory DB del 20/12: `cargo audit` segnalava 4 vulnerabilità sul lock del 04/12 — RUSTSEC-2026-0662 (`p521 0.14.0`, possibile leak della chiave privata con le API digest/prehash; nel grafo solo con `ssh-gateway`), RUSTSEC-2026-0649/0650/0659 (`serde_json 1.0.154`: `RawValue` da Map senza validazione, stack overflow su `Value` da input non fidato, errore non UTF-8) — più `p521 0.14.0`, `ecdsa 0.17.0`, `serde`/`serde_core`/`serde_derive 1.0.229` yanked. La raggiungibilità nel nostro codice non è stata analizzata: chiuse aggiornando.
+
+Eseguito:
+- `cargo update` (54 voci): `serde_json 1.0.157`, `p521 0.14.1`, `ecdsa 0.17.1`, `serde 1.0.230`, `rustls 0.23.49`, `hyper 1.13.1`, `rcgen 0.14.12`, `ml-kem 0.3.8`, … `cargo audit`: solo `chrono` unmaintained.
+- Toolchain locale 1.99.1 → **1.100.1** (repo già su 1.100 dal 04/12); MSRV 1.89 invariato.
+- Web: `@zip.js/zip.js` 2.27.0, `@playwright/test` 1.66.1; `dist/app.js` ricostruito; `npm audit` 0. Invariante W-2 verificata (`tests/unit/zip.test.mjs` 12/0).
+- russh vendored 0.65.4 → **0.66.2**. Upstream ha reso feature ogni famiglia di algoritmi: con `default-features = false` il root `Cargo.toml` elenca l'insieme che 0.65 compilava sempre (`key-rsa`, `key-ecdsa`, `key-encryption`, `cipher-aes-{cbc,ctr,gcm}`, `kex-dh`, `kex-ecdh`, `kex-mlkem`, `hash-sha1`); liste di default in `negotiation.rs` confrontate con quel filtro: identiche. Non abilitate le novità 0.66 (`kex-mlkem-nistp`, `key-mldsa`, `kex-sntrup`). Due hunk portati a mano (`crates/russh/HOL_FIX.md`), patch rigenerate: pristine 0.66.2 + le due diff con `--fuzz=0` = albero vendored, byte per byte.
+- `ssh-key` `=0.7.0-rc.12` → **0.7.1** stabile (il pin esatto veniva da russh 0.65).
+- `serde-saphyr` 2.2.0 → **3.1.0**: nessuna modifica al codice (usato solo `from_str` in `src/vhost.rs` e in un test); MSRV 1.89.
+
+Gate: fmt; clippy all-features e vpn (Rust 1.100.1); `cargo +1.89.0 check --all-features --all-targets`; `cargo test --all-features` 1566/0 (3 ignorati) prima e dopo ogni fase; russh in-crate 292/0 (+ il doctest `load_public_key`, che fallisce anche sul pristine); netns `ssh_gateway_test.sh` 21/0 con russh 0.66.2; web unit 228/0; e2e chromium 67 passati/1 skipped (dopo `npx playwright install`).
+Non eseguiti in questo giro: clippy `x86_64-pc-windows-gnu` e Android (Docker/NDK), `docker buildx build`, e2e firefox/webkit, gli altri harness netns, CI macOS.
+Non verificati contro upstream: versioni delle GitHub Actions, `cargo-zigbuild`, `cargo-chef`, NDK, Alpine, Go, Node.

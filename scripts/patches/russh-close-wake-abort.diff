@@ -335,12 +335,12 @@
                  Ok(Err(e)) => Err(e),
              }),
              Poll::Pending => Poll::Pending,
-@@ -1141,7 +1155,7 @@
- 
-     session.begin_rekey()?;
- 
--    let join = russh_util::runtime::spawn(session.run(stream, handler));
-+    let join = tokio::spawn(session.run(stream, handler));
- 
+@@ -1107,7 +1121,7 @@
+     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+     let (handle, session) = start_stream(config, stream, handler).await?;
+-    let join = russh_util::runtime::spawn(session);
++    let join = tokio::spawn(session);
      Ok(RunningSession { handle, join })
  }
+ 

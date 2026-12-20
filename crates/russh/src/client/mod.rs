@@ -47,8 +47,8 @@ use futures::task::{Context, Poll};
 use kex::ClientKex;
 use log::{debug, error, trace, warn};
 use russh_util::time::Instant;
-use ssh_encoding::{Decode, Encode};
-use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
+use ssh_encoding::{Decode, Decoder, Encode};
+use ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::pin;
 use tokio::sync::mpsc::{
@@ -519,11 +519,36 @@ impl<H: Handler> Handle<H> {
         self.wait_recv_reply().await
     }
 
+    /// Perform public key-based SSH authentication without first probing
+    /// whether the server accepts the key.
+    ///
+    /// Some servers reject the unsigned probe
+    pub async fn authenticate_publickey_direct<U: Into<String>>(
+        &mut self,
+        user: U,
+        key: PrivateKeyWithHashAlg,
+    ) -> Result<AuthResult, crate::Error> {
+        let user = user.into();
+        self.sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::PublicKeyDirect { key },
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        self.wait_recv_reply().await
+    }
+
     /// Perform public OpenSSH Certificate-based SSH authentication
+    ///
+    /// For RSA keys, the hash algorithm of `key` is used for both the
+    /// certificate type in the request and the signature.
+    /// [`Handle::best_supported_rsa_hash`] returns the best hash the server
+    /// supports
     pub async fn authenticate_openssh_cert<U: Into<String>>(
         &mut self,
         user: U,
-        key: Arc<PrivateKey>,
+        key: PrivateKeyWithHashAlg,
         cert: Certificate,
     ) -> Result<AuthResult, crate::Error> {
         let user = user.into();
@@ -1644,7 +1669,7 @@ impl Session {
         &mut self,
         pkt: &IncomingSshPacket,
     ) -> Result<RemoteDisconnectInfo, Error> {
-        let mut r = &pkt.buffer[..];
+        let mut r = Decoder::new(&pkt.buffer[..])?;
         u8::decode(&mut r)?; // skip message type
         self.common.disconnected = true;
 
@@ -2162,13 +2187,14 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
     use std::sync::Arc;
 
     use ssh_encoding::Encode;
+    use ssh_key::PrivateKey;
     use tokio::sync::mpsc::{channel, unbounded_channel};
 
     use super::*;
@@ -2177,7 +2203,7 @@ mod tests {
     use crate::helpers::EncodedExt;
     use crate::kex::{KEXES, NONE};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
+    use crate::sshbuffer::{PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2296,7 +2322,7 @@ mod tests {
 
         let written = session.common.encrypted.as_ref().unwrap().write.to_vec();
         let packet_len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
-        let mut payload = &written[4..4 + packet_len];
+        let mut payload = Decoder::new(&written[4..4 + packet_len]).unwrap();
 
         assert_eq!(
             u8::decode(&mut payload).unwrap(),
@@ -2315,7 +2341,7 @@ mod tests {
             Vec::<u8>::decode(&mut payload).unwrap(),
             host_key.public_key().to_bytes().unwrap()
         );
-        assert!(payload.is_empty());
+        assert!(payload.is_finished());
 
         assert!(matches!(
             session.open_global_requests.front(),
@@ -2632,7 +2658,8 @@ mod tests {
 
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).unwrap();
-        let compressed = encoder.finish().unwrap();
+        encoder.flush().unwrap();
+        let compressed = encoder.get_ref().clone();
         assert!(compressed.len() < 256 * 1024);
         compressed
     }

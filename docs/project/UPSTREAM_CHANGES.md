@@ -512,6 +512,10 @@ aarch64-musl, android via NDK).
   on 2026-11-18 (same two deltas, `ssh-key` `=0.7.0-rc.12`, `rsa` 0.10 closes RUSTSEC-2023-0071).
   Rebased onto pristine 0.65.4 on 2026-12-04 (upstream channel-open / auth state-machine
   hardening, no advisory; same two deltas, `ssh-key` still `=0.7.0-rc.12`).
+  Rebased onto pristine 0.66.2 on 2026-12-20 (algorithm families became cargo features: the
+  root `Cargo.toml` lists the set 0.65 compiled in unconditionally, so the offered
+  algorithms are unchanged; `ssh-key` is the stable 0.7.1; two hunks hand-ported, see
+  `crates/russh/HOL_FIX.md`).
 
 ## Known limitations / candidate next steps
 

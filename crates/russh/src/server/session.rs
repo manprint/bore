@@ -1570,7 +1570,8 @@ impl Session {
             // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
             let mut key_extension_client = false;
             if let Some(e) = &enc.exchange {
-                let Some(mut r) = e.client_kex_init.get(17..) else {
+                let Some(Ok(mut r)) = e.client_kex_init.get(17..).map(ssh_encoding::Decoder::new)
+                else {
                     return Ok(());
                 };
                 if let Ok(kex_list) = NameList::decode(&mut r) {
@@ -1740,7 +1741,8 @@ mod tests {
 
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).unwrap();
-        let compressed = encoder.finish().unwrap();
+        encoder.flush().unwrap();
+        let compressed = encoder.get_ref().clone();
         assert!(compressed.len() < 256 * 1024);
         compressed
     }

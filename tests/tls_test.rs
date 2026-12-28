@@ -558,3 +558,17 @@ async fn legacy_bools_still_reject_no_cert() -> Result<()> {
 
     Ok(())
 }
+
+/// `--require-tls` without a certificate would refuse nothing useful and accept
+/// nothing: the server must say so instead of starting.
+#[tokio::test]
+async fn require_tls_without_a_certificate_does_not_start() -> Result<()> {
+    let mut server = Server::new(1024..=65535, None);
+    server.set_require_tls(true);
+    let started = time::timeout(Duration::from_secs(5), server.listen()).await;
+    let error = started
+        .expect("listen() must fail at once, not serve")
+        .expect_err("listen() must refuse --require-tls without TLS");
+    assert!(error.to_string().contains("--cert-file"), "{error:#}");
+    Ok(())
+}

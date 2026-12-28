@@ -4281,3 +4281,186 @@ async fn t_ssh_i10_wedged_client_public_evicts_and_frees_port() -> Result<()> {
     std::env::remove_var("BORE_SSH_OPEN_TIMEOUT_MS");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// T-SSH-DMX9 — `--require-tls`: the demux lets plaintext HTTP and plaintext
+// bore onto a TLS-configured port (T-SSH-DMX1, the default). With the flag set
+// neither gets through, while TLS bore, HTTPS and SSH keep working.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_ssh_dmx9_require_tls_refuses_plaintext_and_keeps_ssh() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    skip_without_ssh_cli!();
+    wait_port(CONTROL_PORT, false).await;
+
+    let dir = tempfile::tempdir()?;
+    let host_key = gen_keypair(dir.path(), "host_key").await?;
+    let client_priv = gen_keypair(dir.path(), "client").await?;
+    write_authorized_keys(dir.path(), &client_priv, None)?;
+
+    let (cert_pem, key_pem) = self_signed_cert()?;
+    let acceptor = transport::server_tls_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    let mut server = Server::new(1024..=65535, Some("dmx9-secret"));
+    server.set_tls(acceptor);
+    server.set_require_tls(true);
+    server.set_admin_token(Some(TOKEN.to_string()));
+    server.set_ssh_gateway(SshGatewayConfig {
+        port: None,
+        host_key_file: host_key,
+        authorized_keys_dir: Some(dir.path().to_path_buf()),
+        passwords_file: None,
+        banner: None,
+        window_size: bore_cli::sshgw::SSH_DEFAULT_WINDOW_SIZE,
+        advertise_address: None,
+        advertise_port: None,
+    })?;
+    tokio::spawn(server.listen());
+    wait_port(CONTROL_PORT, true).await;
+
+    // Plaintext bore is refused, with the message that names the fix.
+    let echo = spawn_echo_service().await?;
+    let plain = Client::new(
+        "localhost",
+        echo,
+        &format!("127.0.0.1:{CONTROL_PORT}"),
+        0,
+        Some("dmx9-secret"),
+        false,
+        Default::default(),
+        None,
+    )
+    .await;
+    let error = match plain {
+        Ok(_) => anyhow::bail!("a plaintext bore client must be refused"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("https://"), "unhelpful refusal: {error}");
+
+    // Plaintext HTTP is redirected, and the admin token it carried is not served.
+    for path in ["/admin/status/data", "/some/path?q=1"] {
+        let stream = TcpStream::connect(("127.0.0.1", CONTROL_PORT)).await?;
+        let response = http_get(stream, path, Some(TOKEN)).await?;
+        assert!(response.starts_with("HTTP/1.1 308 "), "{path}: {response}");
+        assert!(
+            response.contains(&format!("Location: https://x:443{path}\r\n")),
+            "{path}: {response}"
+        );
+        assert!(
+            !response.contains("\"role\""),
+            "admin data leaked in plaintext"
+        );
+    }
+
+    // TLS bore still works, and so does ssh -R on the same port.
+    let echo_tls = spawn_echo_service().await?;
+    let tls_client = Client::new(
+        "localhost",
+        echo_tls,
+        &format!("https://127.0.0.1:{CONTROL_PORT}"),
+        0,
+        Some("dmx9-secret"),
+        true,
+        Default::default(),
+        None,
+    )
+    .await
+    .context("native TLS client (T-SSH-DMX9)")?;
+    let tls_port = tls_client.remote_port();
+    tokio::spawn(tls_client.listen());
+    assert!(roundtrip(tls_port, b"via-tls-9").await?);
+
+    let echo_ssh = spawn_echo_service().await?;
+    let ssh_port = free_port().await?;
+    let mut ssh_child = Command::new("ssh")
+        .args(ssh_args(
+            CONTROL_PORT,
+            &client_priv,
+            &[(ssh_port, echo_ssh)],
+            None,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ssh (T-SSH-DMX9)")?;
+    wait_port(ssh_port, true).await;
+    assert!(roundtrip(ssh_port, b"via-ssh-9").await?);
+    ssh_child.kill().await.ok();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T-SSH-DMX10 — pre-authentication eviction on the gateway: a silent peer that
+// reached russh is closed (its session task included) when the slot is needed,
+// and an authenticated `ssh -R` is never a candidate.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_ssh_dmx10_pre_auth_eviction_closes_silent_sessions_only() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    skip_without_ssh_cli!();
+    wait_port(CONTROL_PORT, false).await;
+
+    let dir = tempfile::tempdir()?;
+    let host_key = gen_keypair(dir.path(), "host_key").await?;
+    let client_priv = gen_keypair(dir.path(), "client").await?;
+    write_authorized_keys(dir.path(), &client_priv, None)?;
+
+    let mut server = Server::new(1024..=65535, None);
+    server.set_max_pending_connections(1);
+    server.set_ssh_gateway(SshGatewayConfig {
+        port: None,
+        host_key_file: host_key,
+        authorized_keys_dir: Some(dir.path().to_path_buf()),
+        passwords_file: None,
+        banner: None,
+        window_size: bore_cli::sshgw::SSH_DEFAULT_WINDOW_SIZE,
+        advertise_address: None,
+        advertise_port: None,
+    })?;
+    tokio::spawn(server.listen());
+    wait_port(CONTROL_PORT, true).await;
+
+    let echo = spawn_echo_service().await?;
+    let public = free_port().await?;
+    let mut ssh_child = Command::new("ssh")
+        .args(ssh_args(
+            CONTROL_PORT,
+            &client_priv,
+            &[(public, echo)],
+            None,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ssh (T-SSH-DMX10)")?;
+    wait_port(public, true).await;
+
+    // Exchange identification strings, then stop: russh now runs this session
+    // on its own task, unauthenticated, so eviction has to abort that task.
+    let mut silent = TcpStream::connect(("127.0.0.1", CONTROL_PORT)).await?;
+    let mut banner = [0u8; 4];
+    time::timeout(Duration::from_secs(10), silent.read_exact(&mut banner)).await??;
+    assert_eq!(&banner, b"SSH-");
+    silent.write_all(b"SSH-2.0-idle_probe\r\n").await?;
+    time::sleep(Duration::from_millis(300)).await;
+
+    // The next connection needs the only slot.
+    let _newer = TcpStream::connect(("127.0.0.1", CONTROL_PORT)).await?;
+    let closed = time::timeout(Duration::from_secs(5), async {
+        let mut rest = [0u8; 256];
+        while !matches!(silent.read(&mut rest).await, Ok(0) | Err(_)) {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the evicted SSH session is still open");
+    assert!(
+        roundtrip(public, b"still-here").await?,
+        "an authenticated tunnel was evicted"
+    );
+    ssh_child.kill().await.ok();
+    Ok(())
+}

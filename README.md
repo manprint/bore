@@ -1302,7 +1302,7 @@ Core:
 > kernel refuses first, with `EMFILE`, and `EMFILE` lands on `accept()` for
 > **every** listener — so one tunnel's concurrency takes the admin API and
 > every other tunnel down with it. At startup `bore server` therefore raises
-> its own soft limit to `--max-conns + 256` when the hard limit allows
+> its own soft limit to `--max-conns + 512` when the hard limit allows
 > (`raised the file-descriptor limit …` at `INFO`), and when the hard limit is
 > itself too low it raises to the ceiling and **warns** with the remedy. If you
 > see that warning, raise the limit for the process — Docker Compose
@@ -1311,6 +1311,16 @@ Core:
 > `--max-conns 1024` and a soft limit of 1024 stopped answering on its control
 > port for ~30 s under ~976 held connections through one public tunnel, with
 > `conn_rejections` still at 0.
+
+> **Connections that have not identified themselves.** A control-port (or `--ssh-port`)
+> connection counts as pending until it authenticates, or until its HTTP request head is
+> complete. A bore client must open its control stream within 10 s (SSH peers have 30 s to
+> authenticate). The number of pending connections is bounded — the descriptors left after
+> `--max-conns` and 256 for the server itself, at least 256 and at most
+> `max(--max-conns, 1024)` — and at the bound the **oldest** pending one is dropped to admit
+> the new one (counted in `conn_rejections`), so a flood of silent sockets cannot lock
+> clients out. Authenticated tunnels and routed requests are never dropped by it. No flag:
+> it follows `--max-conns` and the descriptor limit.
       --control-port <PORT>      TCP port the control connection listens on [env: BORE_CONTROL_PORT=] [default: 7835]
       --bind-domain <DOMAIN>     Public domain advertised to clients (informational) [env: BORE_BIND_DOMAIN=]
       --cert-file <PATH>        TLS certificate chain (PEM); with --key-file, serves HTTPS [env: BORE_CERT_FILE=]
@@ -1318,6 +1328,7 @@ Core:
       --bind-addr <IP>           IP address to bind to, clients must reach this [default: 0.0.0.0]
       --bind-tunnels <IP>        IP address where tunnels listen, defaults to --bind-addr
       --control-hsts <VALUE|off> HSTS value on HTTPS control-port HTTP responses (admin page, vhost-miss 404); "off" disables [env: BORE_CONTROL_HSTS=] [default: "max-age=31536000; includeSubDomains"]
+      --require-tls              Refuse plaintext HTTP and plaintext bore on the control port; needs --cert-file/--key-file [env: BORE_REQUIRE_TLS=]
       --admin-token <TOKEN>      Enable the admin status page at /admin/status (min 32 chars) [env: BORE_ADMIN_TOKEN=]
   -v, --verbose...               Increase log verbosity (-v debug, -vv trace; RUST_LOG overrides)
   -h, --help                     Print help
@@ -1409,13 +1420,15 @@ on tunnel ports (`--https`) and for the vhost HTTPS frontend unless
 
 Any tunnel — public or secret — can be protected with HTTP Basic auth via `--basic-auth
 "user:pass"` on `bore local`. HTTP requests without valid credentials get a `401`. Anything
-shaped like an HTTP request line (`token SP ...`, optionally after leading empty lines) is
-treated as HTTP and gated — **any** method (WebDAV `PROPFIND`/`MKCOL`/..., lowercase or custom
+shaped like an HTTP request line (`token SP ...`) is
+treated as HTTP and gated — also in the forms only a lenient backend accepts (blanks or empty
+lines before the method, a tab, a control character or a lone CR as separator) — — **any** method (WebDAV `PROPFIND`/`MKCOL`/..., lowercase or custom
 tokens) and the HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0`) included — there is no
 method allow-list. The gate is fail-closed: a connection that sends nothing (or only an
 unclassifiable fragment) within ~3 s is closed, never forwarded, so it cannot idle past the
 window and then speak HTTP to the service unauthenticated. Only bytes that positively are not
-HTTP (TLS records, binary frames, an `SSH-` banner, `token CRLF` text such as `PING`) are
+HTTP (TLS records, binary frames, an `SSH-` banner line without `HTTP/` in it, `token CRLF`
+text such as `PING`) are
 forwarded unprotected (Basic auth is HTTP-only). Consequences: a protocol where the *server*
 speaks first no longer works behind `--basic-auth`, and an **HTTPS backend** reached over a
 plain (non-`--https`) tunnel is not protected, because its encrypted records are not HTTP the
@@ -1911,6 +1924,28 @@ is refused, and at most 64 `env` requests per connection are kept. A client carr
 identities in its agent should add `-o IdentitiesOnly=yes -i <key>` so it does not exhaust the
 cap before the right key is tried. For an internet-facing gateway keep it behind a firewall or
 rate limiter anyway: the cap bounds one connection, not the number of connections.
+
+#### Plaintext on a TLS port (`--require-tls`)
+
+With `--ssh-gateway` the control port is demultiplexed before TLS, so a port that has a
+certificate **also accepts plaintext**: plain HTTP (vhost and admin included) and `bore`
+clients dialing without `https://`. Without the gateway a TLS control port refuses both.
+Pass `--require-tls` (env `BORE_REQUIRE_TLS`) to refuse them with the gateway too:
+
+```shell
+sudo bore server \
+  --control-port 443 --cert-file /certs/fullchain.pem --key-file /certs/privkey.pem \
+  --require-tls \
+  --ssh-gateway --ssh-authorized-keys-dir /etc/bore/ssh/authorized_keys.d
+```
+
+- Plaintext HTTP gets `308` to `https://` (nothing is served, the admin API included).
+- A plaintext `bore` client is closed and reports a wrong `--to` scheme: use
+  `--to https://host[:port]`. Check every client before turning this on.
+- SSH (direct and SSH-over-TLS), TLS clients and HTTPS are unaffected.
+- The server refuses to start if `--require-tls` is set without `--cert-file`/`--key-file`.
+- It does not concern the vhost frontend on its own port 80: that is `--vhost-mode`
+  (`redirect-https`).
 
 ### Provisioning credentials
 
@@ -4133,6 +4168,12 @@ reservations:
       X-Cache: bypass     # merged over default_response_headers
 ```
 
+Headers are set on the first request and the first **final** response of a connection
+(`100 Continue` and other interim responses pass through untouched). Later keep-alive
+exchanges are not rewritten, so do not rely on an injected header as a security control. On
+a route with request headers to inject, a request head larger than 16 KiB cannot be
+rewritten and is answered `431 Request Header Fields Too Large`.
+
 The whole merged result — this file with the `--vhost-*` flags applied over it —
 is readable at `/admin/api/v1/config` as `vhost_default_request_headers`,
 `vhost_default_response_headers` and `vhost_reservations`, and in the
@@ -4159,6 +4200,11 @@ bore server --vhost-config /etc/bore/vhost.yml
 
 The server polls `vhost.yml`, `cert_file`, and `key_file` every 2 seconds. On a detected
 mtime change it reloads atomically — in-flight connections are unaffected.
+
+Values given as flags or environment variables (`--vhost-base-domain`, `--vhost-mode`,
+`--vhost-http-port`, `--vhost-https-port`, `--vhost-cert-file`, `--vhost-key-file`) win over
+the file, at startup and on every reload. Mode and ports still need a restart to change the
+listeners.
 
 ### `bore vhost` flags
 
@@ -4403,7 +4449,11 @@ Rotation flags without `--webserver-log` are ignored with a warning.
 
 - Client-side vhost: `<DIR>/<subdomain>.log`. Client-side public tunnel: `<DIR>/<port>.log`.
 - Server-side vhost: `<DIR>/<subdomain>/<subdomain>.<domain>.<tld>.log`. Server-side public
-  tunnel: `<DIR>/<port>.log`.
+  tunnel: `<DIR>/<port>.log`. The vhost name is the registered label under the configured
+  base domain, whatever the request's `Host` looks like (port suffix, letter case): one
+  file per subdomain.
+- The caller IP is the real one on every vhost frontend, including a vhost served on the
+  control port.
 
 **HTTP vs raw/TLS:** HTTP traffic (including keep-alive) is logged per-request in nginx
 combined format:
@@ -4411,6 +4461,10 @@ combined format:
 ```
 IP - - [timestamp] "METHOD PATH HTTP/x.y" status_code bytes "referer" "user-agent"
 ```
+
+Every request of a connection gets one line, with or without injected headers; `bytes` is
+the response body. Interim `1xx` answers are not lines of their own. After a `101 Switching
+Protocols` the connection is opaque and closes with one connection-level line.
 
 Non-HTTP or TLS-encrypted connections (detected by sniffing the first bytes) are logged at
 connection level:

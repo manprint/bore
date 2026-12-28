@@ -24,14 +24,18 @@
 //! two remedies (raise the container/service limit, or lower `--max-conns`)
 //! instead of discovering `EMFILE` under load.
 
-/// One descriptor per admitted proxied connection, plus room for the
-/// listeners, the tunnel control connections, TLS material, the QUIC sockets,
+/// Descriptors set aside for control connections that have not identified
+/// themselves yet (the smallest capacity of the pre-authentication gate).
+pub(crate) const PRE_AUTH_FDS: u64 = 256;
+
+/// One descriptor per admitted proxied connection, plus [`PRE_AUTH_FDS`] and
+/// room for the listeners, the tunnel control connections, TLS material, the QUIC sockets,
 /// the log files and the admin API.
 ///
 /// The headroom is deliberately generous: the cost of over-reserving
 /// descriptors is zero (they are not allocated until used), and the cost of
 /// under-reserving is the `EMFILE` storm described above.
-pub const FD_HEADROOM: u64 = 256;
+pub const FD_HEADROOM: u64 = 256 + PRE_AUTH_FDS;
 
 /// Descriptors this server wants to be able to open for a given connection
 /// bound.
@@ -187,6 +191,20 @@ pub fn fd_headroom() -> Option<u64> {
     None
 }
 
+/// The current soft `RLIMIT_NOFILE`, or `None` where there is none to read.
+#[cfg(unix)]
+pub fn soft_limit() -> Option<u64> {
+    use nix::sys::resource::{getrlimit, Resource};
+    let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE).ok()?;
+    Some(widen(soft))
+}
+
+/// Non-unix targets have no descriptor limit of this kind.
+#[cfg(not(unix))]
+pub fn soft_limit() -> Option<u64> {
+    None
+}
+
 /// Apply [`fd_budget`] to this process, logging what happened.
 ///
 /// Called once, at server startup, before the first listener is bound. Never
@@ -305,7 +323,7 @@ mod tests {
             fd_budget(1024, 65536, Some(524288)),
             FdBudget::Sufficient {
                 soft: 65536,
-                needed: 1280
+                needed: 1536
             }
         );
     }
@@ -317,8 +335,8 @@ mod tests {
             fd_budget(1024, 1024, Some(524288)),
             FdBudget::Raise {
                 from: 1024,
-                to: 1280,
-                needed: 1280
+                to: 1536,
+                needed: 1536
             }
         );
     }
@@ -327,15 +345,15 @@ mod tests {
     fn exactly_enough_is_enough() {
         // The boundary must not ask for a raise it does not need.
         assert_eq!(
-            fd_budget(1024, 1280, Some(1280)),
+            fd_budget(1024, 1536, Some(1536)),
             FdBudget::Sufficient {
-                soft: 1280,
-                needed: 1280
+                soft: 1536,
+                needed: 1536
             }
         );
         assert!(matches!(
-            fd_budget(1024, 1279, Some(1280)),
-            FdBudget::Raise { to: 1280, .. }
+            fd_budget(1024, 1535, Some(1536)),
+            FdBudget::Raise { to: 1536, .. }
         ));
     }
 
@@ -345,8 +363,8 @@ mod tests {
             fd_budget(4096, 1024, None),
             FdBudget::Raise {
                 from: 1024,
-                to: 4352,
-                needed: 4352
+                to: 4608,
+                needed: 4608
             }
         );
     }
@@ -358,7 +376,7 @@ mod tests {
             FdBudget::Insufficient {
                 soft: 1024,
                 hard: 2048,
-                needed: 4352
+                needed: 4608
             }
         );
     }

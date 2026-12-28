@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use bore_cli::vhost::VhostRegistry;
+use anyhow::{Context, Result};
+use bore_cli::vhost::{VhostOverrides, VhostRegistry};
 use bore_cli::{
     client::{Client, ProviderMeta},
     mux, reconnect,
@@ -1544,7 +1544,7 @@ async fn vhost_config_hot_reload() -> Result<()> {
     server.set_control_port(CTRL);
     server.set_bind_tunnels("127.0.0.1".parse()?);
     server.set_vhost(initial_cfg)?;
-    server.set_vhost_config_path(yaml_path.clone());
+    server.set_vhost_config_path(yaml_path.clone(), Default::default());
     tokio::spawn(server.listen());
     wait_port(CTRL, true).await;
     wait_port(HTTP, true).await;
@@ -1672,7 +1672,7 @@ async fn vhost_bad_config_ignored() -> Result<()> {
     server.set_control_port(CTRL);
     server.set_bind_tunnels("127.0.0.1".parse()?);
     server.set_vhost(initial_cfg)?;
-    server.set_vhost_config_path(yaml_path.clone());
+    server.set_vhost_config_path(yaml_path.clone(), Default::default());
     tokio::spawn(server.listen());
     wait_port(CTRL, true).await;
     wait_port(HTTP, true).await;
@@ -4203,6 +4203,11 @@ const DEAD_PLAIN: (u16, u16) = (17974, 17975);
 const DEAD_INJECT: (u16, u16) = (17976, 17977);
 #[cfg(feature = "udp")]
 const PATH_VIEW: (u16, u16) = (17978, 17979);
+/// Its own QUIC port: it used to share 18042 with the direct-budget test,
+/// which runs in parallel, so one provider dialed the other test's server and
+/// was refused (8 failures in 12 runs of this file).
+#[cfg(feature = "udp")]
+const PATH_VIEW_QUIC: u16 = 18326;
 
 /// A port with nothing listening on it: bind, read the number, drop.
 async fn dead_port() -> Result<u16> {
@@ -4318,7 +4323,7 @@ async fn vhost_direct_path_view_flips_to_relay_and_counts_the_fallback() -> Resu
     server.set_vhost(http_config("bore.local", PATH_VIEW.1))?;
     // A real port: the provider is handed this number in the UDP offer, so 0
     // (ephemeral) would advertise a port nothing is listening on.
-    server.set_vhost_quic_port(18042);
+    server.set_vhost_quic_port(PATH_VIEW_QUIC);
     let registry = server.vhost_registry();
     tokio::spawn(server.listen());
     wait_port(PATH_VIEW.0, true).await;
@@ -4383,5 +4388,656 @@ async fn vhost_direct_path_view_flips_to_relay_and_counts_the_fallback() -> Resu
         "and the fallback must be counted — it stayed at 0 through a measured \
          total UDP blackout, which is what made the failure invisible"
     );
+    Ok(())
+}
+
+// ─── Access-log keys are never visitor-controlled (ports 18321-18323) ───────
+
+/// The server-side access logger keeps one task and one open file per key.
+/// The key used to be the raw `Host` header, so any visitor could create one
+/// per port suffix or letter case until the process ran out of descriptors.
+/// Every frontend and both relay paths must key on `<label>.<base_domain>`.
+#[tokio::test]
+async fn vhost_access_log_key_ignores_the_host_header_spelling() -> Result<()> {
+    const CTRL: u16 = 18321;
+    const HTTP: u16 = 18322;
+    const HTTPS: u16 = 18323;
+
+    let stub_port = spawn_http_stub("logged").await;
+    let (cert_pem, key_pem) =
+        self_signed_for(vec!["*.bore.local".to_string(), "bore.local".to_string()])?;
+    let (cert_path, key_path) = write_pem_files(&cert_pem, &key_pem)?;
+    let log_dir = tempfile::tempdir()?;
+
+    let cfg = VhostConfig {
+        base_domain: "bore.local".to_string(),
+        mode: VhostModeCfg::Both,
+        http_port: HTTP,
+        https_port: HTTPS,
+        cert_file: Some(cert_path),
+        key_file: Some(key_path),
+        default_headers: BTreeMap::new(),
+        default_response_headers: BTreeMap::new(),
+        // `loginj` takes the response-header-injection relay, which logs from
+        // its own site; `logapp` takes the plain splice.
+        reservations: vec![Reservation {
+            client_id: "client1".to_string(),
+            subdomain: "loginj".to_string(),
+            headers: BTreeMap::new(),
+            response_headers: BTreeMap::from([("X-T".to_string(), "1".to_string())]),
+        }],
+    };
+
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    server.set_webserver_log(Some(log_dir.path().to_path_buf()), 4, 100)?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+    wait_port(HTTP, true).await;
+    wait_port(HTTPS, true).await;
+
+    for label in ["logapp", "loginj"] {
+        let client = Client::new_vhost_provider(
+            "127.0.0.1",
+            stub_port,
+            &format!("localhost:{CTRL}"),
+            label,
+            "client1",
+            None,
+            false,
+            1,
+            ProviderMeta::default(),
+            None,
+        )
+        .await?;
+        tokio::spawn(client.listen());
+    }
+    time::sleep(Duration::from_millis(100)).await;
+
+    let tls_endpoint = Endpoint {
+        host: "127.0.0.1".to_string(),
+        port: HTTPS,
+        tls: true,
+    };
+    let mut sent = 0;
+    for label in ["logapp", "loginj"] {
+        let spellings = [
+            format!("{label}.bore.local"),
+            format!("{label}.bore.local:1001"),
+            format!("{label}.bore.local:000443"),
+            format!("{}.BORE.Local", label.to_uppercase()),
+        ];
+        for host in &spellings {
+            // HTTP frontend and the unified control-port path (plain here).
+            for port in [HTTP, CTRL] {
+                let response = send_http(port, host, "/x").await?;
+                assert!(response.contains("logged"), "{host}: {response}");
+                sent += 1;
+            }
+            // HTTPS frontend.
+            let mut tls = transport::connect(&tls_endpoint, true).await?;
+            let request = format!("GET /x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            tls.write_all(request.as_bytes()).await?;
+            tls.flush().await?;
+            let mut response = Vec::new();
+            let _ = time::timeout(Duration::from_secs(5), tls.read_to_end(&mut response)).await;
+            assert!(
+                String::from_utf8_lossy(&response).contains("logged"),
+                "{host}"
+            );
+            sent += 1;
+        }
+    }
+
+    let read_logs = |dir: &std::path::Path| {
+        let mut files = Vec::new();
+        let mut lines = 0;
+        for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for file in std::fs::read_dir(sub.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                files.push(file.file_name().to_string_lossy().into_owned());
+                lines += std::fs::read_to_string(file.path())
+                    .unwrap_or_default()
+                    .lines()
+                    .count();
+            }
+        }
+        files.sort();
+        (files, lines)
+    };
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    let (files, lines) = loop {
+        let (files, lines) = read_logs(log_dir.path());
+        if lines >= sent || time::Instant::now() >= deadline {
+            break (files, lines);
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        files,
+        ["logapp.bore.local.log", "loginj.bore.local.log"],
+        "one file per registered label, whatever the Host header looked like"
+    );
+    assert_eq!(lines, sent, "every request is still logged");
+    Ok(())
+}
+
+// ─── Unified control port keeps the caller's address (ports 18324-18325) ─────
+
+/// A vhost served on the control port (`http_port`/`https_port` equal to it, or
+/// a redirect in front) used to relay with a placeholder `0.0.0.0:0`, so both
+/// the server's access log and the address forwarded to the provider's log
+/// were useless for every such request.
+#[tokio::test]
+async fn vhost_unified_port_logs_the_real_caller() -> Result<()> {
+    const CTRL: u16 = 18324;
+    const HTTP: u16 = 18325;
+
+    let stub_port = spawn_http_stub("who").await;
+    let server_logs = tempfile::tempdir()?;
+    let client_logs = tempfile::tempdir()?;
+
+    let mut cfg = http_config("bore.local", HTTP);
+    // `whoinj` takes the response-header-injection relay, `who` the plain one.
+    cfg.reservations = vec![Reservation {
+        client_id: "client1".to_string(),
+        subdomain: "whoinj".to_string(),
+        headers: BTreeMap::new(),
+        response_headers: BTreeMap::from([("X-T".to_string(), "1".to_string())]),
+    }];
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    server.set_webserver_log(Some(server_logs.path().to_path_buf()), 4, 100)?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+
+    let logger = Arc::new(AccessLogger::new(AccessLogConfig {
+        dir: client_logs.path().to_path_buf(),
+        max_files: 4,
+        max_file_size_bytes: 100 * 1024 * 1024,
+    }));
+    for label in ["who", "whoinj"] {
+        let client = Client::new_vhost_provider(
+            "127.0.0.1",
+            stub_port,
+            &format!("localhost:{CTRL}"),
+            label,
+            "client1",
+            None,
+            false,
+            1,
+            ProviderMeta::default(),
+            Some(Arc::clone(&logger)),
+        )
+        .await?;
+        tokio::spawn(client.listen());
+    }
+    time::sleep(Duration::from_millis(100)).await;
+
+    for label in ["who", "whoinj"] {
+        let response = send_http(CTRL, &format!("{label}.bore.local"), "/ip").await?;
+        assert!(response.contains("who"), "{label}: {response}");
+    }
+
+    for label in ["who", "whoinj"] {
+        let files = [
+            server_logs
+                .path()
+                .join(label)
+                .join(format!("{label}.bore.local.log")),
+            client_logs.path().join(format!("{label}.log")),
+        ];
+        for file in files {
+            let deadline = time::Instant::now() + Duration::from_secs(5);
+            let line = loop {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                if let Some(line) = text.lines().next() {
+                    break line.to_string();
+                }
+                assert!(
+                    time::Instant::now() < deadline,
+                    "nothing logged in {}",
+                    file.display()
+                );
+                time::sleep(Duration::from_millis(50)).await;
+            };
+            assert!(
+                line.starts_with("127.0.0.1 "),
+                "{}: caller address lost: {line}",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+// ─── Every request is logged, with or without injection (ports 18327-18328) ──
+
+/// With response headers configured, only the first request of each
+/// connection used to be logged; an upload whose body arrived after the head
+/// was not logged at all.
+#[tokio::test]
+async fn vhost_access_log_records_every_request_of_a_connection() -> Result<()> {
+    const CTRL: u16 = 18327;
+    const HTTP: u16 = 18328;
+
+    // Keep-alive backend: answers once per request, after reading its body.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match stream.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                        continue;
+                    };
+                    let body = if buf.starts_with(b"POST") { 5 } else { 0 };
+                    while buf.len() < end + 4 + body {
+                        match stream.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    buf.drain(..end + 4 + body);
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                    if stream.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let logs = tempfile::tempdir()?;
+    let mut cfg = http_config("bore.local", HTTP);
+    cfg.reservations = vec![Reservation {
+        client_id: "client1".to_string(),
+        subdomain: "allinj".to_string(),
+        headers: BTreeMap::new(),
+        response_headers: BTreeMap::from([("X-T".to_string(), "1".to_string())]),
+    }];
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    server.set_webserver_log(Some(logs.path().to_path_buf()), 4, 100)?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+    wait_port(HTTP, true).await;
+    for label in ["all", "allinj"] {
+        let client = Client::new_vhost_provider(
+            "127.0.0.1",
+            backend,
+            &format!("localhost:{CTRL}"),
+            label,
+            "client1",
+            None,
+            false,
+            1,
+            ProviderMeta::default(),
+            None,
+        )
+        .await?;
+        tokio::spawn(client.listen());
+    }
+    time::sleep(Duration::from_millis(100)).await;
+
+    for label in ["all", "allinj"] {
+        let host = format!("{label}.bore.local");
+        let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+        // The first request is an upload whose body follows the head later.
+        visitor
+            .write_all(
+                format!("POST /up HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        time::sleep(Duration::from_millis(100)).await;
+        visitor.write_all(b"hello").await?;
+        let mut reply = [0u8; 512];
+        for path in ["/two", "/three"] {
+            time::timeout(Duration::from_secs(5), visitor.read(&mut reply)).await??;
+            visitor
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                .await?;
+        }
+        time::timeout(Duration::from_secs(5), visitor.read(&mut reply)).await??;
+
+        let file = logs.path().join(label).join(format!("{host}.log"));
+        let deadline = time::Instant::now() + Duration::from_secs(5);
+        let text = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.lines().count() >= 3 || time::Instant::now() >= deadline {
+                break text;
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        for request in ["POST /up ", "GET /two ", "GET /three "] {
+            assert!(
+                text.contains(request),
+                "{label}: {request}missing in:\n{text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// ─── A reload keeps the command-line overrides (ports 18329-18330) ────────────
+
+/// The reload used to re-read the file alone, silently dropping every value
+/// given as a flag or environment variable.
+#[tokio::test]
+async fn vhost_reload_keeps_command_line_overrides() -> Result<()> {
+    const CTRL: u16 = 18329;
+    const HTTP: u16 = 18330;
+
+    let yaml = |value: &str| {
+        format!(
+            "base_domain: file.local\nmode: http\nreservations:\n  - client_id: client1\n    subdomain: app\n    response_headers:\n      X-T: {value}\n"
+        )
+    };
+    let yaml_path = temp_yaml_path();
+    std::fs::write(&yaml_path, yaml("old"))?;
+    let overrides = VhostOverrides {
+        base_domain: Some("bore.local".to_string()),
+        http_port: Some(HTTP),
+        ..Default::default()
+    };
+    let mut cfg = bore_cli::vhost::parse_config(&yaml("old"))?;
+    overrides.apply(&mut cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if stream.read(&mut buf).await.is_ok() {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            });
+        }
+    });
+
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    server.set_vhost_config_path(yaml_path.clone(), overrides);
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+    wait_port(HTTP, true).await;
+    let client = Client::new_vhost_provider(
+        "127.0.0.1",
+        backend,
+        &format!("localhost:{CTRL}"),
+        "app",
+        "client1",
+        None,
+        false,
+        1,
+        ProviderMeta::default(),
+        None,
+    )
+    .await?;
+    tokio::spawn(client.listen());
+    time::sleep(Duration::from_millis(300)).await;
+
+    std::fs::write(&yaml_path, yaml("new"))?;
+    // Response headers are resolved at registration, so observe the reload
+    // through a fresh route lookup: the base domain.
+    time::sleep(Duration::from_secs(5)).await;
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor
+        .write_all(b"GET / HTTP/1.1\r\nHost: app.bore.local\r\n\r\n")
+        .await?;
+    let mut reply = [0u8; 512];
+    let n = time::timeout(Duration::from_secs(5), visitor.read(&mut reply)).await??;
+    let reply = String::from_utf8_lossy(&reply[..n]);
+    assert!(
+        reply.contains("200 OK"),
+        "the overridden base domain was lost on reload:\n{reply}"
+    );
+    let _ = std::fs::remove_file(&yaml_path);
+    Ok(())
+}
+
+// ─── Injection needs a whole head (ports 18335-18338) ─────────────────────────
+
+/// A route label with the request and response headers it injects.
+type Route<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
+
+/// Start a plain-HTTP vhost server with one provider per route, all in front of
+/// `backend`.
+async fn start_injecting_vhost(
+    ctrl: u16,
+    http: u16,
+    backend: u16,
+    routes: &[Route<'_>],
+) -> Result<()> {
+    let owned = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let mut cfg = http_config("bore.local", http);
+    cfg.reservations = routes
+        .iter()
+        .map(|(label, request, response)| Reservation {
+            client_id: "client1".to_string(),
+            subdomain: label.to_string(),
+            headers: owned(request),
+            response_headers: owned(response),
+        })
+        .collect();
+    wait_port(ctrl, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(ctrl);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(ctrl, handle).await;
+    wait_port(http, true).await;
+    for (label, _, _) in routes {
+        let client = Client::new_vhost_provider(
+            "127.0.0.1",
+            backend,
+            &format!("localhost:{ctrl}"),
+            label,
+            "client1",
+            None,
+            false,
+            1,
+            ProviderMeta::default(),
+            None,
+        )
+        .await?;
+        tokio::spawn(client.listen());
+    }
+    time::sleep(Duration::from_millis(100)).await;
+    Ok(())
+}
+
+/// Read from `stream` until `marker` has been seen.
+async fn read_past(stream: &mut TcpStream, marker: &str) -> Result<String> {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains(marker) {
+        let n = time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .with_context(|| format!("no {marker:?} in {:?}", String::from_utf8_lossy(&seen)))??;
+        anyhow::ensure!(
+            n > 0,
+            "closed before {marker:?}: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        seen.extend_from_slice(&chunk[..n]);
+    }
+    Ok(String::from_utf8_lossy(&seen).into_owned())
+}
+
+/// A head too large to read whole used to be forwarded untouched, so the
+/// visitor's own header reached the backend in place of the configured one.
+#[tokio::test]
+async fn vhost_oversized_head_is_refused_when_headers_are_injected() -> Result<()> {
+    const CTRL: u16 = 18335;
+    const HTTP: u16 = 18336;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = listener.local_addr()?.port();
+    let reached = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&reached);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&seen).into_owned());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    let user = [("X-Forwarded-User", "anonymous")];
+    start_injecting_vhost(
+        CTRL,
+        HTTP,
+        backend,
+        &[("strict", &user, &[]), ("plain", &[], &[])],
+    )
+    .await?;
+
+    let oversized = |host: &str| {
+        format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-User: root\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(20 * 1024)
+        )
+    };
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor
+        .write_all(oversized("strict.bore.local").as_bytes())
+        .await?;
+    let mut reply = Vec::new();
+    time::timeout(Duration::from_secs(10), visitor.read_to_end(&mut reply))
+        .await?
+        .context("the refusal must arrive before the close")?;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 431 "), "got: {reply}");
+    assert!(
+        reached.lock().unwrap().is_empty(),
+        "the unrewritten head reached the backend"
+    );
+
+    // With nothing to inject there is nothing to bypass: stay transparent.
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor
+        .write_all(oversized("plain.bore.local").as_bytes())
+        .await?;
+    read_past(&mut visitor, "200 OK").await?;
+    Ok(())
+}
+
+/// `100 Continue` is not the response: injected headers belong to the one that
+/// follows it, whether the two arrive apart or together.
+#[tokio::test]
+async fn vhost_injected_headers_skip_the_interim_response() -> Result<()> {
+    const CTRL: u16 = 18337;
+    const HTTP: u16 = 18338;
+    const FINAL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let together = seen.starts_with(b"POST /together");
+                let mut interim = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+                if together {
+                    interim.extend_from_slice(FINAL);
+                }
+                if stream.write_all(&interim).await.is_err() || together {
+                    return;
+                }
+                while !seen.ends_with(b"hello") {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = stream.write_all(FINAL).await;
+            });
+        }
+    });
+    start_injecting_vhost(CTRL, HTTP, backend, &[("interim", &[], &[("X-T", "1")])]).await?;
+
+    for path in ["/apart", "/together"] {
+        let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+        visitor
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: interim.bore.local\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut reply = read_past(&mut visitor, "100 Continue\r\n\r\n").await?;
+        if path == "/apart" {
+            visitor.write_all(b"hello").await?;
+        }
+        if !reply.contains("ok") {
+            reply.push_str(&read_past(&mut visitor, "ok").await?);
+        }
+        let (interim, last) = reply
+            .split_once("HTTP/1.1 200 OK")
+            .context("no final response")?;
+        assert!(
+            !interim.contains("X-T"),
+            "{path}: injected on the 100: {reply}"
+        );
+        assert!(
+            last.contains("X-T: 1"),
+            "{path}: missing on the 200: {reply}"
+        );
+    }
     Ok(())
 }

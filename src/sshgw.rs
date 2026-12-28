@@ -610,6 +610,7 @@ impl SshGateway {
             grant: None,
             jump_principal: None,
             state: Arc::new(ConnState::default()),
+            pre_auth: crate::preauth::current(),
         }
     }
 
@@ -627,9 +628,11 @@ impl SshGateway {
         // reference outside the handler itself, and it lives exactly as long
         // as the session future below — no I-SSH3-style cycle.
         let state = Arc::clone(&handler.state);
-        let mut session = russh::server::run_stream(config, stream, handler).await?;
+        // The session runs on its own task: abort it if this future is dropped
+        // (a connection evicted before it authenticated), or it would live on.
+        let mut session = AbortOnDrop(russh::server::run_stream(config, stream, handler).await?);
         tokio::select! {
-            result = &mut session => result,
+            result = &mut session.0 => result,
             () = state.evicted_wait() => {
                 // Hard abort, deliberately not `Handle::disconnect`: a
                 // wedged session's dispatch loop (the reason we are evicting)
@@ -639,7 +642,7 @@ impl SshGateway {
                 // through `Drop for ConnState`'s RAII teardown. An
                 // autossh-managed client reconnects and re-establishes the
                 // tunnel — the manual "restart the ssh client" fix, automated.
-                session.abort();
+                session.0.abort();
                 warn!(%addr, "ssh-gateway: session evicted after consecutive channel-open timeouts (I-SSH10)");
                 Ok(())
             }
@@ -912,6 +915,19 @@ pub struct GatewayHandler {
     jump_principal: Option<String>,
     /// Shared with every forward task spawned on this connection.
     state: Arc<ConnState>,
+    /// This connection's pre-authentication slot, released on success.
+    pre_auth: Option<Arc<crate::preauth::Ticket>>,
+}
+
+/// Aborts the russh session task when dropped, so that abandoning
+/// [`SshGateway::serve_connection`] also closes the socket. A no-op once the
+/// session has ended.
+struct AbortOnDrop<H: russh::server::Handler>(russh::server::RunningSession<H>);
+
+impl<H: russh::server::Handler> Drop for AbortOnDrop<H> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl GatewayHandler {
@@ -2028,6 +2044,10 @@ impl Handler for GatewayHandler {
     /// `channel_open_direct_tcpip` repeat the (idempotent) call so the column
     /// does not depend on russh invoking this hook.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        // Authenticated: no longer a candidate for pre-auth eviction.
+        if let Some(ticket) = &self.pre_auth {
+            ticket.identified();
+        }
         self.state.note_client_version(session);
         Ok(())
     }

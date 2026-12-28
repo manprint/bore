@@ -53,7 +53,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - **Windows:** `connection_receive_window` (256 MiB) >> `stream_receive_window` (16 MiB). Never shrink conn toward stream, never raise stream (DEC-VE8).
 - **P-11:** `udp_direct_slots()` = CONFIGURED total; the gauge is `udp_direct_slots_available` on metrics. FE uses a null check, never truthiness.
 - **P-10:** public `current_path` = `relay` when no direct entry and no `--udp`; `unknown` only for a `--udp` tunnel with no connection yet.
-- **P-12:** `fdlimit::reconcile_fd_limit(max_conns)` before the first bind; soft → `max_conns + 256`; silent when sufficient. `rlim_t` width varies by target — convert only at the boundary (`widen`/`narrow`, saturating).
+- **P-12:** `fdlimit::reconcile_fd_limit(max_conns)` before the first bind; soft → `max_conns + 512` (`FD_HEADROOM`, 256 of them pre-auth); silent when sufficient. `rlim_t` width varies by target — convert only at the boundary (`widen`/`narrow`, saturating).
 - **A-1 `client_version`:** display-only, client-declared, never gates/authorizes anything. Sent via `shared::client_version_for_wire()` (≤64 chars) on every registering message, none on carriers; stored only through `admin::sanitize_client_version` (in `Registry::register`). Verdict (`client_version_status`) computed by the SERVER; SSH rows hold the SSH id string, never ordered. UI: single renderer `versionCell` (`ui.js`), `textContent` only.
 - **W-1:** additive `#[serde(default)]` is NOT safe across a party that re-serializes typed structs (server forwarding `UdpTestPeerSummary`). Diagnostics never blame the peer alone.
 
@@ -63,6 +63,8 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - `relay()` fails over across provider carriers; `--carriers N>1` on a DIRECT consumer warns once.
 - **N-4:** `Proxy::new` waits `INITIAL_DIRECT_PROBE_GRACE` (1.5 s) for a SIGN UDP leaves the network (`GatherOptions::reflexive_seen`, fired on the first STUN answer — never after the filtering probe), then `INITIAL_DIRECT_VERDICT_GRACE` (4 s) for the verdict; otherwise returns on the relay (`control: None` + `initial`) and `Proxy::listen` adopts the verdict via the same `adopt_initial_outcome`. Never a flat deadline on the verdict (healthy negotiation ≈ 1–4 s). `is_direct()` after `new` = direct WITHIN the grace: tests call `Proxy::settle_initial` first, never assert it bare.
 - **N-5:** bounded by construction — TLS handshakes 10 s (`TLS_HANDSHAKE_TIMEOUT`: control port both branches + HTTPS vhost), ≤256 unauthenticated QUIC handshakes (Retry past half), STUN/direct-endpoint DNS 2 s in parallel and none with `--udp-no-stun`, `broker_udp` offer `NETWORK_TIMEOUT`.
+- **Pre-auth gate:** every accepted control/SSH connection runs in `preauth::Gate`; full ⇒ drop the OLDEST pending, never the newest; a new path MUST call `preauth::identified()` once the peer is known; first substream bounded 10 s.
+- **Access log:** one `HttpAccessTap` for both vhost relay paths (1xx skipped, `204/304/HEAD` bodiless, `101` ⇒ raw). **Basic auth `sniff` errs towards HTTP** (blanks, lone CR, `SSH-… HTTP/`). **vhost reload re-applies `VhostOverrides`.**
 - **N-6:** `TokenGuard` before the `CarrierToken` send; `DirectPool::install` refuses after `close_all`; relay opens fail over across carriers on public + vhost; public tunnel capped by its client's `--max-conns` (per-tunnel semaphore, clamped to the server's).
 - **S-5/S-7:** the listener ends the check round on the dialer's authenticated request (reply on the wire BEFORE announce, `nominated` set) and must NOT exit on `validated_rx`. `DIRECT_INITIAL_RTT` 100 ms. **S-8:** `UDP_UPGRADE_MAX_SECS` ≤ 60 s (const-asserted). **S-9:** `pair_cache` swept in `remember`, capped 256.
 - **Fase 0–3/5:** candidates capped 16; single-owner `UdpTraversalSocket`; HMAC check round only when both advertise `check-v1`; broker plan only with BOTH profiles (missing ⇒ never RelayOnly); normalized generation; `MAX_FRAME_LENGTH` 8192 fits the worst-case `UdpPunch`; never add a `UdpCandidateKind` variant (use RouterMapped); `--upnp` = managed PCP/UPnP lease.
@@ -86,12 +88,15 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 
 ### Vhost
 - Injected-response path: `flush()` after every write before parking on read; no `tokio::io::copy`; split + `try_join!` in ONE task. Gates are FlushGatedWriter mocks (loopback TLS false-passes).
+- Injection needs a whole head: unterminated request head + request headers ⇒ `431` (never forward); injected response headers skip interim `1xx` (`101` is final).
 - Backend TLS: server-side rustls client, ALPN `http/1.1` only, 10 s handshake bound, rebinds the same `provider` var; `false` path byte-identical.
 - Phase 03: bulk classified by BYTES (`BulkTicket`, 512 KiB); `choose_carrier` reduces to round-robin with no bulk; `--carriers 0` = auto (ceiling `min(4, --max-carriers)`), `SetCarrierTarget` only to `auto_carriers` clients; lowering the target never closes a carrier. QUIC `BulkSendState` demotes priority, never touches windows.
 - Phase 05: 502 synthesized in `OriginFailureResponder::poll_shutdown` (not earlier, not later); `DIRECT_OPEN_TIMEOUT` 3 s covers open + STREAM_READY; `direct_stream_opens` counts successes; `last_path` published.
 - Phase 06: benign disconnects classified by `ErrorKind`, logged `debug`; `/admin/api/v1/config` vhost section derived from the live `SharedVhostConfig`.
 - Phase 04: the concurrency tail is NOT in this code (instance network allowance) — do not re-bisect locally.
 - Fast link (`fast.<base>`): HTTPS only, never stored, label via `ReservedVhostLabel` (never a `VhostConfig` field), success = chunked terminator, two-task pump, `extract_host_from_head` parses the head only.
+
+- Access-log key = `<label>.<base_domain>` (`access_log_key`, inside `relay_vhost`), NEVER the request `Host` or other visitor data: one task + open file per key.
 
 ### Public `--udp`
 - Off ⇒ byte-identical TCP relay. ONE server QUIC endpoint for vhost + public + jump; auth keys bare label / `port:<N>` / `jump:<alias>`. Per-connection round-robin across N QUIC conns, never per-datagram. TCP pool stays warm, fallback in place. Shared `spawn_direct`/`DirectPool` — do not fork. Hole-punch flags secret-only (warn on public).
@@ -128,6 +133,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 Stock OpenSSH `-R`/`-L` → public/vhost/secret tunnels; SSH leg = TCP relay only (no UDP/carriers).
 - D1 naming: numeric port ⇒ public; label + 80/443 ⇒ vhost; label + 0 ⇒ secret provider; `vhost/`/`secret/` prefixes override; `-L` to an id ⇒ secret consumer.
 - I-SSH1: gateway off ⇒ control accept path byte-identical. I-SSH2/I-SSH8: inapplicable params always warn, never silent. I-SSH3: keepalive 1 s / reap 15 s; explicit `drop(state)` before any long-lived task tail (else `Arc<ConnState>` cycle). I-SSH4: SSH opener never writes `STREAM_READY`. I-SSH5: same-identity takeover only. I-SSH6: `shell_request` never closes nonzero. I-SSH7: info banners via `Handle::data`, never report client-local host:port; doc examples avoid `-N`. I-SSH9: post-TLS demux is ALPN-first (non-`ssh` ALPN is never SSH). I-SSH10: every server-initiated open bounded 15 s, 2 timeouts ⇒ `RunningSession::abort()`; vendored russh `WindowSizeRef.closed` (`crates/russh/HOL_FIX.md`); opener holds `Weak<ConnState>`. I-SSH11: `caller` never serialized on the mux wire; label caps 63/128. I-SSH12: `auth_rejection_time_initial = 0`, wrong credential stays 1 s.
+- `--require-tls` (off ⇒ byte-identical, T-SSH-DMX1): the demux `Direct` arm serves nothing in plaintext (HTTP ⇒ 308, else closed); needs TLS certs; SSH unaffected. Gate T-SSH-DMX9.
 - Tests: `tests/ssh_gateway_test.rs` + `sudo -n /abs/path/scripts/ssh_gateway_test.sh`.
 
 ## Version string

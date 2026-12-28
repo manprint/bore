@@ -72,11 +72,11 @@ services:
     # bound was unreachable by construction.
     #
     # The server now RECONCILES this at startup, before it binds its first
-    # listener: it raises its own SOFT limit to BORE_MAX_CONNS + 256 whenever
+    # listener: it raises its own SOFT limit to BORE_MAX_CONNS + 512 whenever
     # the HARD limit allows, and warns with both remedies when the hard limit is
     # itself short. A limit already sufficient is left alone and stays silent.
     # So this block is needed only when the container's HARD limit is below
-    # BORE_MAX_CONNS + 256, which the default Docker daemon does not do.
+    # BORE_MAX_CONNS + 512, which the default Docker daemon does not do.
     # Uncomment it if that startup warning ever appears.
     # ulimits:
     #   nofile:
@@ -253,6 +253,11 @@ services:
       - BORE_VHOST_KEY_FILE=/certs/key.pem
       - BORE_VHOST_QUIC_PORT=443
       - BORE_CONTROL_HSTS=max-age=31536000; includeSubDomains
+      # Refuse plaintext HTTP and plaintext bore on the control port (needs the
+      # TLS cert/key). Matters with BORE_SSH_GATEWAY=true, which otherwise
+      # accepts both on the TLS port; SSH is unaffected. Every client must use
+      # --to https://...
+      # - BORE_REQUIRE_TLS=true
       - BORE_VPN=true
       - BORE_VPN_POOL=10.99.0.0/16
       - BORE_VPN_MAX_LINKS=32

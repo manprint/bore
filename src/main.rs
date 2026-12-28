@@ -768,6 +768,13 @@ enum Command {
         )]
         control_hsts: String,
 
+        /// Refuse plaintext HTTP and plaintext bore on the control port: HTTP is
+        /// redirected to https:// and clients must use --to https://. Needs
+        /// --cert-file/--key-file. SSH is unaffected. Only changes behaviour with
+        /// --ssh-gateway; without it a TLS control port already refuses both.
+        #[clap(long, env = "BORE_REQUIRE_TLS")]
+        require_tls: bool,
+
         /// Path to a vhost.yml config file. Optional: the vhost frontend
         /// (subdomain-routed reverse proxy) is enabled by either this file or
         /// --vhost-base-domain. A file is only needed for reservations and
@@ -2756,6 +2763,7 @@ async fn dispatch(command: Command) -> Result<()> {
             udp_memory_budget,
             admin_token,
             control_hsts,
+            require_tls,
             vhost_config,
             vhost_base_domain,
             vhost_http_port,
@@ -2898,6 +2906,7 @@ async fn dispatch(command: Command) -> Result<()> {
             )?;
             server.set_admin_token(admin_token);
             server.set_control_hsts(&control_hsts);
+            server.set_require_tls(require_tls);
             // The `--max-conns` semaphore can only refuse gracefully while the
             // process can still open a descriptor per admitted connection. Above
             // the descriptor limit the kernel refuses first, with EMFILE, on
@@ -3023,38 +3032,31 @@ async fn dispatch(command: Command) -> Result<()> {
                 server.set_stun_alt_port(port);
             }
             if let Some(mut cfg) = vhost_cfg {
-                if let Some(domain) = vhost_base_domain {
-                    cfg.base_domain = domain;
-                }
-                if let Some(port) = vhost_http_port {
-                    cfg.http_port = port;
-                }
-                if let Some(port) = vhost_https_port {
-                    cfg.https_port = port;
-                }
-                if let Some(ref cert) = vhost_cert_file {
-                    cfg.cert_file = Some(cert.clone());
-                }
-                if let Some(key) = vhost_key_file {
-                    cfg.key_file = Some(key);
-                }
-                if let Some(ref mode_str) = vhost_mode {
-                    cfg.mode = match mode_str.as_str() {
-                        "http" => bore_cli::vhost::VhostModeCfg::Http,
-                        "https" => bore_cli::vhost::VhostModeCfg::Https,
-                        "both" => bore_cli::vhost::VhostModeCfg::Both,
-                        "redirect-https" => bore_cli::vhost::VhostModeCfg::RedirectHttps,
-                        "auto" => bore_cli::vhost::VhostModeCfg::Auto,
-                        other => {
-                            Args::command()
-                                .error(
-                                    ErrorKind::InvalidValue,
-                                    format!("unknown --vhost-mode '{other}'; expected: http, https, both, redirect-https, auto"),
-                                )
-                                .exit();
-                        }
-                    };
-                }
+                let mode = vhost_mode.as_ref().map(|mode| match mode.as_str() {
+                    "http" => bore_cli::vhost::VhostModeCfg::Http,
+                    "https" => bore_cli::vhost::VhostModeCfg::Https,
+                    "both" => bore_cli::vhost::VhostModeCfg::Both,
+                    "redirect-https" => bore_cli::vhost::VhostModeCfg::RedirectHttps,
+                    "auto" => bore_cli::vhost::VhostModeCfg::Auto,
+                    other => {
+                        Args::command()
+                            .error(
+                                ErrorKind::InvalidValue,
+                                format!("unknown --vhost-mode '{other}'; expected: http, https, both, redirect-https, auto"),
+                            )
+                            .exit();
+                    }
+                });
+                // Kept with the server: a reload of the file applies them again.
+                let overrides = bore_cli::vhost::VhostOverrides {
+                    base_domain: vhost_base_domain,
+                    mode,
+                    http_port: vhost_http_port,
+                    https_port: vhost_https_port,
+                    cert_file: vhost_cert_file.clone(),
+                    key_file: vhost_key_file,
+                };
+                overrides.apply(&mut cfg);
                 if cfg.base_domain.trim().is_empty() {
                     Args::command()
                         .error(
@@ -3065,7 +3067,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 }
                 server.set_vhost(cfg)?;
                 if let Some(ref config_path) = vhost_config {
-                    server.set_vhost_config_path(config_path.clone());
+                    server.set_vhost_config_path(config_path.clone(), overrides);
                 }
             }
             // Fast link transfer (D4/D19/D20): every input is validated in
@@ -5235,6 +5237,20 @@ mod tests {
         };
         assert_eq!(vhost_http_port, None);
         assert_eq!(vhost_https_port, None);
+    }
+
+    #[test]
+    fn server_require_tls_is_off_unless_asked() {
+        let _guard = ENV_GUARD.lock().unwrap();
+        for (argv, expected) in [
+            (vec!["bore", "server"], false),
+            (vec!["bore", "server", "--require-tls"], true),
+        ] {
+            let Command::Server { require_tls, .. } = parse_args(argv).command else {
+                panic!("expected server command");
+            };
+            assert_eq!(require_tls, expected);
+        }
     }
 
     #[test]

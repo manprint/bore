@@ -15,7 +15,6 @@ use anyhow::{bail, Context, Result};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use serde::Deserialize;
-use time;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -143,6 +142,48 @@ impl VhostMode {
     /// Whether HTTP requests should be redirected to HTTPS.
     pub fn redirects_http(self) -> bool {
         matches!(self, VhostMode::RedirectHttps)
+    }
+}
+
+/// Values given on the command line or in the environment. They win over the
+/// config file, at startup and on every reload of it.
+#[derive(Clone, Debug, Default)]
+pub struct VhostOverrides {
+    /// `--vhost-base-domain`.
+    pub base_domain: Option<String>,
+    /// `--vhost-mode`.
+    pub mode: Option<VhostModeCfg>,
+    /// `--vhost-http-port`.
+    pub http_port: Option<u16>,
+    /// `--vhost-https-port`.
+    pub https_port: Option<u16>,
+    /// `--vhost-cert-file`.
+    pub cert_file: Option<PathBuf>,
+    /// `--vhost-key-file`.
+    pub key_file: Option<PathBuf>,
+}
+
+impl VhostOverrides {
+    /// Apply the given values over `cfg`; absent ones leave the file's.
+    pub fn apply(&self, cfg: &mut VhostConfig) {
+        if let Some(domain) = &self.base_domain {
+            cfg.base_domain.clone_from(domain);
+        }
+        if let Some(mode) = self.mode {
+            cfg.mode = mode;
+        }
+        if let Some(port) = self.http_port {
+            cfg.http_port = port;
+        }
+        if let Some(port) = self.https_port {
+            cfg.https_port = port;
+        }
+        if let Some(cert) = &self.cert_file {
+            cfg.cert_file = Some(cert.clone());
+        }
+        if let Some(key) = &self.key_file {
+            cfg.key_file = Some(key.clone());
+        }
     }
 }
 
@@ -1414,16 +1455,28 @@ fn request_carrier_growth(entry: &VhostEntry, pick: &crate::pool::CarrierPick) {
     }
 }
 
+/// Access-log key (and file stem) of a routed vhost request: the registered
+/// label under the configured base domain.
+///
+/// NEVER derive it from the request's `Host`. The logger keeps one task and one
+/// open file per key for the life of the process, so a visitor-chosen key let
+/// anyone exhaust descriptors, memory and disk just by varying the port suffix
+/// or the letter case.
+fn access_log_key(subdomain: &str, base_domain: &str) -> String {
+    format!("{subdomain}.{}", base_domain.to_ascii_lowercase())
+}
+
 /// Splice one inbound public HTTP(S) connection to a registered vhost provider.
 ///
 /// `entry` is the already-resolved registry entry (carrier pool + inject headers),
 /// cloned out by the caller so no DashMap guard is held across an await. `head` is
 /// the already-read request head, forwarded (with header injection if the entry has
 /// any configured) before the bidirectional splice begins. `addr` is the remote
-/// caller's address (for logging); `subdomain` and `fqdn` are for access logging.
+/// caller's address (for logging); `subdomain` (the registered label) and
+/// `base_domain` name the access log.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_vhost(
-    mut public: impl AsyncRead + AsyncWrite + Unpin,
+    mut public: impl AsyncRead + AsyncWrite + Unpin + Send,
     addr: SocketAddr,
     entry: &VhostEntry,
     head: Vec<u8>,
@@ -1431,9 +1484,10 @@ pub async fn relay_vhost(
     gtx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     subdomain: &str,
-    fqdn: &str,
+    base_domain: &str,
     log_ctx: LogContext,
 ) -> Result<()> {
+    let fqdn = access_log_key(subdomain, base_domain);
     // Server-side Basic auth (SSH ingress only, see `VhostEntry::gateway_basic_auth`).
     // Gate before opening any provider link so an unauthorized caller never
     // consumes a carrier.
@@ -1444,6 +1498,14 @@ pub async fn relay_vhost(
             let _ = public.shutdown().await;
             return Ok(());
         }
+    }
+
+    // Injection rewrites a whole head. One too large to have been read whole (or
+    // cut off) would reach the backend with the visitor's own headers in place
+    // of the configured ones, so it is refused instead.
+    if !entry.request_headers.is_empty() && head_len(&head).is_none() {
+        debug!(subdomain, "vhost 431: request head too large to rewrite");
+        return send_head_too_large(public).await;
     }
 
     // Caller IP forwarding (Phase 3), computed up front so every branch below
@@ -1578,34 +1640,35 @@ pub async fn relay_vhost(
     }
 
     // Pure-splice path: the already-read head is forwarded as-is, borrowed. The
-    // original head then moves on to the access-log context untouched — no
-    // per-request copy.
+    // original stays untouched for the access log — no per-request copy.
     let rewritten =
         (!entry.request_headers.is_empty()).then(|| rewrite_head(&head, &entry.request_headers));
     provider
         .write_all(rewritten.as_deref().unwrap_or(&head))
         .await?;
     drop(rewritten);
-    let head_for_logging = head;
 
     let _guard = crate::admin::ActiveGuard::new(active);
 
-    if entry.response_headers.is_empty() {
-        let buf = proxy_buffer_size();
-        // Count bytes LIVE as they flow (per-subdomain + global), not only on
-        // close, so the admin Vhost TX/RX columns update for open connections.
-        let counted = crate::shared::CountingStream::new(
-            public,
-            entry.relay_rx_bytes.clone(),
-            entry.relay_tx_bytes.clone(),
-            grx.clone(),
-            gtx.clone(),
-        )
-        .watching_bulk(std::sync::Arc::clone(&bulk_ticket));
-        // Wrap in tap if logger is present (Phase 2.2 — I-WL1 guard).
-        let result = if let Some(ref logger) = log_ctx.logger {
+    // Count bytes LIVE as they flow (per-subdomain + global), not only on
+    // close, so the admin Vhost TX/RX columns update for open connections.
+    // Wrapping the public side captures both directions: request bytes are
+    // read from it, response bytes are written to it.
+    let counted = crate::shared::CountingStream::new(
+        public,
+        entry.relay_rx_bytes.clone(),
+        entry.relay_tx_bytes.clone(),
+        grx.clone(),
+        gtx.clone(),
+    )
+    .watching_bulk(std::sync::Arc::clone(&bulk_ticket));
+
+    // Both relay paths share the access-log tap (Phase 2.2 — I-WL1 guard), so
+    // every request of a keep-alive connection is logged either way.
+    let public: Box<dyn mux::Duplex + '_> = match log_ctx.logger {
+        Some(ref logger) => {
             let tx = logger.sender_for(
-                fqdn,
+                &fqdn,
                 crate::weblog::PathLayout::SubdomainFolder {
                     subdomain: subdomain.to_string(),
                 },
@@ -1616,96 +1679,64 @@ pub async fn relay_vhost(
                 tx,
                 log_ctx.dropped.clone(),
             );
+            inject_consumed_head(&mut tap, &head);
+            Box::new(tap)
+        }
+        None => Box::new(counted),
+    };
 
-            // The request head was already consumed by handle_http/handle_https before
-            // the tap was attached. Parse it here and inject into the tap so it can be
-            // paired with the response (I-WL2).
-            // BUG-1 fix: also compute body_len and pass it to prime the parser's body-skip state.
-            if let Ok(req_head) = std::str::from_utf8(&head_for_logging) {
-                let mut headers = [httparse::EMPTY_HEADER; 64];
-                let mut req = httparse::Request::new(&mut headers);
-                if let Ok(httparse::Status::Complete(_)) = req.parse(req_head.as_bytes()) {
-                    let method = req.method.unwrap_or("").to_string();
-                    let path = req.path.unwrap_or("").to_string();
-                    let version = match req.version {
-                        Some(0) => "HTTP/1.0".to_string(),
-                        Some(1) => "HTTP/1.1".to_string(),
-                        _ => "HTTP/?".to_string(),
-                    };
-                    let mut referer = None;
-                    let mut user_agent = None;
-                    for h in req.headers.iter().filter(|h| !h.name.is_empty()) {
-                        match h.name.to_lowercase().as_str() {
-                            "referer" => {
-                                referer = String::from_utf8(h.value.to_vec()).ok();
-                            }
-                            "user-agent" => {
-                                user_agent = String::from_utf8(h.value.to_vec()).ok();
-                            }
-                            _ => {}
-                        }
-                    }
-                    let body_len = crate::weblog::body_length(req.headers);
-                    tap.inject_pending_request(
-                        method, path, version, referer, user_agent, body_len,
-                    );
-                }
-            }
-
-            // Phase 05.2: `OriginFailureResponder` turns "provider closed with
-            // no response at all" — what a failed connect to the origin looks
-            // like from here — into a 502 instead of the bare connection close
-            // that `http=000` reports. It wraps the counting/logging side, so
-            // the synthesized response is counted and logged like any other.
-            let mut tap = OriginFailureResponder::new(tap);
-            tokio::io::copy_bidirectional_with_sizes(&mut tap, &mut provider, buf, buf).await?
-        } else {
-            let mut counted = OriginFailureResponder::new(counted);
-            tokio::io::copy_bidirectional_with_sizes(&mut counted, &mut provider, buf, buf).await?
-        };
-        // Byte counts are accumulated LIVE by `CountingStream` (per-subdomain +
-        // global) as bytes flow; nothing to add on close.
-        let _ = result;
+    if entry.response_headers.is_empty() {
+        let buf = proxy_buffer_size();
+        // Phase 05.2: `OriginFailureResponder` turns "provider closed with no
+        // response at all" — what a failed connect to the origin looks like
+        // from here — into a 502 instead of the bare connection close that
+        // `http=000` reports. It wraps the counting/logging side, so the
+        // synthesized response is counted and logged like any other.
+        let mut public = OriginFailureResponder::new(public);
+        // Byte counts are accumulated LIVE by `CountingStream` as bytes flow;
+        // nothing to add on close.
+        let _ =
+            tokio::io::copy_bidirectional_with_sizes(&mut public, &mut provider, buf, buf).await?;
         return Ok(());
     }
 
-    // BUG-2 fix: thread logging context and request head to relay_response_injected.
-    let log_context = log_ctx.logger.as_ref().map(|logger| ResponseLogContext {
-        head: head_for_logging,
-        logger: logger.clone(),
-        dropped: log_ctx.dropped.clone(),
-        addr,
-        subdomain: subdomain.to_string(),
-        fqdn: fqdn.to_string(),
-    });
+    relay_response_injected(public, provider, &entry.response_headers).await
+}
 
-    // Count bytes LIVE on the response-header-injection path too (this path
-    // previously never updated the per-subdomain/global counters at all).
-    // Wrapping the public side captures both directions: request bytes are read
-    // from it, response bytes are written to it.
-    let counted_public = crate::shared::CountingStream::new(
-        public,
-        entry.relay_rx_bytes.clone(),
-        entry.relay_tx_bytes.clone(),
-        grx.clone(),
-        gtx.clone(),
-    )
-    .watching_bulk(std::sync::Arc::clone(&bulk_ticket));
-    relay_response_injected(
-        counted_public,
-        provider,
-        &entry.response_headers,
-        log_context,
-    )
-    .await?;
-    Ok(())
+/// Hand the tap the request head that was consumed before it was attached, so
+/// it can be paired with the response (I-WL2) and its body skipped.
+fn inject_consumed_head<S: AsyncRead + AsyncWrite + Unpin>(
+    tap: &mut crate::weblog::HttpAccessTap<S>,
+    head: &[u8],
+) {
+    // The buffer may carry body bytes past the head, not necessarily UTF-8.
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    if !matches!(req.parse(head), Ok(httparse::Status::Complete(_))) {
+        return;
+    }
+    let method = req.method.unwrap_or("").to_string();
+    let path = req.path.unwrap_or("").to_string();
+    let version = match req.version {
+        Some(0) => "HTTP/1.0".to_string(),
+        Some(1) => "HTTP/1.1".to_string(),
+        _ => "HTTP/?".to_string(),
+    };
+    let header = |name: &str| {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .and_then(|h| String::from_utf8(h.value.to_vec()).ok())
+    };
+    let (referer, user_agent) = (header("referer"), header("user-agent"));
+    let body_len = crate::weblog::body_length(req.headers);
+    tap.inject_pending_request(method, path, version, referer, user_agent, body_len);
 }
 
 async fn relay_response_injected(
     public: impl AsyncRead + AsyncWrite + Unpin,
     provider: impl AsyncRead + AsyncWrite + Unpin,
     inject: &[(String, String)],
-    log_context: Option<ResponseLogContext>,
 ) -> Result<()> {
     let (mut public_read, mut public_write) = tokio::io::split(public);
     let (mut provider_read, mut provider_write) = tokio::io::split(provider);
@@ -1714,7 +1745,18 @@ async fn relay_response_injected(
         async { copy_one_direction_with_shutdown(&mut public_read, &mut provider_write).await };
 
     let forward_response = async {
-        let response_head = read_head_async(&mut provider_read).await?;
+        let mut response_head = read_head_async(&mut provider_read).await?;
+        // Interim responses pass through untouched: the headers belong to the
+        // final one, which may already be in the same read. Flushed at once,
+        // because the peer may hold its body back until it sees them.
+        while let Some(end) =
+            head_len(&response_head).filter(|_| is_interim_response(&response_head))
+        {
+            public_write.write_all(&response_head[..end]).await?;
+            public_write.flush().await?;
+            response_head.drain(..end);
+            read_head_into(&mut provider_read, &mut response_head).await?;
+        }
         if response_head.is_empty() {
             // Phase 05.2, the header-injection path's half of the same failure:
             // no response head at all means the provider never reached its
@@ -1727,63 +1769,6 @@ async fn relay_response_injected(
             let rewritten = rewrite_head(&response_head, inject);
             public_write.write_all(&rewritten).await?;
             public_write.flush().await?;
-        }
-
-        // BUG-2 fix: emit one access log entry if logger is present.
-        // MVP: only the first request on a response-rewrite keep-alive connection is logged.
-        if let Some(log_ctx) = log_context {
-            // Parse request line and headers from the already-read head.
-            if let Ok(req_head_str) = std::str::from_utf8(&log_ctx.head) {
-                let mut headers = [httparse::EMPTY_HEADER; 64];
-                let mut req = httparse::Request::new(&mut headers);
-                if let Ok(httparse::Status::Complete(_)) = req.parse(req_head_str.as_bytes()) {
-                    let method = req.method.unwrap_or("").to_string();
-                    let path = req.path.unwrap_or("").to_string();
-                    let version = match req.version {
-                        Some(0) => "HTTP/1.0".to_string(),
-                        Some(1) => "HTTP/1.1".to_string(),
-                        _ => "HTTP/?".to_string(),
-                    };
-                    let mut referer = None;
-                    let mut user_agent = None;
-                    for h in req.headers.iter().filter(|h| !h.name.is_empty()) {
-                        match h.name.to_lowercase().as_str() {
-                            "referer" => {
-                                referer = String::from_utf8(h.value.to_vec()).ok();
-                            }
-                            "user-agent" => {
-                                user_agent = String::from_utf8(h.value.to_vec()).ok();
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Parse response status code from response_head.
-                    let mut resp_headers = [httparse::EMPTY_HEADER; 64];
-                    let mut resp = httparse::Response::new(&mut resp_headers);
-                    if let Ok(httparse::Status::Complete(_)) = resp.parse(&response_head) {
-                        let status = resp.code.unwrap_or(0);
-                        let rec = crate::weblog::AccessRecord::http(
-                            time::OffsetDateTime::now_utc(),
-                            Some(log_ctx.addr.ip().to_string()),
-                            method,
-                            path,
-                            version,
-                            status,
-                            0, // bytes_sent: best-effort 0 (counting would require copying body path)
-                            referer,
-                            user_agent,
-                        );
-                        let tx = log_ctx.logger.sender_for(
-                            &log_ctx.fqdn,
-                            crate::weblog::PathLayout::SubdomainFolder {
-                                subdomain: log_ctx.subdomain.clone(),
-                            },
-                        );
-                        crate::weblog::try_log(&tx, rec, &log_ctx.dropped);
-                    }
-                }
-            }
         }
 
         copy_one_direction_with_shutdown(&mut provider_read, &mut public_write).await
@@ -1914,22 +1899,6 @@ pub struct LogContext {
     pub dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// Logging context for response-header-injected relay path.
-struct ResponseLogContext {
-    /// Request head (already parsed in handle_http/handle_https).
-    head: Vec<u8>,
-    /// Logger reference.
-    logger: Arc<crate::weblog::AccessLogger>,
-    /// Dropped-record counter.
-    dropped: Arc<std::sync::atomic::AtomicU64>,
-    /// Caller's socket address.
-    addr: SocketAddr,
-    /// Subdomain label.
-    subdomain: String,
-    /// FQDN for log file.
-    fqdn: String,
-}
-
 // ─── Frontend handlers ────────────────────────────────────────────────────────
 
 /// Handle one inbound HTTP connection on the vhost frontend port.
@@ -2008,7 +1977,6 @@ pub async fn handle_http(
         return Ok(());
     }
 
-    let fqdn = host.unwrap_or("").to_string();
     relay_vhost(
         stream,
         addr,
@@ -2018,7 +1986,7 @@ pub async fn handle_http(
         gtx,
         Arc::clone(&entry.active),
         &sub,
-        &fqdn,
+        base_domain,
         log_ctx,
     )
     .await
@@ -2098,7 +2066,6 @@ pub async fn handle_https(
         return send_bad_gateway(tls_stream).await;
     };
 
-    let fqdn = host.unwrap_or("").to_string();
     relay_vhost(
         tls_stream,
         addr,
@@ -2108,7 +2075,7 @@ pub async fn handle_https(
         gtx,
         Arc::clone(&entry.active),
         &sub,
-        &fqdn,
+        base_domain,
         log_ctx,
     )
     .await
@@ -2116,24 +2083,64 @@ pub async fn handle_https(
 
 /// Read up to `\r\n\r\n` from any `AsyncRead + Unpin` stream, capped at 16 KiB.
 pub(crate) async fn read_head_async<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(512);
+    read_head_into(stream, &mut buf).await?;
+    Ok(buf)
+}
+
+/// [`read_head_async`] on top of bytes already read into `buf`.
+async fn read_head_into<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> Result<()> {
     use tokio::io::AsyncReadExt;
     const MAX: usize = 16 * 1024;
-    let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
-    loop {
+    // Scan only the newly-read region (plus 3 bytes of overlap) for the
+    // terminator instead of re-scanning the whole buffer each iteration.
+    let mut scan_from = 0;
+    while head_len(&buf[scan_from..]).is_none() && buf.len() < MAX {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
-        // Scan only the newly-read region (plus 3 bytes of overlap) for the
-        // terminator instead of re-scanning the whole buffer each iteration.
-        let scan_from = buf.len().saturating_sub(3);
+        scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
-        if buf[scan_from..].windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX {
-            break;
-        }
     }
-    Ok(buf)
+    Ok(())
+}
+
+/// Length of the first head in `buf`, terminator included, if it is complete.
+fn head_len(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| at + 4)
+}
+
+/// Whether `head` starts with an interim response (`100 Continue`, `103 Early
+/// Hints`), which the real one follows. `101` ends the HTTP exchange, so it is
+/// not one.
+fn is_interim_response(head: &[u8]) -> bool {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut headers);
+    matches!(response.parse(head), Ok(httparse::Status::Complete(_)))
+        && response
+            .code
+            .is_some_and(|code| (100..200).contains(&code) && code != 101)
+}
+
+/// Answer `431` and close. The peer is usually still sending that head, so
+/// close with a FIN and drain: a reset would discard the answer.
+async fn send_head_too_large<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> Result<()> {
+    let _ = stream
+        .write_all(
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(
+        NETWORK_TIMEOUT,
+        tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+    )
+    .await;
+    Ok(())
 }
 
 /// Send a minimal 502 Bad Gateway response and close. Generic over the stream so
@@ -2190,7 +2197,8 @@ pub(crate) fn extract_host_from_head(head: &[u8]) -> Option<&str> {
 
 /// Poll the vhost config + cert/key files every 2 s.
 ///
-/// On a `vhost.yml` change the config is re-parsed and hot-swapped. On a cert/key
+/// On a `vhost.yml` change the config is re-parsed, `overrides` are applied over
+/// it again, and the result is hot-swapped. On a cert/key
 /// change — whether the file *contents* changed (mtime) or the config repointed to
 /// a different file (path) — the TLS acceptor is atomically swapped so in-flight
 /// connections are unaffected.
@@ -2202,6 +2210,7 @@ pub async fn run_reload_task(
     vhost_config: Option<SharedVhostConfig>,
     vhost_tls: Arc<RwLock<Option<Arc<TlsAcceptor>>>>,
     config_path: Option<PathBuf>,
+    overrides: VhostOverrides,
 ) {
     let Some(cfg_lock) = vhost_config else {
         return;
@@ -2237,7 +2246,12 @@ pub async fn run_reload_task(
                 cfg_mtime = new_cfg_mtime;
                 match std::fs::read_to_string(path) {
                     Ok(yaml) => match parse_config(&yaml) {
-                        Ok(new_cfg) => {
+                        Ok(mut new_cfg) => {
+                            overrides.apply(&mut new_cfg);
+                            if new_cfg.base_domain.trim().is_empty() {
+                                warn!("vhost config reload has no base domain; keeping old config");
+                                continue;
+                            }
                             let new_cert = new_cfg.cert_file.clone();
                             let new_key = new_cfg.key_file.clone();
                             let paths_changed = new_cert != cert_path || new_key != key_path;
@@ -2785,7 +2799,7 @@ reservations:
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&entry.active),
             "sub",
-            "sub.example.com",
+            "example.com",
             LogContext {
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
@@ -2820,7 +2834,7 @@ reservations:
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&entry.active),
             "sub",
-            "sub.example.com",
+            "example.com",
             LogContext {
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
@@ -2947,7 +2961,7 @@ reservations:
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&entry.active),
             "sub",
-            "sub.example.com",
+            "example.com",
             LogContext {
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
@@ -3347,7 +3361,7 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, None));
+        let mut fut = Box::pin(relay_response_injected(public, provider, &inject));
         assert!(
             poll_once(&mut fut).is_pending(),
             "keep-alive relay must park, not complete"
@@ -3449,7 +3463,7 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, None));
+        let mut fut = Box::pin(relay_response_injected(public, provider, &inject));
         // The public side is a keep-alive park, so the request half never
         // finishes; polling until the response half has done its work is enough.
         let _ = poll_once(&mut fut);

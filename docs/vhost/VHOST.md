@@ -107,9 +107,15 @@ Headers are merged at registration time:
    (`copy_bidirectional`) with zero overhead — multi-GB file transfers work at full speed.
 
 **MVP limitation:** headers are injected on the **first request head** and the
-**first response head** of each TCP connection. Subsequent keep-alive exchanges are
-spliced raw (headers not re-injected). Full per-request / per-response rewriting
-is future work.
+**first final response head** of each TCP connection (interim `1xx` responses other
+than `101` pass through untouched). Subsequent keep-alive exchanges are spliced raw
+(headers not re-injected), so an injected header is **not** a security control. Full
+per-request / per-response rewriting is future work.
+
+A route with request headers to inject answers `431` to a request head larger than
+16 KiB: it could only be forwarded unrewritten, with the visitor's own headers in place
+of the configured ones. Routes without request headers splice it through. A response
+head larger than 16 KiB is forwarded unrewritten.
 
 ---
 

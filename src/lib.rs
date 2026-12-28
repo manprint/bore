@@ -48,6 +48,7 @@ pub mod mux;
 pub mod pool;
 #[cfg(feature = "udp")]
 pub mod portmap;
+mod preauth;
 pub mod prefixed;
 pub mod reconnect;
 pub mod secret;

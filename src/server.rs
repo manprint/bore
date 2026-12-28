@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{io, ops::RangeInclusive, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
+#[cfg(feature = "ssh-gateway")]
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 // `Semaphore` (conn_permits) and `mpsc` (carrier token channel) are used on the
 // default build; only `vpn_link_permits` is vpn-gated. Keep the import
@@ -25,6 +27,7 @@ use crate::edge;
 use crate::holepunch;
 use crate::mux;
 use crate::pool::{self, Carrier, CarrierPool, PendingCarriers, TokenGuard};
+use crate::preauth;
 use crate::prefixed::{ConnSecurity, Prefixed};
 use crate::secret::{self, Registry, UdpRegistry};
 use crate::shared::{
@@ -68,6 +71,21 @@ pub const DEFAULT_MAX_CONNS: usize = 1024;
 /// Default cap on the number of parallel TCP carrier connections a single tunnel
 /// may use for its data path. Overridable with [`Server::set_max_carriers`].
 pub const DEFAULT_MAX_CARRIERS: u16 = 16;
+
+/// How long a bore peer has to open its control substream after connecting.
+const CONTROL_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pre-authentication capacity of a server that has not started listening;
+/// [`Server::listen`] replaces it before the first accept.
+const MAX_PENDING_BEFORE_LISTEN: usize = 256;
+
+/// An unidentified connection was dropped to make room: it counts as a
+/// rejection, the operator's signal that connections arrive faster than they
+/// identify themselves.
+fn note_eviction(rejections: &AtomicU64) {
+    rejections.fetch_add(1, Ordering::Relaxed);
+    debug!("dropped the oldest unidentified connection: too many pending");
+}
 
 /// Default HSTS value served on HTTPS control-port HTTP responses.
 pub const DEFAULT_CONTROL_HSTS: &str = "max-age=31536000; includeSubDomains";
@@ -505,6 +523,17 @@ pub struct Server {
     /// Optional HSTS value added to HTTPS control-port HTTP responses.
     control_hsts: Option<String>,
 
+    /// `--require-tls`: refuse plaintext HTTP and plaintext bore on the control
+    /// port. Only the `--ssh-gateway` demux accepts them on a TLS-configured
+    /// port; without it the TLS acceptor already refuses both.
+    require_tls: bool,
+
+    /// Control connections that have not identified themselves yet.
+    pre_auth: Arc<preauth::Gate>,
+
+    /// Explicit capacity for `pre_auth`; `None` = derived in `listen`.
+    max_pending: Option<usize>,
+
     /// Registry of live vhost providers, keyed by subdomain label.
     vhost_registry: VhostRegistry,
 
@@ -537,6 +566,9 @@ pub struct Server {
 
     /// Path to the vhost config file, retained for the hot-reload task.
     vhost_config_path: Option<PathBuf>,
+
+    /// Flag/environment values that every reload of that file must keep.
+    vhost_overrides: vhost::VhostOverrides,
 
     /// Web-transfer room registry; `None` keeps every legacy path unchanged.
     /// Exactly one shared registry per enabled server, built once from the
@@ -718,6 +750,9 @@ impl Server {
             admin: AdminRegistry::default(),
             admin_token: None,
             control_hsts: Some(DEFAULT_CONTROL_HSTS.to_string()),
+            require_tls: false,
+            pre_auth: preauth::Gate::new(MAX_PENDING_BEFORE_LISTEN),
+            max_pending: None,
             vhost_registry: VhostRegistry::default(),
             ssh_jump_base_domain: None,
             ssh_jump_registry: crate::ssh_jump::SshJumpRegistry::default(),
@@ -728,6 +763,7 @@ impl Server {
             vhost_quic_port_explicit: false,
             pending_vhost_udp: vhost::PendingVhostUdp::default(),
             vhost_config_path: None,
+            vhost_overrides: Default::default(),
             web_transfer: None,
             web_transfer_view: None,
             fast_link: None,
@@ -942,6 +978,18 @@ impl Server {
     /// Enable TLS on the control connection using the given acceptor.
     pub fn set_tls(&mut self, acceptor: TlsAcceptor) {
         self.tls = Some(acceptor);
+    }
+
+    /// Override how many control connections may be unidentified at once. The
+    /// default follows the descriptor limit (see `preauth::capacity`).
+    pub fn set_max_pending_connections(&mut self, capacity: usize) {
+        self.max_pending = Some(capacity);
+    }
+
+    /// Refuse plaintext HTTP and plaintext bore on the control port. Needs TLS
+    /// ([`Server::set_tls`]): [`Server::listen`] fails otherwise.
+    pub fn set_require_tls(&mut self, require_tls: bool) {
+        self.require_tls = require_tls;
     }
 
     /// Set the path to the control TLS certificate file.
@@ -1456,9 +1504,12 @@ impl Server {
         Ok(())
     }
 
-    /// Store the path to the vhost config file so the hot-reload task can poll it.
-    pub fn set_vhost_config_path(&mut self, path: PathBuf) {
+    /// Store the path to the vhost config file so the hot-reload task can poll
+    /// it, with the overrides already applied to the config given to
+    /// [`Server::set_vhost`].
+    pub fn set_vhost_config_path(&mut self, path: PathBuf, overrides: vhost::VhostOverrides) {
         self.vhost_config_path = Some(path);
+        self.vhost_overrides = overrides;
     }
 
     /// Set the access logger (Phase 2.3 — server-side integration).
@@ -1558,6 +1609,18 @@ impl Server {
 
     /// Start the server, listening for new connections.
     pub async fn listen(self) -> Result<()> {
+        if self.require_tls && self.tls.is_none() {
+            bail!("--require-tls needs TLS on the control port: set --cert-file and --key-file");
+        }
+        // Nothing holds a `--max-conns` permit yet, so the available count IS
+        // the configured bound.
+        let capacity = self.max_pending.unwrap_or_else(|| {
+            preauth::capacity(
+                self.conn_permits.available_permits(),
+                crate::fdlimit::soft_limit(),
+            )
+        });
+        self.pre_auth.set_capacity(capacity);
         let this = Arc::new(self);
         let listener = bind_startup_listener("control", this.bind_addr, this.control_port).await?;
         info!(
@@ -1747,6 +1810,7 @@ impl Server {
                 this2.vhost_config.clone(),
                 this2.vhost_tls.clone(),
                 this2.vhost_config_path.clone(),
+                this2.vhost_overrides.clone(),
             ));
         }
 
@@ -2122,10 +2186,17 @@ impl Server {
                                     }
                                 };
                                 let gateway = Arc::clone(&gateway);
+                                let gate = Arc::clone(&this2.pre_auth);
+                                let rejections = Arc::clone(&this2.conn_rejections);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = gateway.serve_connection(stream, addr).await;
-                                    log_ssh_gateway_outcome(result, addr);
+                                    let connection = async move {
+                                        let result = gateway.serve_connection(stream, addr).await;
+                                        log_ssh_gateway_outcome(result, addr);
+                                    };
+                                    if gate.run(connection).await {
+                                        note_eviction(&rejections);
+                                    }
                                 });
                             }
                             Err(err) => warn!(%err, "ssh gateway accept error"),
@@ -2139,127 +2210,180 @@ impl Server {
             let (stream, addr) = listener.accept().await?;
             tune_tcp(&stream);
             let this = Arc::clone(&this);
-            tokio::spawn(
-                async move {
-                    info!("incoming connection");
+            let gate = Arc::clone(&this.pre_auth);
+            let rejections = Arc::clone(&this.conn_rejections);
+            let connection = async move {
+                info!("incoming connection");
 
-                    // Control-port demux (Phase 6, D8): when the SSH gateway is
-                    // enabled, classify the connection before anything else so
-                    // ONE port serves SSH alongside TLS/HTTP/native bore. I-1:
-                    // with the gateway disabled (or the feature compiled out)
-                    // this whole `if` is skipped — no added read, no timeout, no
-                    // wrapper — and the unchanged legacy code below runs exactly
-                    // as it always has, on the untouched `stream`.
-                    #[cfg(feature = "ssh-gateway")]
-                    if let Some(gateway) = this.ssh_gateway.clone() {
-                        match sshgw::demux_pre_tls(stream).await {
-                            sshgw::PreTlsRoute::Ssh(ssh_stream) => {
-                                let result = gateway.serve_connection(ssh_stream, addr).await;
-                                log_ssh_gateway_outcome(result, addr);
-                                return;
-                            }
-                            sshgw::PreTlsRoute::Tls(prefixed) => {
-                                let result = match &this.tls {
-                                    // ALPN-aware accept: classify the ClientHello
-                                    // BEFORE the post-TLS silence peek. A browser
-                                    // preconnect/pool spare completes TLS and then
-                                    // idles past SSH_PEEK_TIMEOUT before its first
-                                    // request, so "silence means SSH" alone handed
-                                    // real HTTPS connections to russh (its banner
-                                    // surfaced in the page; poisoned sockets hung
-                                    // in the browser pool). Browsers always offer
-                                    // ALPN; a stock `openssl s_client` ProxyCommand
-                                    // (SSH-over-TLS, D4) offers none and keeps the
-                                    // silence-peek path.
-                                    Some(acceptor) => match bounded_tls_handshake(
-                                        sshgw::accept_tls_with_alpn(
-                                            Arc::clone(acceptor.config()),
-                                            prefixed,
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        Ok((tls, sshgw::AlpnRoute::Ssh)) => {
-                                            let result = gateway.serve_connection(tls, addr).await;
-                                            log_ssh_gateway_outcome(result, addr);
-                                            return;
-                                        }
-                                        Ok((tls, sshgw::AlpnRoute::NotSsh)) => {
-                                            this.route_connection_known_http(tls, addr).await
-                                        }
-                                        Ok((tls, sshgw::AlpnRoute::Unknown)) => {
-                                            match sshgw::demux_post_tls(tls).await {
-                                                // SSH-over-TLS (D4): a `ProxyCommand`
-                                                // tunneling ssh through this TLS
-                                                // connection.
-                                                sshgw::PostTlsRoute::Ssh(ssh_tls) => {
-                                                    let result = gateway
-                                                        .serve_connection(ssh_tls, addr)
-                                                        .await;
-                                                    log_ssh_gateway_outcome(result, addr);
-                                                    return;
-                                                }
-                                                sshgw::PostTlsRoute::NotSsh(tls2) => {
-                                                    this.route_connection(tls2, addr).await
-                                                }
+                // Control-port demux (Phase 6, D8): when the SSH gateway is
+                // enabled, classify the connection before anything else so
+                // ONE port serves SSH alongside TLS/HTTP/native bore. I-1:
+                // with the gateway disabled (or the feature compiled out)
+                // this whole `if` is skipped — no added read, no timeout, no
+                // wrapper — and the unchanged legacy code below runs exactly
+                // as it always has, on the untouched `stream`.
+                #[cfg(feature = "ssh-gateway")]
+                if let Some(gateway) = this.ssh_gateway.clone() {
+                    match sshgw::demux_pre_tls(stream).await {
+                        sshgw::PreTlsRoute::Ssh(ssh_stream) => {
+                            let result = gateway.serve_connection(ssh_stream, addr).await;
+                            log_ssh_gateway_outcome(result, addr);
+                            return;
+                        }
+                        sshgw::PreTlsRoute::Tls(prefixed) => {
+                            let result = match &this.tls {
+                                // ALPN-aware accept: classify the ClientHello
+                                // BEFORE the post-TLS silence peek. A browser
+                                // preconnect/pool spare completes TLS and then
+                                // idles past SSH_PEEK_TIMEOUT before its first
+                                // request, so "silence means SSH" alone handed
+                                // real HTTPS connections to russh (its banner
+                                // surfaced in the page; poisoned sockets hung
+                                // in the browser pool). Browsers always offer
+                                // ALPN; a stock `openssl s_client` ProxyCommand
+                                // (SSH-over-TLS, D4) offers none and keeps the
+                                // silence-peek path.
+                                Some(acceptor) => match bounded_tls_handshake(
+                                    sshgw::accept_tls_with_alpn(
+                                        Arc::clone(acceptor.config()),
+                                        prefixed,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok((tls, sshgw::AlpnRoute::Ssh)) => {
+                                        let result = gateway.serve_connection(tls, addr).await;
+                                        log_ssh_gateway_outcome(result, addr);
+                                        return;
+                                    }
+                                    Ok((tls, sshgw::AlpnRoute::NotSsh)) => {
+                                        this.route_connection_known_http(tls, addr).await
+                                    }
+                                    Ok((tls, sshgw::AlpnRoute::Unknown)) => {
+                                        match sshgw::demux_post_tls(tls).await {
+                                            // SSH-over-TLS (D4): a `ProxyCommand`
+                                            // tunneling ssh through this TLS
+                                            // connection.
+                                            sshgw::PostTlsRoute::Ssh(ssh_tls) => {
+                                                let result =
+                                                    gateway.serve_connection(ssh_tls, addr).await;
+                                                log_ssh_gateway_outcome(result, addr);
+                                                return;
+                                            }
+                                            sshgw::PostTlsRoute::NotSsh(tls2) => {
+                                                this.route_connection(tls2, addr).await
                                             }
                                         }
-                                        Err(err) => {
-                                            log_tls_handshake_failure(&err);
-                                            return;
-                                        }
-                                    },
-                                    // No TLS configured on this port, yet the
-                                    // first byte still looked like a
-                                    // ClientHello: per the plan, do not invent
-                                    // TLS handling here — hand it to the
-                                    // existing routing exactly like any other
-                                    // non-SSH byte, which will reject it
-                                    // exactly as it does today.
-                                    None => this.route_connection(prefixed, addr).await,
-                                };
-                                match result {
-                                    Ok(_) => info!("connection exited"),
-                                    Err(err) => log_connection_exit(&err),
-                                }
+                                    }
+                                    Err(err) => {
+                                        log_tls_handshake_failure(&err);
+                                        return;
+                                    }
+                                },
+                                // No TLS configured on this port, yet the
+                                // first byte still looked like a
+                                // ClientHello: per the plan, do not invent
+                                // TLS handling here — hand it to the
+                                // existing routing exactly like any other
+                                // non-SSH byte, which will reject it
+                                // exactly as it does today.
+                                None => this.route_connection(prefixed, addr).await,
+                            };
+                            match result {
+                                Ok(_) => info!("connection exited"),
+                                Err(err) => log_connection_exit(&err),
+                            }
+                            return;
+                        }
+                        sshgw::PreTlsRoute::Direct(prefixed) => {
+                            // `--require-tls`: nothing is served in
+                            // plaintext. SSH is classified before this arm
+                            // and is unaffected.
+                            if this.require_tls {
+                                this.refuse_plaintext(prefixed).await;
                                 return;
                             }
-                            sshgw::PreTlsRoute::Direct(prefixed) => {
-                                // Plain HTTP or plain bore: bypass any
-                                // configured TLS acceptor entirely (T-SSH-DMX1
-                                // — a plain client keeps working on a port
-                                // that also serves TLS).
-                                let result = this.route_connection(prefixed, addr).await;
-                                match result {
-                                    Ok(_) => info!("connection exited"),
-                                    Err(err) => log_connection_exit(&err),
-                                }
-                                return;
+                            // Plain HTTP or plain bore: bypass any
+                            // configured TLS acceptor entirely (T-SSH-DMX1
+                            // — a plain client keeps working on a port
+                            // that also serves TLS).
+                            let result = this.route_connection(prefixed, addr).await;
+                            match result {
+                                Ok(_) => info!("connection exited"),
+                                Err(err) => log_connection_exit(&err),
                             }
+                            return;
                         }
                     }
+                }
 
-                    // The TLS handshake (if any) runs here, off the accept path.
-                    let result = match &this.tls {
-                        Some(acceptor) => {
-                            match bounded_tls_handshake(acceptor.accept(stream)).await {
-                                Ok(tls) => this.route_connection(tls, addr).await,
-                                Err(err) => {
-                                    log_tls_handshake_failure(&err);
-                                    return;
-                                }
-                            }
+                // The TLS handshake (if any) runs here, off the accept path.
+                let result = match &this.tls {
+                    Some(acceptor) => match bounded_tls_handshake(acceptor.accept(stream)).await {
+                        Ok(tls) => this.route_connection(tls, addr).await,
+                        Err(err) => {
+                            log_tls_handshake_failure(&err);
+                            return;
                         }
-                        None => this.route_connection(stream, addr).await,
-                    };
-                    match result {
-                        Ok(_) => info!("connection exited"),
-                        Err(err) => log_connection_exit(&err),
+                    },
+                    None => this.route_connection(stream, addr).await,
+                };
+                match result {
+                    Ok(_) => info!("connection exited"),
+                    Err(err) => log_connection_exit(&err),
+                }
+            };
+            tokio::spawn(
+                async move {
+                    if gate.run(connection).await {
+                        note_eviction(&rejections);
                     }
                 }
                 .instrument(info_span!("control", ?addr)),
             );
         }
+    }
+
+    /// `--require-tls`: close a plaintext control-port connection without
+    /// serving it. HTTP is redirected to `https://`; anything else is a bore
+    /// client that dialed without `https://`, which reports the closed
+    /// connection as a wrong `--to` scheme.
+    #[cfg(feature = "ssh-gateway")]
+    async fn refuse_plaintext<S: mux::Transport>(&self, mut stream: Prefixed<S>) {
+        let mut first = [0u8; 1];
+        let read = timeout(NETWORK_TIMEOUT, stream.read(&mut first)).await;
+        if !matches!(read, Ok(Ok(1))) {
+            return;
+        }
+        let mut stream = Prefixed::new(first.to_vec(), stream);
+        if admin_http::is_http_first_byte(first[0]) {
+            debug!("redirecting a plaintext HTTP request to https (--require-tls)");
+            if let Ok(Ok(head)) =
+                timeout(NETWORK_TIMEOUT, vhost::read_head_async(&mut stream)).await
+            {
+                // 443 is used only when `Host` names no port.
+                let _ = edge::write_https_redirect(
+                    &mut stream,
+                    &head,
+                    443,
+                    self.bind_domain.as_deref(),
+                )
+                .await;
+            }
+        } else if first[0] == 0 {
+            // yamux version 0: a real bore client, worth telling the operator.
+            warn!("refused a plaintext bore connection (--require-tls): use --to https://...");
+        } else {
+            debug!("refused a plaintext connection (--require-tls)");
+        }
+        // Close with a FIN: dropping a socket that still has unread bytes sends
+        // a RST, which can discard the answer before the peer reads it.
+        let _ = stream.shutdown().await;
+        let _ = timeout(
+            NETWORK_TIMEOUT,
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+        )
+        .await;
     }
 
     async fn create_listener(&self, port: u16) -> Result<TcpListener, &'static str> {
@@ -2394,6 +2518,9 @@ impl Server {
                 Ok(Ok(head)) => head,
                 _ => return Ok(()),
             };
+            // A WebSocket room member lives on this connection from here on;
+            // the web-transfer surface has its own capacity limits.
+            preauth::identified();
             let control_hsts = if self.tls.is_some() {
                 self.control_hsts.as_deref()
             } else {
@@ -2402,11 +2529,13 @@ impl Server {
             match web_transfer_http::try_serve(stream, head, &registry, control_hsts, peer).await {
                 web_transfer_http::TryServeOutcome::Handled => return Ok(()),
                 web_transfer_http::TryServeOutcome::Fallthrough(stream, head) => {
-                    return self.serve_control_http_after_web(stream, Some(head)).await;
+                    return self
+                        .serve_control_http_after_web(stream, peer, Some(head))
+                        .await;
                 }
             }
         }
-        self.serve_control_http_after_web(stream, None).await
+        self.serve_control_http_after_web(stream, peer, None).await
     }
 
     /// Vhost-first/admin-fallback chain shared by the legacy path (no
@@ -2414,6 +2543,7 @@ impl Server {
     async fn serve_control_http_after_web<S: mux::Transport + ConnSecurity>(
         &self,
         mut stream: Prefixed<S>,
+        peer: SocketAddr,
         pre_read: Option<Vec<u8>>,
     ) -> Result<()> {
         if let Some(cfg_lock) = &self.vhost_config {
@@ -2426,6 +2556,9 @@ impl Server {
                     _ => return Ok(()),
                 },
             };
+            // From here the connection is bounded by `--max-conns` (vhost, fast
+            // link) or answered and closed (admin, 404).
+            preauth::identified();
             // Fast link transfer (D17) on the unified port: only when enabled,
             // on the head already read, metered against `--max-conns` like the
             // vhost relay below. The permit travels with the stream, so a
@@ -2443,7 +2576,8 @@ impl Server {
                             return vhost::send_service_unavailable(stream).await;
                         }
                     };
-                    fast.serve(stream, head, None, S::TLS, Some(permit)).await;
+                    fast.serve(stream, head, Some(peer), S::TLS, Some(permit))
+                        .await;
                     return Ok(());
                 }
             }
@@ -2467,20 +2601,19 @@ impl Server {
                         }
                     };
                     let _permit = permit;
-                    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0)); // Dummy addr for unified path.
-                    let host = vhost::extract_host_from_head(&head)
-                        .unwrap_or("")
-                        .to_string();
+                    // The real caller, as on the dedicated listeners: it is
+                    // what the access log and the address forwarded to the
+                    // provider record.
                     return vhost::relay_vhost(
                         stream,
-                        addr,
+                        peer,
                         &entry,
                         head,
                         Arc::clone(&self.total_rx_bytes),
                         Arc::clone(&self.total_tx_bytes),
                         Arc::clone(&entry.active),
                         &sub,
-                        &host,
+                        &cfg.base_domain,
                         vhost::LogContext {
                             logger: self.access_logger.clone(),
                             dropped: Arc::clone(&self.access_logger_dropped),
@@ -2546,9 +2679,15 @@ impl Server {
         // Multiplex everything over this single connection. The client opens the
         // control substream first; what it requests on it selects the role.
         let (opener, mut acceptor) = mux::server(socket);
-        let mut control = match acceptor.accept().await {
-            Some(stream) => Delimited::with_label(stream, "server/control"),
-            None => return Ok(()),
+        // Every client writes its request as soon as it is connected, so a peer
+        // that has not opened the control substream by now never will.
+        let mut control = match timeout(CONTROL_HELLO_TIMEOUT, acceptor.accept()).await {
+            Ok(Some(stream)) => Delimited::with_label(stream, "server/control"),
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                debug!("closing a connection that never opened its control stream");
+                return Ok(());
+            }
         };
         // The transport reaper for a client that declared its heartbeat
         // (plan 005, D3); `None` for a client that declared nothing.
@@ -2572,6 +2711,7 @@ impl Server {
                 return Ok(());
             }
         }
+        preauth::identified();
 
         match request {
             Some(ClientMessage::Hello(port, opts)) => {

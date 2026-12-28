@@ -241,6 +241,11 @@ Tre accortezze:
    offre ALPN `bore` (`transport.rs::client_config`) — wire-compatibile: un server rustls senza
    `alpn_protocols` configurati ignora l'offerta. Regression: T-SSH-DMX3 (preconnect idle >2s
    con ALPN http ⇒ risposta HTTP, mai banner) e T-SSH-DMX4 (`-alpn ssh` ⇒ banner).
+4. **`--require-tls` (opt-in).** Il demux pre-TLS accetta in chiaro HTTP e bore anche su una
+   porta con certificato (braccio `PreTlsRoute::Direct`, default invariato: T-SSH-DMX1). Col
+   flag quel braccio non serve nulla: HTTP ⇒ `308` verso `https://`, bore ⇒ chiusura (il
+   client segnala lo schema `--to` sbagliato). SSH è classificato prima e non cambia.
+   Regressione: T-SSH-DMX9.
 
 Lato UDP niente da fare: l'endpoint QUIC (`vhost_quic_port`, default già 443) e lo STUN su
 7835/udp restano invariati. **Risultato: TCP 443 = SSH + TLS(control/vhost/admin) + HTTP + bore

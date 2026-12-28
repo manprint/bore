@@ -174,24 +174,31 @@ fn is_tchar(b: u8) -> bool {
         )
 }
 
+/// Bytes some server splits a request line on: the ASCII blanks, plus what
+/// Python's `str.split()` also treats as space in a latin-1 line (FS/GS/RS/US,
+/// NEL, NBSP).
+fn is_blank(b: u8) -> bool {
+    matches!(b, b'\t' | 0x0b | 0x0c | b' ' | 0x1c..=0x1f | 0x85 | 0xa0)
+}
+
 /// Decide from the shape of the request line whether `buf` is HTTP.
 ///
 /// Deliberately **not** a list of known methods: an allow-list of "HTTP" means
 /// every method it forgets (`PROPFIND`, `MKCOL`, the `PRI` of the h2c preface,
 /// lowercase tokens that lenient servers accept) is forwarded without
-/// authentication. Instead a request line is `token SP ...`, optionally preceded
-/// by empty lines that servers must ignore (RFC 7230 §3.5). Anything starting
-/// like that is HTTP, and the gate decides on credentials. Lenient parsers also
-/// split on HTAB/VT/FF, so those count as separators.
+/// authentication. Instead a request line is `token SP ...`, and the gate
+/// decides on credentials. What a lenient backend tolerates counts too: blanks
+/// or empty lines before the token (RFC 7230 §3.5), any [`is_blank`] byte or a
+/// lone CR as the separator. Misjudging towards HTTP costs a 401; the other way
+/// round is an authentication bypass.
 ///
 /// Only bytes that cannot be a request line are `NotHttp`: a first byte outside
-/// `tchar` (TLS records start 0x16, binary frames), a token followed by
-/// something that is not a separator (`PING\r\n`), or the `SSH-` banner (which
-/// is `token SP` shaped but is never HTTP).
+/// `tchar` (TLS records start 0x16, binary frames), a token followed by the end
+/// of the line (`PING\r\n`) or by another byte, and an SSH banner.
 fn sniff(buf: &[u8]) -> Sniff {
     let start = buf
         .iter()
-        .position(|b| !matches!(b, b'\r' | b'\n'))
+        .position(|&b| !(is_blank(b) || matches!(b, b'\r' | b'\n')))
         .unwrap_or(buf.len());
     let rest = &buf[start..];
     if rest.is_empty() {
@@ -199,7 +206,19 @@ fn sniff(buf: &[u8]) -> Sniff {
     }
     const SSH: &[u8] = b"SSH-";
     if rest.starts_with(SSH) {
-        return Sniff::NotHttp;
+        // `SSH-X` is also a valid method: the banner is told apart from a
+        // request line by the whole first line.
+        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+            return Sniff::NeedMore;
+        };
+        let request_line = rest[..end]
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"HTTP/"));
+        return if request_line {
+            Sniff::Http
+        } else {
+            Sniff::NotHttp
+        };
     }
     if rest.len() < SSH.len() && SSH.starts_with(rest) {
         return Sniff::NeedMore; // could still become an SSH banner
@@ -207,10 +226,14 @@ fn sniff(buf: &[u8]) -> Sniff {
     if !is_tchar(rest[0]) {
         return Sniff::NotHttp;
     }
-    match rest.iter().find(|b| !is_tchar(**b)) {
-        None => Sniff::NeedMore, // still inside the method token
-        Some(b' ' | b'\t' | 0x0b | 0x0c) => Sniff::Http,
-        Some(_) => Sniff::NotHttp,
+    let Some(end) = rest.iter().position(|&b| !is_tchar(b)) else {
+        return Sniff::NeedMore; // still inside the method token
+    };
+    match (rest[end], rest.get(end + 1)) {
+        (b'\r', None) => Sniff::NeedMore,
+        (b'\r', Some(&next)) if next != b'\n' => Sniff::Http,
+        (b, _) if is_blank(b) => Sniff::Http,
+        _ => Sniff::NotHttp,
     }
 }
 
@@ -507,5 +530,33 @@ mod tests {
         let junk = vec![b'A'; MAX_HEAD + 1];
         let (g, _) = run_gate(&junk, false).await;
         assert!(is_reject(&g));
+    }
+
+    /// Forms a lenient backend accepts as a request must be gated too:
+    /// Python's `http.server` splits the line with `str.split()`, and a
+    /// framework handler that ignores the method takes any token.
+    #[tokio::test(start_paused = true)]
+    async fn lenient_request_lines_without_credentials_are_rejected() {
+        let lines: [&[u8]; 8] = [
+            b" GET /x HTTP/1.1",
+            b"\tGET /x HTTP/1.1",
+            b"\x1cGET /x HTTP/1.1",
+            b"\xa0GET /x HTTP/1.1",
+            b"GET\x1c/x HTTP/1.1",
+            b"GET\x85/x HTTP/1.1",
+            b"GET\r/x HTTP/1.1",
+            b"SSH-X /x HTTP/1.1",
+        ];
+        for line in lines {
+            let mut request = line.to_vec();
+            request.extend_from_slice(b"\r\nHost: x\r\n\r\n");
+            let (g, out) = run_gate(&request, false).await;
+            assert!(
+                is_reject(&g),
+                "{:?} was forwarded ungated",
+                line.escape_ascii().to_string()
+            );
+            assert!(out.starts_with(b"HTTP/1.1 401"));
+        }
     }
 }

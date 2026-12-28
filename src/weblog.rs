@@ -727,6 +727,10 @@ struct RespParser {
     state: MsgState,
     cur_status: u16,
     bytes_sent: u64,
+    /// One entry per queued request, in order: was it a `HEAD`?
+    head_requests: VecDeque<bool>,
+    /// A `101` was answered: what follows is not HTTP in either direction.
+    upgraded: bool,
 }
 
 impl RespParser {
@@ -736,6 +740,8 @@ impl RespParser {
             state: MsgState::Header,
             cur_status: 0,
             bytes_sent: 0,
+            head_requests: VecDeque::new(),
+            upgraded: false,
         }
     }
 
@@ -783,9 +789,31 @@ impl RespParser {
                         }
                     };
 
+                    self.partial.clear();
+
+                    // An interim response (`100 Continue`, `103 Early Hints`)
+                    // answers nothing: the real one follows.
+                    if (100..200).contains(&status) && status != 101 {
+                        continue;
+                    }
                     self.cur_status = status;
                     self.bytes_sent = 0;
-                    self.partial.clear();
+
+                    // These never carry a body, whatever length they declare.
+                    let head_request = self.head_requests.pop_front().unwrap_or(false);
+                    let body_len = match status {
+                        101 | 204 | 304 => 0,
+                        _ if head_request => 0,
+                        _ => body_len,
+                    };
+                    if status == 101 {
+                        self.upgraded = true;
+                        out.push(ParsedResponse {
+                            status,
+                            bytes_sent: 0,
+                        });
+                        return out;
+                    }
 
                     // If body_len is 0, emit immediately and return to Header state.
                     if body_len == 0 {
@@ -934,6 +962,10 @@ pub struct HttpAccessTap<S> {
     // Mode: HTTP or Raw (TLS/non-HTTP).
     mode: TapMode,
 
+    // The first request head was consumed before the tap was attached, so the
+    // first bytes read here are its body or the next request.
+    primed: bool,
+
     // Raw mode: track bytes in/out.
     bytes_in: u64,
     bytes_out: u64,
@@ -964,6 +996,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpAccessTap<S> {
             resp_parser: RespParser::new(),
             pending_reqs: VecDeque::new(),
             mode: TapMode::Http,
+            primed: false,
             bytes_in: 0,
             bytes_out: 0,
             raw_emitted: false,
@@ -986,7 +1019,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpAccessTap<S> {
         user_agent: Option<String>,
         body_len: u64,
     ) {
-        self.pending_reqs.push_back(PendingRequest {
+        self.primed = true;
+        self.queue_request(PendingRequest {
             method,
             path,
             version,
@@ -996,6 +1030,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpAccessTap<S> {
         // Prime the ReqParser state to skip the request body so that body bytes
         // are not mis-parsed as new requests.
         self.req_parser.state = next_state(body_len);
+    }
+
+    /// Queue a request for pairing with its response.
+    fn queue_request(&mut self, request: PendingRequest) {
+        self.resp_parser
+            .head_requests
+            .push_back(request.method == "HEAD");
+        self.pending_reqs.push_back(request);
     }
 
     /// Check if first bytes indicate TLS or non-HTTP.
@@ -1045,7 +1087,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpAccessTap<S> {
                 // If in HTTP mode, feed to request parser.
                 if matches!(self.mode, TapMode::Http) {
                     // On the very first read, detect TLS/non-HTTP.
-                    if self.bytes_in == 0 && self.detect_tls_or_non_http(filled_chunk) {
+                    if !self.primed
+                        && self.bytes_in == 0
+                        && self.detect_tls_or_non_http(filled_chunk)
+                    {
                         self.mode = TapMode::Raw;
                     }
 
@@ -1056,7 +1101,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpAccessTap<S> {
                             self.mode = TapMode::Raw;
                         }
                         for req in reqs {
-                            self.pending_reqs.push_back(req);
+                            self.queue_request(req);
                         }
                     }
                 }
@@ -1083,7 +1128,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpAccessTap<S> {
                 if matches!(self.mode, TapMode::Http) {
                     let mut degraded = false;
                     let resps = self.resp_parser.feed(written_chunk, &mut degraded);
-                    if degraded {
+                    if degraded || self.resp_parser.upgraded {
                         self.mode = TapMode::Raw;
                     }
                     for resp in resps.iter() {
@@ -1906,5 +1951,79 @@ mod tests {
         assert!(!degraded, "should not degrade");
         assert_eq!(reqs.len(), 1, "should parse exactly 1 request (req2)");
         assert_eq!(reqs[0].path, "/2", "should be the GET /2 request");
+    }
+
+    /// Run `script` against a tap whose first request was consumed before it
+    /// was attached (the vhost relay), and return `(path, status)` per record.
+    async fn tap_records(
+        first: (&str, &str, u64),
+        later_requests: &[u8],
+        responses: &[u8],
+    ) -> Vec<(String, u16)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (inner, mut visitor) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut tap = HttpAccessTap::new(inner, None, tx, Arc::new(AtomicU64::new(0)));
+        let (method, path, body_len) = first;
+        tap.inject_pending_request(
+            method.into(),
+            path.into(),
+            "HTTP/1.1".into(),
+            None,
+            None,
+            body_len,
+        );
+        visitor.write_all(later_requests).await.unwrap();
+        let mut buf = vec![0u8; later_requests.len()];
+        tap.read_exact(&mut buf).await.unwrap();
+        tap.write_all(responses).await.unwrap();
+        let mut records = Vec::new();
+        while let Ok(rec) = rx.try_recv() {
+            records.push((rec.path.unwrap_or_default(), rec.status.unwrap_or(0)));
+        }
+        records
+    }
+
+    fn rec(path: &str, status: u16) -> (String, u16) {
+        (path.to_string(), status)
+    }
+
+    /// The first bytes the tap reads after a consumed head are BODY, not a
+    /// request line: they must not be mistaken for a non-HTTP stream.
+    #[tokio::test]
+    async fn tap_primed_upload_body_is_not_taken_for_raw_traffic() {
+        let records = tap_records(
+            ("POST", "/up", 5),
+            b"hello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(records, [rec("/up", 200)]);
+    }
+
+    #[tokio::test]
+    async fn tap_interim_response_is_not_the_answer() {
+        let records = tap_records(
+            ("POST", "/up", 2),
+            b"ok",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(records, [rec("/up", 201)]);
+    }
+
+    /// `304`, `204` and answers to `HEAD` may declare a length and carry no
+    /// body; reading one there swallows the following responses.
+    #[tokio::test]
+    async fn tap_bodiless_responses_do_not_swallow_the_next_one() {
+        let records = tap_records(
+            ("GET", "/a", 0),
+            b"HEAD /b HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        assert_eq!(records, [rec("/a", 304), rec("/b", 200), rec("/c", 200)]);
     }
 }

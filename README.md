@@ -4281,7 +4281,9 @@ bore server --vhost-config /etc/bore/vhost.yml
 ### Hot reload
 
 The server polls `vhost.yml`, `cert_file`, and `key_file` every 2 seconds. On a detected
-mtime change it reloads atomically — in-flight connections are unaffected. The control port,
+mtime change it reloads atomically — in-flight connections are unaffected. Header maps and
+reservations are resolved when a provider registers: a changed header reaches a tunnel that is
+already connected only when its provider reconnects (or the server restarts). The control port,
 which also serves vhosts when they share port 443, follows `--cert-file`/`--key-file` the same
 way.
 

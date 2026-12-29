@@ -4493,7 +4493,11 @@ the Vhost and the Public Tunnels tables show a **Path** column that reads
 `relay (7 fallbacks)` for a `--udp` tunnel currently serving over the relay.
 `direct_stream_opens` counts **successful** opens only — as an attempt counter it
 climbed during a total UDP blackout, which is precisely when an operator needs it
-to be honest. The per-tunnel `direct_fallbacks` matters because the server-wide
+to be honest. It is a running total since the client registered: it only ever grows,
+and it grows on a tunnel nobody is "using" if some program polls the origin (a RustDesk
+client left running sends a heartbeat every 15 s). The dashboard therefore keeps it out of
+the tables and shows it in the row's detail as **Total Connections Over UDP**; the
+**Connections** column is the number open right now. The per-tunnel `direct_fallbacks` matters because the server-wide
 metric of the same name cannot answer the question an operator actually asks,
 which is whether *this* tunnel is degraded. A tunnel that did **not** ask for
 `--udp` reads `relay`, not `unknown`: it has exactly one possible path and the

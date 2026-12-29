@@ -11,9 +11,11 @@ Public, Secret and Vhost share a unified column layout and logic. The "Tunnels" 
 | **Tunnels** | Port \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes (modal also: Local target, Max-conns) |
 | **Secret** | **Grouped by `secret_id` into cards** (mirrors VPN). Each card has a Provider block and a Consumer block; rows: Peer \| Client Version \| Local \| Flags \| Connections \| Uptime \| TX \| RX \| Notes |
 | **SSH Jump** | Hostname \| Port \| Provider \| Peer \| Client Version \| Path \| Connections \| Carriers \| Uptime \| Relay TX \| Relay RX \| Notes (modal: local target, limits, direct counters) |
-| **Vhost** | Subdomain \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Direct Opens \| Headers (modal also: Local target) |
+| **Vhost** | Subdomain \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Path \| Headers (modal also: Local target, Total Connections Over UDP) |
 
 Every row is clickable and opens a detail modal listing all fields—a catch-all for vhost-only data (direct_pool, request/response header pairs) and any field without a dedicated column.
+
+`direct_stream_opens` appears only in the modal, as **Total Connections Over UDP**. It is a running total since the client registered and never goes down, so as a Vhost table column ("Direct Opens") it read as a connection leak on idle tunnels. **Connections** is the live figure and **Path** says which transport is in use.
 
 ### Client Version column
 

@@ -1,13 +1,14 @@
 /**
  * T-VHOST-PARITY: the Vhost section must mirror the Tunnels section — same
- * columns/logic (Subdomain in place of Port) plus the two vhost-only trailing
- * columns (Direct Opens, Headers). Flags + execution info must render.
+ * columns/logic (Subdomain in place of Port) plus the vhost-only trailing
+ * `Headers` column. Flags + execution info must render.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
 import vhostPanel from '../../src/admin_ui/panels/vhost.js';
 import tunnelsPanel from '../../src/admin_ui/panels/tunnels.js';
+import { detailRows } from '../../src/admin_ui/modal.js';
 
 const SAMPLE = [
     {
@@ -51,8 +52,7 @@ test('T-VHOST-PARITY: vhost shares the Tunnels execution columns', async () => {
     // Identity column is Subdomain (the Port analog), not Port.
     assert.ok(labels.includes('Subdomain'), 'Vhost identity column is Subdomain');
     assert.ok(!labels.includes('Port'), 'Vhost must not show a Port column');
-    // Vhost-only trailing columns retained.
-    assert.ok(labels.includes('Direct Opens'), 'vhost-only Direct Opens retained');
+    // Vhost-only trailing column retained.
     assert.ok(labels.includes('Headers'), 'vhost-only Headers retained');
 });
 
@@ -96,4 +96,18 @@ test('T-VHOST-PARITY: vhost renders flags, uptime and bytes from the new fields'
     assert.ok(text.includes('Weblog'), 'Weblog badge');
     assert.ok(/x4/.test(text), 'carriers badge');
     assert.ok(text.includes('Auto-reconnect'), 'Auto-reconnect badge');
+});
+
+test('T-VHOST-PARITY: the cumulative UDP counter is in the detail modal, not in the table', async () => {
+    const el = document.createElement('div');
+    await vhostPanel.render(el, SAMPLE);
+    const labels = headerLabels(el);
+
+    // It only ever grows (idle clients that poll the origin push it up all day),
+    // so next to live figures it read as a leak. `Path` answers the live question.
+    assert.ok(!labels.some((l) => /opens/i.test(l)), 'no cumulative opens column');
+    assert.ok(labels.includes('Path'), 'Path column still says which transport is in use');
+
+    const row = detailRows(SAMPLE[0]).find((r) => r.label === 'Total Connections Over UDP');
+    assert.equal(row?.value, '7', 'the total is still available in the row detail');
 });

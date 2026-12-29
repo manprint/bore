@@ -3,10 +3,13 @@
  *
  * Structurally identical to the Tunnels panel (same columns/logic): `Subdomain`
  * takes the place of `Port`, flags render through the SHARED `flagBadges` helper,
- * and the row-click detail modal shows every field. Two vhost-only trailing
- * columns are retained — `Direct Opens` and a `Headers` count badge — while the
- * full header pairs / direct pool live in the modal (see
- * docs/frontend/ADMIN_VHOST_PARITY_PLAN.md).
+ * and the row-click detail modal shows every field. One vhost-only trailing
+ * column is retained — a `Headers` count badge — while the full header pairs /
+ * direct pool live in the modal (see docs/frontend/ADMIN_VHOST_PARITY_PLAN.md).
+ *
+ * `direct_stream_opens` is in the modal only. It is a running total that never
+ * goes down, so in the table, beside live figures, an idle tunnel whose clients
+ * poll the origin looked like it was leaking connections.
  *
  * `Path` (phase 05.3) answers the question no counter can: which transport the
  * most recent proxied connection ACTUALLY used. A tunnel that negotiated the
@@ -66,7 +69,6 @@ export default {
                 'TX': escapeHtml(fmtBytes(vhost.relay_tx_bytes)),
                 'RX': escapeHtml(fmtBytes(vhost.relay_rx_bytes)),
                 'Notes': notesCell(vhost.notes, 40),
-                'Direct Opens': escapeHtml(String(vhost.direct_stream_opens ?? 0)),
                 'Path': badge(pathLabel, pathKind),
                 'Headers': headerCountBadge,
                 _entry: vhost
@@ -75,7 +77,7 @@ export default {
         });
 
         const tbl = table(
-            ['Subdomain', 'Peer', 'Client Version', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Notes', 'Direct Opens', 'Path', 'Headers'],
+            ['Subdomain', 'Peer', 'Client Version', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Notes', 'Path', 'Headers'],
             rows
         );
 

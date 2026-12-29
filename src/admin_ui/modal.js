@@ -123,6 +123,15 @@ export function openModal(title, rows) {
 }
 
 /**
+ * Labels for keys whose name, title-cased, would mislead the reader.
+ * `direct_stream_opens` is a running total since the client registered, not the
+ * number of connections open now (that is `active`).
+ */
+const DETAIL_LABELS = {
+    direct_stream_opens: 'Total Connections Over UDP',
+};
+
+/**
  * Convert an object to a detailRows array, applying smart formatting.
  * Keys ending `_bytes` → fmtBytes; `_secs` → fmtDuration; etc.
  */
@@ -147,7 +156,7 @@ export function detailRows(obj) {
             continue;
         }
 
-        let label = key
+        const label = DETAIL_LABELS[key] ?? key
             .replace(/_/g, ' ')
             .replace(/\b\w/g, (c) => c.toUpperCase());
 

@@ -74,3 +74,9 @@ test('T-DETAIL: detailRows skips fields starting with _', () => {
     assert.ok(rows.some(r => r.label === 'Public Port'), 'normal field included');
     assert.ok(!rows.some(r => r.label.includes('_entry')), 'internal field skipped');
 });
+
+test('T-DETAIL: direct_stream_opens is labelled as a running total', () => {
+    const rows = detailRows({ direct_stream_opens: 592, direct_fallbacks: 0 });
+    assert.deepEqual(rows.map((r) => r.label), ['Total Connections Over UDP', 'Direct Fallbacks']);
+    assert.equal(rows[0].value, '592');
+});

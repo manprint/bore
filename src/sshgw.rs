@@ -1577,9 +1577,7 @@ impl GatewayHandler {
         session: &mut Session,
     ) -> Result<bool, russh::Error> {
         if !permit_allows(&grant, "secret/", &id) {
-            self.state.queue_message(format!(
-                "bore ssh-gateway: this key's permit= list does not allow secret/{id}"
-            ));
+            self.state.queue_message(secret_not_permitted(&id));
             return Ok(false);
         }
         if matches!(
@@ -2212,6 +2210,15 @@ impl Handler for GatewayHandler {
                 return Ok(());
             }
         };
+
+        // Before the lookup: a refusal must not tell whether the tunnel exists.
+        if !permit_allows(&self.grant(), "secret/", &id) {
+            self.state.queue_message(secret_not_permitted(&id));
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
 
         let Some(pool) = self
             .gateway
@@ -3080,8 +3087,13 @@ fn intersect(a: &RangeInclusive<u16>, b: &RangeInclusive<u16>) -> Option<RangeIn
     (start <= end).then_some(start..=end)
 }
 
+fn secret_not_permitted(id: &str) -> String {
+    format!("bore ssh-gateway: this key's permit= list does not allow secret/{id}")
+}
+
 /// Whether `grant.permit` allows a `<prefix><label>`-style forward for
-/// `label` (`prefix` is `"vhost/"` or `"secret/"`). `permit: None` means
+/// `label` (`prefix` is `"vhost/"` or `"secret/"`), to publish it (`-R`) or,
+/// for a secret, to attach to it (`-L`). `permit: None` means
 /// unrestricted, same as [`permitted_port_ranges`]. Otherwise requires at
 /// least one `<prefix><glob>` entry whose glob matches `label`.
 fn permit_allows(grant: &KeyGrant, prefix: &str, label: &str) -> bool {

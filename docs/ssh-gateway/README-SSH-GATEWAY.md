@@ -66,7 +66,7 @@ permit="vhost/laptop-*,secret/ci-*,port/9000-9100",max-conns=50,notes="dev lapto
 
 | Opzione per-chiave | Effetto |
 |---|---|
-| `permit="pattern1,pattern2,..."` | Whitelist dei nomi che questa chiave può richiedere: `vhost/<glob>`, `secret/<glob>`, `port/<N>` o `port/<N1>-<N2>`. Senza `permit=`, la chiave può richiedere qualunque nome libero. |
+| `permit="pattern1,pattern2,..."` | Whitelist dei nomi che questa chiave può richiedere: `vhost/<glob>`, `secret/<glob>`, `port/<N>` o `port/<N1>-<N2>`. `secret/<glob>` vale sia per pubblicare un tunnel segreto (`-R`) sia, dalla 1.7.1, per collegarsi (`-L`): prima `-L` ignorava `permit=`. **Non** limita gli SSH jump host. Senza `permit=`, la chiave può richiedere qualunque nome libero. |
 | `max-conns=<N>` | Cap connessioni concorrenti per tunnel — **vince sempre** sul parametro `max-conns=` passato via exec/env dal client (policy admin > richiesta client). |
 | `notes=<testo>` | Note fisse mostrate in admin — vincono anch'esse sull'exec/env del client. |
 

@@ -1,4 +1,4 @@
-# Bugfixing del 28/12/2026 — bore 1.6.0, 1.6.1, 1.6.2 e 1.7.0
+# Bugfixing del 28/12/2026 — bore 1.6.0, 1.6.1, 1.6.2, 1.7.0 e 1.7.1
 
 Esito di una revisione di sicurezza di bore 1.5.0, con attenzione al vhost: cosa è stato
 corretto, cosa cambia per chi aggiorna, cosa resta da fare.
@@ -34,6 +34,7 @@ La sigla `Sn` è quella usata nell'analisi.
 | —   | Un visitatore teneva occupata una connessione vhost per sempre | **corretto in 1.7.0** |
 | —   | Un vhost di nome `port:<N>` entrava nel pool QUIC di un tunnel pubblico | **corretto in 1.7.0** |
 | —   | `bore transfer listener` scriveva fuori dalla cartella di destinazione | **corretto in 1.7.0** |
+| —   | `permit=` di una chiave SSH ignorato da `ssh -L` | **corretto in 1.7.1** |
 | S11, S12, S17 | | aperti |
 
 ## Correzioni
@@ -330,6 +331,20 @@ veniva scritto sopra lo stato di ripresa.
 1.6.2 e 1.7.0 alternate tre volte in locale: nuove connessioni TLS e download da 32 MiB alla pari
 entro la variazione tra i giri; keep-alive con risposte minime 114k / 108k richieste/s (mediane), con
 circa il 15% di CPU in più per richiesta (3-4 µs): è il costo di leggerle tutte.
+
+## 1.7.1
+
+### `permit=` ignorato da `ssh -L`
+**Problema.** Il gateway SSH applicava `permit=` a chi pubblica (`-R`), non a chi si collega a un
+tunnel segreto (`-L`): una chiave limitata a una porta pubblica raggiungeva qualunque tunnel
+segreto di cui conoscesse il nome.
+**Correzione.** Lo stesso controllo vale per `-L`, prima di cercare il tunnel: il rifiuto non dice
+se il nome esiste. Gli SSH jump host restano fuori da `permit=` per scelta, ora scritto nel README.
+**Test.** `t_ssh_sec4_permit_limits_secret_consumers`.
+
+**Cosa cambia.** Una chiave con `permit=` ma senza una voce `secret/...` non può più usare `-L`
+verso i tunnel segreti: chi lo fa deve aggiungerla. Le chiavi senza `permit=` non cambiano. Basta
+aggiornare il server.
 
 ## Cosa cambia aggiornando da 1.5.0
 

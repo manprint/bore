@@ -1763,7 +1763,8 @@ volume.
 Classic username binding applies only to the new jump publish/connect operations. Existing
 SSH-gateway public, vhost and secret forwarding keeps its prior username-ignored behavior.
 There is no jump ACL file: any correctly authenticated jump account may reach any registered
-alias.
+alias. A key's `permit=` does not limit jump operations either: with `--ssh-jump-base-domain`
+set, give keys only to people who may reach every jump host.
 
 For public keys, put the public key in a file whose basename is the exact, case-sensitive
 gateway username (`fabio` or `fabio.pub`):
@@ -2003,7 +2004,7 @@ permit="vhost/laptop-*,secret/ci-*,port/9000-9100",max-conns=50,notes="dev lapto
 
 | Per-key option | Effect |
 |---|---|
-| `permit="pattern1,pattern2,..."` | Whitelist of names this key may request: `vhost/<glob>`, `secret/<glob>`, `port/<N>` or `port/<N1>-<N2>`. Without `permit=`, the key may request any free name. |
+| `permit="pattern1,pattern2,..."` | Whitelist of names this key may request: `vhost/<glob>`, `secret/<glob>`, `port/<N>` or `port/<N1>-<N2>`. `secret/<glob>` covers both publishing a secret tunnel (`-R`) and, since 1.7.1, connecting to one (`-L`): before, `-L` ignored `permit=`. Without `permit=`, the key may request any free name. It does **not** limit [SSH jump hosts](#classic-authentication-and-key-placement): any account that may use them reaches every alias. |
 | `max-conns=<N>` | Cap on concurrent connections per tunnel — **always wins** over a `max-conns=` passed via exec/env by the client (admin policy beats client request). |
 | `notes=<text>` | Fixed notes shown in the admin page — also wins over the client's exec/env value. |
 

@@ -347,15 +347,20 @@ struct SshCapture {
     buf: Arc<Mutex<String>>,
 }
 
-/// Polls the captured buffer until it contains `needle` or `dur` elapses,
-/// returning the buffer's full contents so far either way (for assertion
-/// messages that show what WAS captured on a timeout).
+/// Polls the captured buffer until it contains `needle` and has stopped growing
+/// (a banner arrives line by line, and callers look at more than its first
+/// one), or `dur` elapses. Returns the buffer's full contents so far either way
+/// (for assertion messages that show what WAS captured on a timeout).
 async fn wait_buf_contains(buf: &Arc<Mutex<String>>, needle: &str, dur: Duration) -> String {
+    const QUIET: Duration = Duration::from_millis(300);
     let deadline = time::Instant::now() + dur;
+    let mut seen = (0, time::Instant::now());
     loop {
         {
             let s = buf.lock().await;
-            if s.contains(needle) {
+            if s.len() != seen.0 {
+                seen = (s.len(), time::Instant::now());
+            } else if s.contains(needle) && seen.1.elapsed() >= QUIET {
                 return s.clone();
             }
         }
@@ -2640,6 +2645,86 @@ async fn t_ssh_sec2_native_provider_ssh_consumer() -> Result<()> {
     );
 
     ssh_child.kill().await.ok();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T-SSH-SEC4 — `permit=` limits what a key may ATTACH to (`-L`), not only what
+// it may publish (`-R`): a key meant for one public port reached every secret
+// tunnel of the server.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ssh_sec4_permit_limits_secret_consumers() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    skip_without_ssh_cli!();
+    wait_port(CONTROL_PORT, false).await;
+
+    let dir = tempfile::tempdir()?;
+    let auth_dir = dir.path().join("auth");
+    std::fs::create_dir_all(&auth_dir)?;
+    let host_key = gen_keypair(dir.path(), "host_key").await?;
+    let mut keys = Vec::new();
+    for (name, permit) in [
+        ("free", None),
+        ("ci", Some(r#"permit="secret/ci-*""#)),
+        ("port", Some(r#"permit="port/9000-9010""#)),
+    ] {
+        let key = gen_keypair_with_comment(dir.path(), name, name).await?;
+        write_authorized_keys_named(&auth_dir, name, &key, permit)?;
+        keys.push(key);
+    }
+    let [free, ci, port] = &keys[..] else {
+        unreachable!()
+    };
+
+    let gw_port = start_gateway_server(host_key, auth_dir).await?;
+    let echo_port = spawn_echo_service().await?;
+    for id in ["ci-db", "private-db"] {
+        let provider = Client::new_secret_provider(
+            "localhost",
+            echo_port,
+            "localhost",
+            id,
+            None,
+            false,
+            false,
+            None,
+            bore_cli::holepunch::GatherOptions::from_flags(false, false),
+            0,
+            0,
+            1024,
+            1,
+            ProviderMeta::default(),
+            None,
+        )
+        .await?;
+        tokio::spawn(provider.listen());
+    }
+    time::sleep(Duration::from_millis(50)).await;
+
+    for (key, id, allowed) in [
+        (free, "private-db", true),
+        (ci, "ci-db", true),
+        (ci, "secret/ci-db", true),
+        (ci, "private-db", false),
+        (port, "private-db", false),
+        (port, "ci-db", false),
+    ] {
+        let lp = free_port().await?;
+        let mut ssh_child = Command::new("ssh")
+            .args(ssh_local_forward_args(gw_port, key, lp, &format!("{id}:1")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawn ssh secret consumer (T-SSH-SEC4)")?;
+        wait_port(lp, true).await;
+        let reached = matches!(roundtrip(lp, b"ping").await, Ok(true));
+        assert_eq!(reached, allowed, "{} -> {id}", key.display());
+        ssh_child.kill().await.ok();
+    }
     Ok(())
 }
 

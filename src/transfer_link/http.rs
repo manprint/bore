@@ -900,6 +900,12 @@ fn message_body(state: MessageBodyState) -> TransferBody {
             return None;
         }
         let event = if state.id.is_some() {
+            // Checked here too: under a continuous body the data branch below is
+            // ready on every poll and a timer armed in the past never wins.
+            if Instant::now() >= state.next_report {
+                log_progress(&state);
+                state.next_report = Instant::now() + state.stats_interval;
+            }
             let delay = state.next_report.saturating_duration_since(Instant::now());
             tokio::select! {
                 message = state.receiver.recv() => BodyEvent::Message(message),
@@ -1092,6 +1098,64 @@ mod tests {
         );
         drop(body);
         assert_eq!(active_downloads.load(Ordering::Relaxed), 0);
+    }
+
+    /// A producer that keeps the channel full must not starve the progress log:
+    /// the data branch is ready on every poll, a due timer only on a later one.
+    #[tokio::test]
+    async fn progress_is_logged_while_data_never_stops() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (sender, receiver) = mpsc::channel(64);
+        for _ in 0..64 {
+            sender
+                .try_send(SourceMessage::Data(Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        let mut body = message_body(MessageBodyState {
+            receiver,
+            owner: None,
+            cancellation: CancellationToken::new(),
+            permit: None,
+            complete: false,
+            id: Some(DownloadId(1)),
+            size: Some(64),
+            started: Instant::now(),
+            next_report: Instant::now(),
+            bytes_for_http: 0,
+            stats_interval: Duration::from_secs(60),
+            path: None,
+            oneshot: None,
+            outcome: None,
+            active_downloads: None,
+        });
+        let mut bytes = 0;
+        while bytes < 64 {
+            let frame = body.frame().await.unwrap().unwrap();
+            bytes += frame.into_data().unwrap().len();
+        }
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            text.matches("transfer-link download progress").count(),
+            1,
+            "one report was due and the next is a minute away: {text:?}"
+        );
     }
 
     #[tokio::test]

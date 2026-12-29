@@ -33,6 +33,7 @@ La sigla `Sn` è quella usata nell'analisi.
 | S10 | Il visitatore sceglieva l'IP visto dall'applicazione | **corretto in 1.7.0** |
 | —   | Un visitatore teneva occupata una connessione vhost per sempre | **corretto in 1.7.0** |
 | —   | Un vhost di nome `port:<N>` entrava nel pool QUIC di un tunnel pubblico | **corretto in 1.7.0** |
+| —   | `bore transfer listener` scriveva fuori dalla cartella di destinazione | **corretto in 1.7.0** |
 | S11, S12, S17 | | aperti |
 
 ## Correzioni
@@ -301,8 +302,22 @@ Risposte lente, flussi di eventi e WebSocket non hanno scadenza.
   non si applicano e una scadenza chiuderebbe sessioni legittime. Nessuna modifica: valgono
   `--max-conns-per-ip` e `--max-conns-per-tunnel`.
 
+### `bore transfer listener` — Scritture fuori dalla destinazione
+**Problema.** Il ricevente si fidava di ciò che dichiarava il mittente:
+- il nome del trasferimento poteva essere un percorso (`../x`, `/x`), e il file finiva lì;
+- il `transfer_id` entrava nel percorso della cartella temporanea;
+- con più sorgenti, una radice dichiarata come link simbolico faceva **spostare** nella
+  destinazione file del ricevente;
+- il bit setuid veniva applicato ai trasferimenti da stdin.
+
+**Correzione.** Il nome deve essere un solo componente, il `transfer_id` non diventa mai un
+percorso, la radice multi-sorgente deve essere una cartella, i link si creano per ultimi, setuid e
+setgid non si applicano. Corretto anche un difetto senza malizia: un file di nome `state.json`
+veniva scritto sopra lo stato di ripresa.
+
 ### Cosa cambia aggiornando da 1.6.2
-- Protocollo invariato: basta aggiornare il server.
+- Protocollo invariato. Per i vhost basta aggiornare il server; per `bore transfer` va aggiornata
+  la macchina che **riceve**.
 - **Con un proxy davanti a bore, `trusted_proxies` è necessario**: altrimenti l'applicazione vede
   l'indirizzo del proxy.
 - L'applicazione riceve `X-Forwarded-For`, `-Proto`, `-Host` e `X-Real-IP`

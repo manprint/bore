@@ -110,6 +110,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - One alias = one `Role::SshJumpHost` row; first-wins; per-entry `max_conns`; 15 s bounded provider open with carrier retry; admin API never exposes credentials; `--udp` reuses the shared endpoint (`jump:<alias>`), never another UDP socket; QUIC failure ⇒ same channel to warm TCP. Gate `T-SSH-JUMP`.
 
 ### Transfer
+- `Begin` + manifest = hostile input: root name via `decode_root_name` (one component), `transfer_id` never in a path, multi-source root = directory, links/devices created last, `stage_name` for reserved names.
 - Bounded manifests, `with_stall` pre-manifest, first-frame validation on worker accept, idempotent `commit_stage`, fsync before rename, `ProgressTracker` `Drop`, hashing in `hash_planned_entries` (never inline in `scan_entry`).
 - **W-2 (web):** `web/transfer/src/zip-stream.js` pins zip.js `chunkSize` to 64 KiB via the GLOBAL `configure` (`ZIP_CHUNK_BYTES`): read-ahead ≈ 12 chunks; zip.js ≥ 2.19 defaults to 256 KiB (3 MiB ahead, red-check `tests/unit/zip.test.mjs`). A reader-side `createReadable` does not reach the internal re-chunk.
 

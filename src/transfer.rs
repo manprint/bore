@@ -71,6 +71,10 @@ const LOCAL_CONNECT_RETRIES: usize = 50;
 const LOCAL_CONNECT_DELAY: Duration = Duration::from_millis(20);
 const PROGRESS_TICK: Duration = Duration::from_millis(250);
 const RESUME_STATE_FILE: &str = "state.json";
+/// Written by `write_json_atomic` next to [`RESUME_STATE_FILE`].
+const RESUME_STATE_TMP_FILE: &str = "state.tmp";
+/// Where a commit keeps the destination it replaces until it has succeeded.
+const OVERWRITE_BACKUP: &str = "overwrite-backup";
 const MULTI_SOURCE_STAGE_ROOT: &str = ".bore-multi-root";
 /// Upper bound on a single stdin StreamChunk payload the receiver will allocate.
 /// The sender uses COPY_BUFFER (64 KiB); allow up to CHUNK_SIZE for headroom.
@@ -2153,14 +2157,15 @@ async fn receive_manifest(
         bail!("manifest entry count mismatch");
     }
     validate_manifest(&begin, &entries)?;
+    let root_name_local = decode_root_name(&begin.root_name)?;
     let manifest_hash = manifest_hash(&begin.root_name, begin.root_source, &entries)?;
 
     if begin.root_source == RootSourceKind::Stdin {
-        let requested = decode_component(&begin.root_name);
-        let final_name_local = resolve_final_name_local(dest_root, &requested, collision).await?;
+        let final_name_local =
+            resolve_final_name_local(dest_root, &root_name_local, collision).await?;
         let final_name = encode_component_os(&final_name_local);
-        let stage_dir = temp_stage_dir(dest_root, &begin.transfer_id);
-        let stage_root = stage_dir.join(&final_name_local);
+        let stage_dir = temp_stage_dir(dest_root);
+        let stage_root = stage_dir.join(stage_name(&final_name_local));
         fs::create_dir_all(&stage_dir)
             .await
             .with_context(|| format!("failed to create stage dir {}", stage_dir.display()))?;
@@ -2190,11 +2195,10 @@ async fn receive_manifest(
     // before `resolve_final_name_local`, which would otherwise reject a `Fail` collision.
     // No on-disk marker is kept — the destination's own content is the source of truth.
     // Skipped when an in-progress resume state exists (that takes priority).
-    let candidate_local = decode_component(&begin.root_name);
     let candidate_final = if multi_source {
         dest_root.to_path_buf()
     } else {
-        dest_root.join(&candidate_local)
+        dest_root.join(&root_name_local)
     };
     if !fs::try_exists(stage_dir.join(RESUME_STATE_FILE)).await?
         && destination_satisfies_manifest(&candidate_final, &entries, multi_source).await?
@@ -2202,10 +2206,10 @@ async fn receive_manifest(
         return Ok(ReceiverPlan {
             begin,
             entries,
-            final_name: encode_component_os(&candidate_local),
+            final_name: encode_component_os(&root_name_local),
             final_path: candidate_final,
             stage_dir,
-            stage_root: candidate_local.into(),
+            stage_root: root_name_local.into(),
             resume: None,
             resumed_bytes: 0,
             resume_plan: Vec::new(),
@@ -2262,7 +2266,7 @@ async fn receive_manifest(
             truncate_resume_journal(&journal_file).await?;
         }
         let (resumed_bytes, resume_plan) = build_resume_plan(&entries, &state)?;
-        let final_name_local = decode_component(&state.final_name);
+        let final_name_local = decode_root_name(&state.final_name)?;
         (
             state.final_name.clone(),
             final_name_local,
@@ -2280,8 +2284,7 @@ async fn receive_manifest(
             let encoded = encode_component_os(OsStr::new(MULTI_SOURCE_STAGE_ROOT));
             (encoded, name)
         } else {
-            let requested = decode_component(&begin.root_name);
-            let local = resolve_final_name_local(dest_root, &requested, collision).await?;
+            let local = resolve_final_name_local(dest_root, &root_name_local, collision).await?;
             let encoded = encode_component_os(&local);
             (encoded, local)
         };
@@ -2305,7 +2308,7 @@ async fn receive_manifest(
         truncate_resume_journal(&journal_file).await?;
         (final_name, final_name_local, state, 0, Vec::new())
     };
-    let stage_root = stage_dir.join(&final_name_local);
+    let stage_root = stage_dir.join(stage_name(&final_name_local));
     prepare_stage_entries(&stage_root, &entries).await?;
     let resume = Arc::new(ResumeShared {
         transfer_id: begin.transfer_id.clone(),
@@ -2353,6 +2356,9 @@ async fn prepare_stage_entries(stage_root: &Path, entries: &[ManifestEntry]) -> 
     // 5 003 `mkdir` syscalls on the receiver.
     let mut ensured: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut regular: Vec<(PathBuf, u64)> = Vec::new();
+    // Links and devices come last: once every directory and file exists, none of them
+    // can be reached through a link, even where names ignore case (`l` and `L/file`).
+    let mut special: Vec<(PathBuf, &ManifestEntry)> = Vec::new();
     for entry in entries {
         let path = stage_path(stage_root, &entry.rel_path)?;
         match entry.kind {
@@ -2367,29 +2373,30 @@ async fn prepare_stage_entries(stage_root: &Path, entries: &[ManifestEntry]) -> 
                 // already been ensured above, so this does not depend on manifest order.
                 regular.push((path, entry.size.unwrap_or(0)));
             }
-            EntryKind::Symlink => {
-                if path_exists(&path).await? {
-                    continue;
-                }
+            EntryKind::Symlink | EntryKind::CharDevice | EntryKind::BlockDevice => {
                 ensure_stage_parent(&path, &mut ensured).await?;
-                let target = decode_native_path(
-                    entry
-                        .symlink_target
-                        .as_deref()
-                        .context("symlink entry is missing its target")?,
-                );
-                create_symlink(&target, &path).await?;
-            }
-            EntryKind::CharDevice | EntryKind::BlockDevice => {
-                if path_exists(&path).await? {
-                    continue;
-                }
-                ensure_stage_parent(&path, &mut ensured).await?;
-                create_device(entry, &path).await?;
+                special.push((path, entry));
             }
         }
     }
-    prepare_regular_files(regular).await
+    prepare_regular_files(regular).await?;
+    for (path, entry) in special {
+        if path_exists(&path).await? {
+            continue;
+        }
+        if entry.kind == EntryKind::Symlink {
+            let target = decode_native_path(
+                entry
+                    .symlink_target
+                    .as_deref()
+                    .context("symlink entry is missing its target")?,
+            );
+            create_symlink(&target, &path).await?;
+        } else {
+            create_device(entry, &path).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_stage_parent(
@@ -2454,6 +2461,11 @@ fn validate_manifest(begin: &BeginFrame, entries: &[ManifestEntry]) -> Result<()
     let root = entries.first().context("manifest is empty")?;
     if !root.rel_path.is_empty() {
         bail!("manifest root entry must use an empty relative path");
+    }
+    // Its children are what the commit moves into the destination: through a link,
+    // they would be files of the receiver.
+    if begin.multi_source && !root.kind.is_directory() {
+        bail!("the root of a multi-source transfer must be a directory");
     }
     let mut seen_ids = BTreeMap::new();
     let mut seen_paths = BTreeMap::<PathBuf, EntryKind>::new();
@@ -2724,7 +2736,7 @@ async fn commit_stage(plan: &ReceiverPlan, collision: CollisionPolicy) -> Result
                     CollisionPolicy::Overwrite => {
                         let backup = plan
                             .stage_dir
-                            .join(format!("overwrite-backup-{}", name.to_string_lossy()));
+                            .join(format!("{OVERWRITE_BACKUP}-{}", name.to_string_lossy()));
                         fs::rename(&dst, &backup).await.with_context(|| {
                             format!("failed to stage existing destination {}", dst.display())
                         })?;
@@ -2756,7 +2768,7 @@ async fn commit_stage(plan: &ReceiverPlan, collision: CollisionPolicy) -> Result
                 bail!("destination already exists: {}", plan.final_path.display());
             }
             CollisionPolicy::Overwrite => {
-                let backup = plan.stage_dir.join("overwrite-backup");
+                let backup = plan.stage_dir.join(OVERWRITE_BACKUP);
                 fs::rename(&plan.final_path, &backup)
                     .await
                     .with_context(|| {
@@ -3898,6 +3910,37 @@ fn encode_root_name(path: &Path) -> Result<String> {
     }
 }
 
+/// The name a transfer takes in the destination, as the peer (or a resume state)
+/// spells it: one path component, or the peer would choose the directory too.
+fn decode_root_name(encoded: &str) -> Result<OsString> {
+    let name = decode_component(encoded);
+    let mut components = Path::new(&name).components();
+    match (components.next(), components.next()) {
+        // The comparison refuses what `components` tidies up (`name/`, `name/.`).
+        (Some(Component::Normal(only)), None) if only == name => Ok(name),
+        _ => bail!("the transfer has an invalid name: {name:?}"),
+    }
+}
+
+/// What `final_name` is staged as: itself, unless the staging directory uses that
+/// name for its own files.
+fn stage_name(final_name: &OsStr) -> OsString {
+    let reserved = [
+        RESUME_STATE_FILE,
+        RESUME_STATE_TMP_FILE,
+        RESUME_JOURNAL_FILE,
+        OVERWRITE_BACKUP,
+    ];
+    let mut staged = final_name.to_os_string();
+    if reserved
+        .iter()
+        .any(|name| final_name.eq_ignore_ascii_case(name))
+    {
+        staged.push(".payload");
+    }
+    staged
+}
+
 fn source_file_name_string(path: &Path) -> Result<String> {
     let file_name = path
         .file_name()
@@ -4051,7 +4094,12 @@ fn decode_windows_component(payload: &str) -> OsString {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        OsString::from_wide(&wide)
+        // A sender uses this form only for names that are not valid UTF-16; any
+        // other one gets the checks it would get as `u:`.
+        match String::from_utf16(&wide) {
+            Ok(text) => safe_component(text),
+            Err(_) => OsString::from_wide(&wide),
+        }
     }
     #[cfg(not(windows))]
     {
@@ -4192,8 +4240,8 @@ fn resume_state_dir(dest_root: &Path, transfer_id: &str) -> PathBuf {
     dest_root.join(format!(".bore-transfer-state-{digest}"))
 }
 
-fn temp_stage_dir(dest_root: &Path, transfer_id: &str) -> PathBuf {
-    dest_root.join(format!(".bore-transfer-{transfer_id}-{}", Uuid::new_v4()))
+fn temp_stage_dir(dest_root: &Path) -> PathBuf {
+    dest_root.join(format!(".bore-transfer-{}", Uuid::new_v4()))
 }
 
 fn stage_path(stage_root: &Path, rel_path: &str) -> Result<PathBuf> {
@@ -4314,12 +4362,13 @@ fn file_mode(metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
+/// Apply the sender's permissions, never its setuid, setgid or sticky bits.
 async fn set_file_mode(path: &Path, mode: Option<u32>) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Some(mode) = mode {
-            fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
+            fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777))
                 .await
                 .with_context(|| format!("failed to set permissions on {}", path.display()))?;
         }
@@ -5513,6 +5562,196 @@ mod tests {
             err.to_string().contains("above the supported maximum"),
             "expected the manifest-entry cap error, got: {err}"
         );
+    }
+
+    /// What a receiver answers to `begin` and `entries`, whoever sent them.
+    async fn offer(
+        dest: &Path,
+        begin: BeginFrame,
+        entries: Vec<ManifestEntry>,
+    ) -> Result<ReceiverPlan> {
+        let (mut client, mut server) = tcp_pair().await;
+        let begin = BeginFrame {
+            total_entries: entries.len() as u64,
+            ..begin
+        };
+        send_frame(&mut client, &Frame::ManifestChunk { entries })
+            .await
+            .unwrap();
+        send_frame(&mut client, &Frame::ManifestDone).await.unwrap();
+        receive_manifest(&mut server, begin, dest, CollisionPolicy::Fail, 5, true).await
+    }
+
+    /// Every path under `dir`, except `dest`.
+    fn outside(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !path.ends_with("dest"))
+            .collect()
+    }
+
+    fn stdin_entry() -> ManifestEntry {
+        ManifestEntry {
+            kind: EntryKind::RegularFile,
+            ..root_dir_entry()
+        }
+    }
+
+    /// The sender names what it sends, not where it goes. (On Windows such names
+    /// are respelled by `safe_component` instead.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sender_cannot_name_a_path_outside_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let absolute = dir.path().join("evil").to_string_lossy().into_owned();
+        let names = [
+            "../evil",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a/",
+            "a/../../evil",
+            &absolute,
+        ];
+        for name in names {
+            for source in [RootSourceKind::Filesystem, RootSourceKind::Stdin] {
+                let mut begin = test_begin(1);
+                begin.root_name = format!("u:{}", hex::encode(name));
+                begin.root_source = source;
+                let entry = match source {
+                    RootSourceKind::Filesystem => file_entry(0, "", b"x"),
+                    RootSourceKind::Stdin => stdin_entry(),
+                };
+                let err = offer(&dest, begin, vec![entry]).await.err();
+                let err = err.unwrap_or_else(|| panic!("{name:?} accepted from {source:?}"));
+                assert!(err.to_string().contains("invalid name"), "{name:?}: {err}");
+            }
+        }
+        assert_eq!(outside(dir.path()), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_id_is_not_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        for source in [RootSourceKind::Filesystem, RootSourceKind::Stdin] {
+            let mut begin = test_begin(1);
+            begin.transfer_id = "x/../../evil".into();
+            begin.root_source = source;
+            let entry = match source {
+                RootSourceKind::Filesystem => file_entry(0, "", b"x"),
+                RootSourceKind::Stdin => stdin_entry(),
+            };
+            let plan = offer(&dest, begin, vec![entry]).await.unwrap();
+            assert_eq!(plan.stage_dir.parent(), Some(dest.as_path()));
+        }
+        assert_eq!(outside(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    /// A multi-source commit moves the children of the staged root: were the
+    /// root a link, they would be the receiver's own files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_multi_source_root_must_be_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("private"), b"key").unwrap();
+        let mut begin = test_begin(1);
+        begin.multi_source = true;
+        let link = ManifestEntry {
+            kind: EntryKind::Symlink,
+            symlink_target: Some(encode_native_path(&home)),
+            ..root_dir_entry()
+        };
+        if let Ok(plan) = offer(&dest, begin, vec![link]).await {
+            commit_stage(&plan, CollisionPolicy::Fail).await.unwrap();
+            panic!(
+                "accepted; the receiver's file moved: {}",
+                !home.join("private").exists()
+            );
+        }
+        assert!(home.join("private").exists());
+    }
+
+    /// Where names ignore case, `L/file` goes through a link called `l`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_file_is_staged_through_a_link_of_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let link = ManifestEntry {
+            id: 1,
+            rel_path: encode_relative_path(Path::new("l")).unwrap(),
+            kind: EntryKind::Symlink,
+            symlink_target: Some(encode_native_path(&target)),
+            ..root_dir_entry()
+        };
+        let file = file_entry(2, "L/file", b"x");
+        offer(&dest, test_begin(3), vec![root_dir_entry(), link, file])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// The names the receiver uses for itself are ordinary names for a sender:
+    /// its file must not be staged over the resume state.
+    #[tokio::test]
+    async fn a_file_named_like_the_resume_state_does_not_replace_it() {
+        for name in [
+            "state.json",
+            "State.JSON",
+            "state.log",
+            "state.tmp",
+            "overwrite-backup",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut begin = test_begin(1);
+            begin.root_name = encode_component_os(OsStr::new(name));
+            let plan = offer(dir.path(), begin.clone(), vec![file_entry(0, "", b"x")])
+                .await
+                .unwrap();
+            assert_ne!(plan.stage_root, plan.stage_dir.join(name));
+            assert_eq!(plan.final_path, dir.path().join(name));
+            fs::write(&plan.stage_root, b"x").await.unwrap();
+            let state = load_resume_state(&plan.stage_dir.join(RESUME_STATE_FILE))
+                .await
+                .unwrap()
+                .expect("the state must survive");
+            assert_eq!(state.final_name, plan.final_name);
+            // Same place when the transfer resumes.
+            let again = offer(dir.path(), begin, vec![file_entry(0, "", b"x")])
+                .await
+                .unwrap();
+            assert_eq!(again.stage_root, plan.stage_root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resume_state_cannot_name_a_path_outside_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let entries = || vec![file_entry(0, "", b"x")];
+        let plan = offer(&dest, test_begin(1), entries()).await.unwrap();
+        let state_file = plan.stage_dir.join(RESUME_STATE_FILE);
+        let mut state = load_resume_state(&state_file).await.unwrap().unwrap();
+        state.final_name = format!("u:{}", hex::encode("../../evil"));
+        persist_resume_state(&state_file, &state).await.unwrap();
+        assert!(offer(&dest, test_begin(1), entries()).await.is_err());
+        assert_eq!(outside(dir.path()), Vec::<PathBuf>::new());
     }
 
     fn resume_state_with(files: &[(u32, usize)]) -> ResumeState {

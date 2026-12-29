@@ -2767,6 +2767,10 @@ Notes:
 - Symlinks/devices are opt-in on the sender with `--symlinks include|exclude` and `--devices
   include|exclude`. Unix device transfer is meaningful only on Unix receivers and may need
   elevated privileges to recreate the device node.
+- A sender decides what arrives, never where: the listener writes only inside its destination
+  directory and refuses a transfer whose name is a path. Setuid and setgid bits are not applied.
+  Before 1.7.0 a hostile sender (one that knows the `--transfer-id`, and the `--secret` where
+  one is set) could write elsewhere: update the listeners.
 - `bore transfer listener` also accepts the legacy `--tcp-secret-id` flag as an alias of
   `--transfer-id`.
 

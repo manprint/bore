@@ -45,6 +45,7 @@ pub mod fdlimit;
 pub mod holepunch;
 mod http_framing;
 mod http_inject;
+mod http_requests;
 mod limits;
 pub mod liveness;
 pub mod mux;

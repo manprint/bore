@@ -312,6 +312,8 @@ async fn admin_disabled_over_tls_returns_404_with_hsts() -> Result<()> {
         default_headers: Default::default(),
         default_response_headers: Default::default(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     })?;
     tokio::spawn(server.listen());
     wait_port(PORT, true).await;

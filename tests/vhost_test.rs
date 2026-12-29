@@ -209,6 +209,8 @@ fn http_config(base_domain: &str, http_port: u16) -> VhostConfig {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -559,6 +561,8 @@ async fn vhost_https_routing() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -628,6 +632,8 @@ async fn vhost_redirect_mode() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -730,6 +736,8 @@ async fn vhost_header_injection() -> Result<()> {
             headers: sub_headers,
             response_headers: sub_response_headers,
         }],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -1179,6 +1187,8 @@ async fn vhost_https_response_header_injection_large_keepalive_body_completes() 
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
     cfg.default_response_headers.insert(
         "Content-Security-Policy".to_string(),
@@ -1373,6 +1383,8 @@ async fn vhost_http_websocket_relay_round_trip() -> Result<()> {
         default_headers,
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -1419,6 +1431,8 @@ async fn vhost_https_websocket_relay_round_trip() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -1478,6 +1492,8 @@ async fn vhost_https_websocket_direct_udp_round_trip() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -1814,6 +1830,8 @@ fn vhost_https_mode_without_cert_errors() {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
     let mut server = Server::new(1024..=65535, None);
     let result = server.set_vhost(cfg);
@@ -1924,6 +1942,8 @@ async fn vhost_post_body_preserved_with_inject() -> Result<()> {
         default_headers,
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -1990,6 +2010,8 @@ async fn vhost_https_rejects_foreign_base_domain() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -3201,6 +3223,8 @@ async fn vhost_entry_redirect_overrides_both() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -3294,6 +3318,8 @@ async fn vhost_entry_off_optsout_of_global_redirect() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -3383,6 +3409,8 @@ async fn vhost_https_request_no_cert_warns_and_serves_http() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -3446,6 +3474,8 @@ async fn vhost_policy_none_is_byte_identical() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     spawn_server_vhost(CTRL, cfg).await?;
@@ -4430,6 +4460,8 @@ async fn vhost_access_log_key_ignores_the_host_header_spelling() -> Result<()> {
             headers: BTreeMap::new(),
             response_headers: BTreeMap::from([("X-T".to_string(), "1".to_string())]),
         }],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;
@@ -4904,38 +4936,61 @@ async fn read_past(stream: &mut TcpStream, marker: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&seen).into_owned())
 }
 
-/// A head too large to read whole used to be forwarded untouched, so the
-/// visitor's own header reached the backend in place of the configured one.
-#[tokio::test]
-async fn vhost_oversized_head_is_refused_when_headers_are_injected() -> Result<()> {
-    const CTRL: u16 = 18335;
-    const HTTP: u16 = 18336;
-
+/// A backend that records every request head it receives and answers each one,
+/// keeping the connection open.
+async fn spawn_recorder() -> Result<(u16, Arc<std::sync::Mutex<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let backend = listener.local_addr()?.port();
-    let reached = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let log = Arc::clone(&reached);
+    let port = listener.local_addr()?.port();
+    let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&heads);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let log = Arc::clone(&log);
             tokio::spawn(async move {
                 let mut seen = Vec::new();
                 let mut chunk = [0u8; 4096];
-                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                loop {
+                    while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head: Vec<u8> = seen.drain(..end + 4).collect();
+                        log.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&head).into_owned());
+                        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if stream.write_all(ok).await.is_err() {
+                            return;
+                        }
+                    }
                     match stream.read(&mut chunk).await {
                         Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
                         _ => return,
                     }
                 }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&seen).into_owned());
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await;
             });
         }
     });
+    Ok((port, heads))
+}
+
+/// Send `requests` on one connection and return everything the visitor gets
+/// until the server closes it.
+async fn visit(port: u16, requests: &str) -> Result<String> {
+    let mut visitor = TcpStream::connect(("127.0.0.1", port)).await?;
+    visitor.write_all(requests.as_bytes()).await?;
+    let mut reply = Vec::new();
+    time::timeout(Duration::from_secs(10), visitor.read_to_end(&mut reply))
+        .await
+        .context("the server never closed the connection")??;
+    Ok(String::from_utf8_lossy(&reply).into_owned())
+}
+
+/// A head too large to read whole used to be forwarded untouched, so the
+/// visitor's own header reached the backend in place of the configured one.
+#[tokio::test]
+async fn vhost_oversized_head_is_rewritten_or_refused() -> Result<()> {
+    const CTRL: u16 = 18335;
+    const HTTP: u16 = 18336;
+
+    let (backend, heads) = spawn_recorder().await?;
     let user = [("X-Forwarded-User", "anonymous")];
     start_injecting_vhost(
         CTRL,
@@ -4945,34 +5000,109 @@ async fn vhost_oversized_head_is_refused_when_headers_are_injected() -> Result<(
     )
     .await?;
 
-    let oversized = |host: &str| {
+    let request = |host: &str, size: usize| {
         format!(
-            "GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-User: root\r\nX-Pad: {}\r\n\r\n",
-            "a".repeat(20 * 1024)
+            "GET / HTTP/1.1\r\nHost: {host}.bore.local\r\nX-Forwarded-User: root\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(size)
         )
     };
 
-    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
-    visitor
-        .write_all(oversized("strict.bore.local").as_bytes())
-        .await?;
-    let mut reply = Vec::new();
-    time::timeout(Duration::from_secs(10), visitor.read_to_end(&mut reply))
-        .await?
-        .context("the refusal must arrive before the close")?;
-    let reply = String::from_utf8_lossy(&reply);
-    assert!(reply.starts_with("HTTP/1.1 431 "), "got: {reply}");
-    assert!(
-        reached.lock().unwrap().is_empty(),
-        "the unrewritten head reached the backend"
-    );
+    for host in ["strict", "plain"] {
+        let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+        visitor
+            .write_all(request(host, 20 * 1024).as_bytes())
+            .await?;
+        read_past(&mut visitor, "200 OK").await?;
+        let head = heads.lock().unwrap().pop().unwrap();
+        assert!(!head.contains("X-Forwarded-User: root"), "{head}");
+        assert_eq!(
+            head.contains("X-Forwarded-User: anonymous"),
+            host == "strict"
+        );
 
-    // With nothing to inject there is nothing to bypass: stay transparent.
+        let reply = visit(HTTP, &request(host, 70 * 1024)).await?;
+        assert!(reply.starts_with("HTTP/1.1 431 "), "got: {reply}");
+        assert!(heads.lock().unwrap().is_empty(), "it reached the backend");
+    }
+    Ok(())
+}
+
+/// Only the first request of a connection used to be looked at: a later one
+/// reached the backend with any `Host`, or with an absolute target.
+#[tokio::test]
+async fn vhost_every_request_must_name_the_site() -> Result<()> {
+    const CTRL: u16 = 18339;
+    const HTTP: u16 = 18340;
+    const FIRST: &str = "GET /1 HTTP/1.1\r\nHost: app.bore.local\r\n\r\n";
+
+    let (backend, heads) = spawn_recorder().await?;
+    start_injecting_vhost(CTRL, HTTP, backend, &[("app", &[], &[])]).await?;
+
+    for (second, status) in [
+        ("GET /2 HTTP/1.1\r\nHost: evil.example\r\n\r\n", "421"),
+        (
+            "GET http://evil.example/2 HTTP/1.1\r\nHost: app.bore.local\r\n\r\n",
+            "421",
+        ),
+        ("GET /2 HTTP/1.1\r\n\r\n", "400"),
+        (
+            "GET /2 HTTP/1.1\r\nHost: app.bore.local\r\nHost: evil.example\r\n\r\n",
+            "400",
+        ),
+        (
+            "POST /2 HTTP/1.1\r\nHost: app.bore.local\r\nContent-Length: 5\r\n\
+             Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "400",
+        ),
+    ] {
+        let reply = visit(HTTP, &format!("{FIRST}{second}")).await?;
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{second:?}: {reply}");
+        assert!(
+            reply.contains(&format!("okHTTP/1.1 {status} ")),
+            "{second:?}: {reply}"
+        );
+        let heads = std::mem::take(&mut *heads.lock().unwrap());
+        assert_eq!(heads.len(), 1, "{second:?} reached the backend: {heads:?}");
+    }
+
+    // The same connection still serves any number of requests for its own site.
     let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
-    visitor
-        .write_all(oversized("plain.bore.local").as_bytes())
-        .await?;
-    read_past(&mut visitor, "200 OK").await?;
+    for path in 0..3 {
+        let host = ["app.bore.local", "APP.bore.local", "app.bore.local:80"][path];
+        visitor
+            .write_all(format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await?;
+        read_past(&mut visitor, "\r\n\r\nok").await?;
+    }
+    assert_eq!(heads.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+/// The backend learns the visitor's address from bore, never from the visitor.
+#[tokio::test]
+async fn vhost_the_visitor_cannot_choose_its_address() -> Result<()> {
+    const CTRL: u16 = 18341;
+    const HTTP: u16 = 18342;
+    const SPOOFED: &str = "GET / HTTP/1.1\r\nHost: app.bore.local\r\n\
+        X-Forwarded-For: 9.9.9.9\r\nX_Forwarded_For: 9.9.9.9\r\nX-Real-IP: 9.9.9.9\r\n\
+        Forwarded: for=9.9.9.9\r\nX-Forwarded-Host: 9.9.9.9\r\n\
+        X-Forwarded-Proto: 9.9.9.9\r\n\r\n";
+
+    let (backend, heads) = spawn_recorder().await?;
+    start_injecting_vhost(CTRL, HTTP, backend, &[("app", &[], &[])]).await?;
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    for _ in 0..2 {
+        visitor.write_all(SPOOFED.as_bytes()).await?;
+        read_past(&mut visitor, "\r\n\r\nok").await?;
+    }
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 2);
+    for head in heads.iter() {
+        assert!(!head.contains("9.9.9.9"), "{head}");
+        assert!(head.contains("X-Forwarded-For: 127.0.0.1\r\n"), "{head}");
+        assert!(head.contains("X-Forwarded-Proto: http\r\n"), "{head}");
+    }
     Ok(())
 }
 

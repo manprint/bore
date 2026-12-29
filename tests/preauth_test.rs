@@ -195,6 +195,8 @@ async fn a_routed_http_connection_is_not_evictable() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     })?;
     // `set_vhost` comes first: `start` sets the control port it shares.
     start(server, PORT).await?;

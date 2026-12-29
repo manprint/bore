@@ -2632,6 +2632,7 @@ impl Server {
                             logger: self.access_logger.clone(),
                             dropped: Arc::clone(&self.access_logger_dropped),
                         },
+                        cfg.forwarding(peer.ip(), S::TLS),
                     )
                     .await;
                 }
@@ -4326,6 +4327,8 @@ mod fast_link_config_tests {
             default_headers: Default::default(),
             default_response_headers: Default::default(),
             reservations: Vec::new(),
+            forwarded_headers: true,
+            trusted_proxies: Vec::new(),
         }
     }
 

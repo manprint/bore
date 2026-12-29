@@ -693,6 +693,8 @@ async fn spawn_web_http_server(port: u16, base_url: &str) -> Result<()> {
         default_headers: Default::default(),
         default_response_headers: Default::default(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     })?;
     tokio::spawn(server.listen());
     support::wait_port(port, true).await;

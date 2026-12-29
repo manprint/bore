@@ -1,7 +1,7 @@
 //! Vhost subdomain reverse-proxy: HTTP(S) frontend routed by Host header.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 #[cfg(feature = "udp")]
 use std::sync::atomic::AtomicBool;
@@ -26,6 +26,9 @@ use uuid::Uuid;
 use crate::admin::{AdminRegistry, NewEntry, Role};
 use crate::basicauth::{self, BasicAuth};
 use crate::edge;
+use crate::http_inject::ResponseInjector;
+pub use crate::http_requests::Forwarding;
+use crate::http_requests::{End, Exchange, RequestGate, RequestRules, Verdict};
 use crate::mux;
 use crate::pool::{CarrierPool, PendingCarriers, TokenGuard};
 use crate::shared::{
@@ -75,6 +78,76 @@ pub struct VhostConfig {
     /// Static subdomain → client-id reservations.
     #[serde(default)]
     pub reservations: Vec<Reservation>,
+    /// Tell backends who the visitor is, with `X-Forwarded-*` and `X-Real-IP`.
+    #[serde(default = "default_true")]
+    pub forwarded_headers: bool,
+    /// Proxies in front of this server, whose own `X-Forwarded-*` are believed.
+    #[serde(default)]
+    pub trusted_proxies: Vec<TrustedProxy>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl VhostConfig {
+    /// What backends are told about a visitor connecting from `peer`.
+    pub fn forwarding(&self, peer: IpAddr, https: bool) -> Forwarding {
+        Forwarding {
+            https,
+            trusted: self
+                .trusted_proxies
+                .iter()
+                .any(|proxy| proxy.contains(peer)),
+            enabled: self.forwarded_headers,
+        }
+    }
+}
+
+/// An address or a network (`10.0.0.0/8`) in `trusted_proxies`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct TrustedProxy {
+    /// IPv4 is kept in its IPv6-mapped form.
+    network: u128,
+    prefix: u32,
+}
+
+impl TrustedProxy {
+    fn contains(&self, ip: IpAddr) -> bool {
+        let differing = mapped_bits(ip) ^ self.network;
+        differing.checked_shr(128 - self.prefix).unwrap_or(0) == 0
+    }
+}
+
+fn mapped_bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().to_bits(),
+        IpAddr::V6(ip) => ip.to_bits(),
+    }
+}
+
+impl TryFrom<String> for TrustedProxy {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let invalid = || format!("'{text}' is not an address or a network in CIDR notation");
+        let (ip, prefix) = match text.split_once('/') {
+            Some((ip, prefix)) => (ip, Some(prefix)),
+            None => (text.as_str(), None),
+        };
+        let ip: IpAddr = ip.parse().map_err(|_| invalid())?;
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse().ok().filter(|p| *p <= width),
+            None => Some(width),
+        }
+        .ok_or_else(invalid)?;
+        Ok(TrustedProxy {
+            network: mapped_bits(ip),
+            prefix: prefix + 128 - width,
+        })
+    }
 }
 
 /// A static subdomain reservation in `vhost.yml`.
@@ -285,20 +358,21 @@ pub fn extract_subdomain(host: &str, base_domain: &str) -> Option<String> {
     let suffix = format!(".{base}");
     let label = host.strip_suffix(suffix.as_str())?;
 
-    // Label must be non-empty, no dot (single label only), valid chars.
-    if label.is_empty() || label.contains('.') {
-        return None;
-    }
-    if !label
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        return None;
-    }
-    if label.starts_with('-') || label.ends_with('-') {
+    if !is_label(label) {
         return None;
     }
     Some(label.to_string())
+}
+
+/// Whether `label` is a name a visitor can reach: one DNS label, `[a-z0-9-]`, no
+/// hyphen at either end.
+fn is_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A vhost subdomain label reserved for the fast link transfer service (D16),
@@ -338,7 +412,19 @@ pub enum RouteDecision {
 }
 
 /// Decide whether `(subdomain, client_id)` may register, and compute inject headers.
+///
+/// Only a name visitors can reach is accepted. The check is also what keeps the
+/// keys of the shared QUIC endpoint apart: a "label" `port:<N>` would put its
+/// provider in the carrier pool of the public tunnel on that port.
 pub fn resolve_route(cfg: &VhostConfig, subdomain: &str, client_id: &str) -> RouteDecision {
+    if !is_label(subdomain) {
+        return RouteDecision::Reject {
+            reason: format!(
+                "invalid subdomain {subdomain:?}: use 1-63 of a-z, 0-9 and '-', \
+                 with no '-' at either end"
+            ),
+        };
+    }
     match reservation(cfg, subdomain) {
         Some(res) if res.client_id != client_id => RouteDecision::Reject {
             reason: format!("subdomain '{subdomain}' is reserved for a different client"),
@@ -843,129 +929,6 @@ async fn send_origin_unreachable(public: &mut (impl AsyncWrite + Unpin)) {
     let response = origin_unreachable_response();
     if public.write_all(&response).await.is_ok() {
         let _ = public.flush().await;
-    }
-}
-
-/// Wraps the PUBLIC side of the plain (no-header-injection) relay so a provider
-/// that closes without sending a single response byte yields a 502 instead of a
-/// bare connection close (phase 05.2, F-12).
-///
-/// The synthesis happens in `poll_shutdown`, which `copy_bidirectional` calls on
-/// the public side exactly when the provider half-closed — the last moment at
-/// which the public write half is still open and a status line is still legal.
-/// Two alternatives were rejected for concrete reasons:
-///
-/// * reading the first response byte BEFORE starting the splice deadlocks every
-///   upload (the origin does not answer until it has read the body, and the body
-///   is not being pumped while we wait);
-/// * writing the 502 AFTER `copy_bidirectional` returns is too late — it has
-///   already shut the public write half down, so the bytes go nowhere. That was
-///   measured, not assumed: the first version of this fix returned an empty
-///   response body on exactly this path.
-///
-/// It also preserves half-close timing: the inner shutdown still happens, in the
-/// same call, immediately after the 502 is flushed.
-struct OriginFailureResponder<S> {
-    inner: S,
-    state: ResponderState,
-}
-
-/// Where [`OriginFailureResponder`] is in the synthesize-then-shut-down sequence.
-/// An explicit state (rather than a bool) because `poll_shutdown` can return
-/// `Pending` in the middle of writing or flushing and must resume where it left
-/// off — a bool would skip the flush on the second poll and lose the response.
-enum ResponderState {
-    /// At least one response byte has gone to the client: nothing to synthesize.
-    Passthrough,
-    /// Nothing written yet; the 502 has not been started.
-    Silent,
-    /// Draining the synthesized 502 at this offset.
-    Writing(Vec<u8>, usize),
-    /// 502 written; flushing before the inner shutdown.
-    Flushing,
-}
-
-impl<S> OriginFailureResponder<S> {
-    fn new(inner: S) -> Self {
-        Self {
-            inner,
-            state: ResponderState::Silent,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for OriginFailureResponder<S> {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for OriginFailureResponder<S> {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let std::task::Poll::Ready(Ok(n)) = &written {
-            if *n > 0 {
-                this.state = ResponderState::Passthrough;
-            }
-        }
-        written
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            match &mut this.state {
-                ResponderState::Passthrough => break,
-                ResponderState::Silent => {
-                    this.state = ResponderState::Writing(origin_unreachable_response(), 0);
-                }
-                ResponderState::Writing(buf, offset) => {
-                    if *offset >= buf.len() {
-                        this.state = ResponderState::Flushing;
-                        continue;
-                    }
-                    match std::pin::Pin::new(&mut this.inner).poll_write(cx, &buf[*offset..]) {
-                        std::task::Poll::Ready(Ok(0)) | std::task::Poll::Ready(Err(_)) => {
-                            // The client is gone; there is nobody to inform.
-                            this.state = ResponderState::Passthrough;
-                        }
-                        std::task::Poll::Ready(Ok(n)) => *offset += n,
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                    }
-                }
-                ResponderState::Flushing => {
-                    // Flush before shutting down: a small synthesized response is
-                    // exactly the shape that stays in a tokio-rustls session
-                    // buffer (the `36cd70d` bug).
-                    match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                        _ => this.state = ResponderState::Passthrough,
-                    }
-                }
-            }
-        }
-        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -1541,7 +1504,8 @@ fn access_log_key(subdomain: &str, base_domain: &str) -> String {
 /// the already-read request head, forwarded (with header injection if the entry has
 /// any configured) before the bidirectional splice begins. `addr` is the remote
 /// caller's address (for logging); `subdomain` (the registered label) and
-/// `base_domain` name the access log.
+/// `base_domain` name the access log and are the only host requests may name;
+/// `forwarding` says what the backend is told about the caller.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_vhost(
     mut public: impl AsyncRead + AsyncWrite + Unpin + Send,
@@ -1554,6 +1518,7 @@ pub async fn relay_vhost(
     subdomain: &str,
     base_domain: &str,
     log_ctx: LogContext,
+    forwarding: Forwarding,
 ) -> Result<()> {
     let fqdn = access_log_key(subdomain, base_domain);
     // Server-side Basic auth (SSH ingress only, see `VhostEntry::gateway_basic_auth`).
@@ -1568,12 +1533,21 @@ pub async fn relay_vhost(
         }
     }
 
-    // Injection rewrites a whole head. One too large to have been read whole (or
-    // cut off) would reach the backend with the visitor's own headers in place
-    // of the configured ones, so it is refused instead.
-    if !entry.request_headers.is_empty() && head_len(&head).is_none() {
-        debug!(subdomain, "vhost 431: request head too large to rewrite");
-        return send_head_too_large(public).await;
+    // Every request is checked on its way to the backend; the first already
+    // here, before a provider link is spent on it. (One that is not complete
+    // yet is judged when it is.)
+    let rules = RequestRules::new(
+        fqdn.clone(),
+        extract_host_from_head(&head).unwrap_or(&fqdn),
+        &entry.request_headers,
+        addr.ip(),
+        forwarding,
+    );
+    if let Some(end) = head_len(&head) {
+        if let Some(status) = rules.refusal(&head[..end]) {
+            debug!(subdomain, %addr, status, "vhost request refused");
+            return send_refusal(public, status).await;
+        }
     }
 
     // `--max-conns-per-ip` and `--max-conns-per-tunnel`, before a provider link
@@ -1720,15 +1694,6 @@ pub async fn relay_vhost(
         provider = Box::new(tls) as mux::LinkStream;
     }
 
-    // Pure-splice path: the already-read head is forwarded as-is, borrowed. The
-    // original stays untouched for the access log — no per-request copy.
-    let rewritten =
-        (!entry.request_headers.is_empty()).then(|| rewrite_head(&head, &entry.request_headers));
-    provider
-        .write_all(rewritten.as_deref().unwrap_or(&head))
-        .await?;
-    drop(rewritten);
-
     // Count bytes LIVE as they flow (per-subdomain + global), not only on
     // close, so the admin Vhost TX/RX columns update for open connections.
     // Wrapping the public side captures both directions: request bytes are
@@ -1764,74 +1729,210 @@ pub async fn relay_vhost(
         None => Box::new(counted),
     };
 
-    if entry.response_headers.is_empty() {
-        let buf = proxy_buffer_size();
-        // Phase 05.2: `OriginFailureResponder` turns "provider closed with no
-        // response at all" — what a failed connect to the origin looks like
-        // from here — into a 502 instead of the bare connection close that
-        // `http=000` reports. It wraps the counting/logging side, so the
-        // synthesized response is counted and logged like any other.
-        let mut public = OriginFailureResponder::new(public);
-        // Byte counts are accumulated LIVE by `CountingStream` as bytes flow;
-        // nothing to add on close.
-        let _ =
-            tokio::io::copy_bidirectional_with_sizes(&mut public, &mut provider, buf, buf).await?;
-        return Ok(());
-    }
-
-    relay_response_injected(public, provider, &entry.response_headers, &head).await
+    relay_exchange(public, provider, &rules, &entry.response_headers, head).await
 }
 
-/// Splice a connection whose responses get `inject` headers. `sent` is what was
-/// already forwarded to the origin: the first request head and whatever came
-/// with it.
-async fn relay_response_injected(
+/// How long the visitor may keep the connection waiting: without taking the
+/// response it asked for, or without sending what comes next when nothing else
+/// is due. A backend's silence is never timed, nor a WebSocket's.
+const VISITOR_STALL: Duration = Duration::from_secs(300);
+
+/// How long to wait for the visitor to close, once the backend has: long enough
+/// for it to read the end of the response, which a reset would destroy.
+const LINGER: Duration = Duration::from_secs(10);
+
+/// Relay the HTTP exchanges of one connection. `head` is what was already read
+/// from the visitor. Requests are held to `rules`; every final response gets
+/// `response_headers`.
+///
+/// Both directions run in this one task (I-3): `tokio::io::split` halves of a
+/// `mux::Stream` must never be polled from two.
+async fn relay_exchange(
     public: impl AsyncRead + AsyncWrite + Unpin,
     provider: impl AsyncRead + AsyncWrite + Unpin,
-    inject: &[(String, String)],
-    sent: &[u8],
+    rules: &RequestRules,
+    response_headers: &[(String, String)],
+    head: Vec<u8>,
 ) -> Result<()> {
+    let exchange = Exchange::new();
     let (mut public_read, mut public_write) = tokio::io::split(public);
     let (mut provider_read, mut provider_write) = tokio::io::split(provider);
-    let (mut requests, mut responses) = crate::http_inject::injection(inject);
-    requests.observe(sent);
+    let requests = forward_requests(
+        &mut public_read,
+        &mut provider_write,
+        RequestGate::new(rules, &exchange),
+        &exchange,
+        head,
+    );
+    let responses = forward_responses(
+        &mut provider_read,
+        &mut public_write,
+        ResponseInjector::new(&exchange, response_headers),
+        &exchange,
+    );
+    tokio::pin!(requests, responses);
+    let result = tokio::select! {
+        sent = &mut requests => match sent {
+            Ok(()) => responses.await,
+            Err(err) => Err(err),
+        },
+        answered = &mut responses => {
+            if answered.is_ok() {
+                let _ = tokio::time::timeout(LINGER, requests).await;
+            }
+            answered
+        }
+    };
+    match result {
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            debug!("vhost connection closed: the visitor stopped taking part in it");
+            Ok(())
+        }
+        result => Ok(result?),
+    }
+}
 
-    let forward_request =
-        copy_one_direction_with_shutdown(&mut public_read, &mut provider_write, |bytes| {
-            requests.observe(bytes)
-        });
+/// Forward the visitor's requests until it closes, one is refused, or the
+/// backend is gone.
+async fn forward_requests(
+    visitor: &mut (impl AsyncRead + Unpin),
+    backend: &mut (impl AsyncWrite + Unpin),
+    mut gate: RequestGate<'_>,
+    exchange: &Exchange,
+    head: Vec<u8>,
+) -> std::io::Result<()> {
+    let mut scratch = Vec::new();
+    let mut read = head.len();
+    let mut buf = head;
+    loop {
+        let mut rest = &buf[..read];
+        while !rest.is_empty() {
+            let (bytes, verdict) = gate.feed(&mut rest, &mut scratch);
+            // Flush before parking on a read, always (see the I-VH flush
+            // invariant).
+            if !bytes.is_empty()
+                && (backend.write_all(bytes).await.is_err() || backend.flush().await.is_err())
+            {
+                // It may have answered before it left: that answer is still on
+                // its way, and a reset would destroy it.
+                return discard(visitor).await;
+            }
+            match verdict {
+                Verdict::Continue => {}
+                Verdict::Await => exchange.progress().await,
+                Verdict::Refuse(status) => {
+                    debug!(status, "vhost request refused");
+                    exchange.end(End::Refused(status));
+                    if !exchange.followed() {
+                        // Only the backend can tell where its response ends.
+                        let _ = backend.shutdown().await;
+                    }
+                    return discard(visitor).await;
+                }
+            }
+        }
+        let start_size = SPLICE_START_SIZE.min(proxy_buffer_size());
+        if buf.len() < start_size {
+            buf = vec![0; start_size];
+        }
+        read = read_visitor(visitor, &mut buf, gate.mid_message(), exchange).await?;
+        if read == 0 {
+            let _ = backend.shutdown().await;
+            exchange.end(End::Finished);
+            return Ok(());
+        }
+        grow_when_filled(&mut buf, read);
+    }
+}
 
-    let forward_response = async {
-        let mut buf = vec![0u8; SPLICE_START_SIZE.min(proxy_buffer_size())];
-        let mut scratch = Vec::new();
-        let mut answered = false;
-        loop {
-            let read = provider_read.read(&mut buf).await?;
-            if read == 0 {
+/// Read and ignore what the visitor still sends.
+async fn discard(visitor: &mut (impl AsyncRead + Unpin)) -> std::io::Result<()> {
+    tokio::io::copy(visitor, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
+/// Read from the visitor, giving up when it alone has kept the connection
+/// waiting for [`VISITOR_STALL`].
+async fn read_visitor(
+    visitor: &mut (impl AsyncRead + Unpin),
+    buf: &mut [u8],
+    mid_message: bool,
+    exchange: &Exchange,
+) -> std::io::Result<usize> {
+    let started = tokio::time::Instant::now();
+    let mut deadline = started + VISITOR_STALL;
+    let read = visitor.read(buf);
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            biased;
+            read = &mut read => return read,
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+        let now = tokio::time::Instant::now();
+        deadline = match exchange.waits_for_visitor(mid_message) {
+            Some(since) => since.max(started) + VISITOR_STALL,
+            None => now + VISITOR_STALL,
+        };
+        if deadline <= now {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
+/// Forward the backend's responses until it closes, or until every request has
+/// been answered and no more will come.
+async fn forward_responses(
+    backend: &mut (impl AsyncRead + Unpin),
+    visitor: &mut (impl AsyncWrite + Unpin),
+    mut injector: ResponseInjector<'_>,
+    exchange: &Exchange,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; SPLICE_START_SIZE.min(proxy_buffer_size())];
+    let mut scratch = Vec::new();
+    let mut answered = false;
+    loop {
+        let read = tokio::select! {
+            biased;
+            end = exchange.finished() => {
+                if let End::Refused(status) = end {
+                    write_visitor(visitor, refusal(status).as_bytes()).await?;
+                }
                 break;
             }
-            answered = true;
-            public_write
-                .write_all(responses.feed(&buf[..read], &mut scratch))
-                .await?;
-            // Before parking on the next read, always (see the I-VH flush
-            // invariant).
-            public_write.flush().await?;
-            grow_when_filled(&mut buf, read);
+            read = backend.read(&mut buf) => read?,
+        };
+        if read == 0 {
+            write_visitor(visitor, &injector.finish()).await?;
+            if !answered {
+                // Phase 05.2: no response at all means the provider never
+                // reached its origin.
+                send_origin_unreachable(visitor).await;
+            }
+            break;
         }
-        if answered {
-            public_write.write_all(&responses.finish()).await?;
-        } else {
-            // Phase 05.2, the header-injection path's half of the same failure:
-            // no response at all means the provider never reached its origin.
-            send_origin_unreachable(&mut public_write).await;
-        }
-        public_write.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-
-    tokio::try_join!(forward_request, forward_response)?;
+        answered = true;
+        write_visitor(visitor, injector.feed(&buf[..read], &mut scratch)).await?;
+        grow_when_filled(&mut buf, read);
+    }
+    let _ = tokio::time::timeout(LINGER, visitor.shutdown()).await;
     Ok(())
+}
+
+/// Write and flush (before parking on the next read, always: see the I-VH flush
+/// invariant), giving up when the visitor takes nothing for [`VISITOR_STALL`].
+async fn write_visitor(
+    visitor: &mut (impl AsyncWrite + Unpin),
+    mut bytes: &[u8],
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let written = tokio::time::timeout(VISITOR_STALL, visitor.write(bytes)).await??;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+    }
+    tokio::time::timeout(VISITOR_STALL, visitor.flush()).await?
 }
 
 /// First size of a splice buffer. Most exchanges are a few KiB, and zeroing two
@@ -1846,68 +1947,19 @@ fn grow_when_filled(buf: &mut Vec<u8>, read: usize) {
     }
 }
 
-/// Copy until EOF, showing every chunk to `observe` before it is forwarded,
-/// then half-close.
-async fn copy_one_direction_with_shutdown<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    mut observe: impl FnMut(&[u8]),
-) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; SPLICE_START_SIZE.min(proxy_buffer_size())];
-    loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-        observe(&buf[..read]);
-        writer.write_all(&buf[..read]).await?;
-        writer.flush().await?;
-        grow_when_filled(&mut buf, read);
-    }
-}
-
-/// Rewrite an HTTP head: insert/override configured headers, keep the rest.
-///
-/// Only modifies headers whose names appear in `inject`; preserves all other
-/// headers and the request line unchanged. Operates on raw bytes (no lossy UTF-8
-/// conversion) so header values with non-ASCII bytes survive intact.
-///
-/// The head buffer may contain bytes *past* the header terminator — request-body
-/// bytes (or a pipelined follow-up) that arrived in the same read. Those are
-/// preserved verbatim after the rewritten headers. If the buffer has no complete
-/// `\r\n\r\n` terminator (e.g. it was truncated at the read cap), no rewrite is
-/// attempted and the bytes are returned unchanged so the stream never desyncs.
-///
-/// Request heads are rewritten once per connection (the first one); response heads
-/// are rewritten every time, see [`crate::http_inject`].
-pub fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
-    // Locate the end of the header block. Everything after it is body bytes that
-    // must be forwarded as-is; without a complete terminator, do not rewrite.
-    match head.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(sep) => rewrite_lines(&head[..sep], &head[sep + 4..], inject),
-        None => head.to_vec(),
-    }
-}
-
-/// [`rewrite_head`] for exactly one complete response head, whose lines may end
-/// with a bare LF.
+/// Rewrite one complete response head, whose lines may end with a bare LF.
 pub(crate) fn rewrite_response_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
     let end = head.iter().rposition(|b| !matches!(b, b'\r' | b'\n'));
-    rewrite_lines(&head[..end.map_or(0, |at| at + 1)], &[], inject)
+    rewrite_lines(&head[..end.map_or(0, |at| at + 1)], inject, |_| false)
 }
 
 /// Marks a configured header as a default: added only when the message does not
 /// carry one of that name. Never valid in a header name.
-const ONLY_IF_MISSING: char = '?';
+pub(crate) const ONLY_IF_MISSING: char = '?';
 
-/// Whether a header the visitor sent stands for the configured `name`. CGI and
+/// Whether a header someone sent stands for the configured `name`. CGI and
 /// WSGI backends read `X_Real_User` and `X-Real-User` as the same variable.
-fn overrides(name: &str, sent: &[u8]) -> bool {
+pub(crate) fn overrides(name: &str, sent: &[u8]) -> bool {
     let dash = |b: u8| {
         if b == b'_' {
             b'-'
@@ -1918,8 +1970,16 @@ fn overrides(name: &str, sent: &[u8]) -> bool {
     name.len() == sent.len() && name.bytes().map(dash).eq(sent.iter().map(|&b| dash(b)))
 }
 
-fn rewrite_lines(region: &[u8], rest: &[u8], inject: &[(String, String)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(region.len() + rest.len() + 256);
+/// Rewrite an HTTP head, given without its final empty line: insert or override
+/// the `inject` headers, leave out those named by `dropped`, keep the rest and
+/// the first line. Operates on raw bytes (no lossy UTF-8 conversion), so values
+/// with non-ASCII bytes survive intact.
+pub(crate) fn rewrite_lines(
+    region: &[u8],
+    inject: &[(String, String)],
+    dropped: impl Fn(&[u8]) -> bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(region.len() + 256);
     // A CR inside a line ends it for some backends, which would then see a
     // header this function did not. RFC 9112 §2.2: replace it with a space.
     let push_line = |out: &mut Vec<u8>, line: &[u8]| {
@@ -1960,6 +2020,9 @@ fn rewrite_lines(region: &[u8], rest: &[u8], inject: &[(String, String)]) -> Vec
         let mut keep = true;
         if let Some(colon) = memchr::memchr(b':', line) {
             let name = trim_ascii(&line[..colon]);
+            if dropped(name) {
+                continue;
+            }
             for ((configured, _), wanted) in inject.iter().zip(&mut wanted) {
                 match configured.strip_prefix(ONLY_IF_MISSING) {
                     Some(default) if default.as_bytes().eq_ignore_ascii_case(name) => {
@@ -1975,8 +2038,7 @@ fn rewrite_lines(region: &[u8], rest: &[u8], inject: &[(String, String)]) -> Vec
         }
     }
 
-    // Append the injected headers, then close the header block and replay any
-    // already-read body bytes verbatim.
+    // Append the injected headers, then close the header block.
     for ((name, value), _) in inject.iter().zip(wanted).filter(|(_, wanted)| *wanted) {
         out.extend_from_slice(name.trim_start_matches(ONLY_IF_MISSING).as_bytes());
         out.extend_from_slice(b": ");
@@ -1984,7 +2046,6 @@ fn rewrite_lines(region: &[u8], rest: &[u8], inject: &[(String, String)]) -> Vec
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(rest);
     out
 }
 
@@ -2107,6 +2168,14 @@ pub async fn handle_http(
         debug!(%sub, "vhost 503: max-conns reached");
         return send_service_unavailable(stream).await;
     };
+    let forwarding = cfg.as_deref().map_or(
+        Forwarding {
+            https: false,
+            trusted: false,
+            enabled: true,
+        },
+        |cfg| cfg.forwarding(addr.ip(), false),
+    );
     relay_vhost(
         stream,
         addr,
@@ -2118,6 +2187,7 @@ pub async fn handle_http(
         &sub,
         base_domain,
         log_ctx,
+        forwarding,
     )
     .await
 }
@@ -2200,6 +2270,14 @@ pub async fn handle_https(
         debug!(%sub, "vhost 503: max-conns reached");
         return send_service_unavailable(tls_stream).await;
     };
+    let forwarding = cfg.as_deref().map_or(
+        Forwarding {
+            https: true,
+            trusted: false,
+            enabled: true,
+        },
+        |cfg| cfg.forwarding(addr.ip(), true),
+    );
     relay_vhost(
         tls_stream,
         addr,
@@ -2211,6 +2289,7 @@ pub async fn handle_https(
         &sub,
         base_domain,
         log_ctx,
+        forwarding,
     )
     .await
 }
@@ -2244,27 +2323,26 @@ fn head_len(buf: &[u8]) -> Option<usize> {
         .map(|at| at + 4)
 }
 
-/// Answer `431` and close. The peer is usually still sending that head, so
-/// close with a FIN and drain: a reset would discard the answer.
-async fn send_head_too_large<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> Result<()> {
-    let _ = stream
-        .write_all(
-            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+/// Refuse a request with `status` and close. The peer may still be sending its
+/// body, so close with a FIN and drain: a reset would discard the answer.
+async fn send_refusal<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    status: &str,
+) -> Result<()> {
+    let _ = stream.write_all(refusal(status).as_bytes()).await;
     let _ = stream.shutdown().await;
-    let _ = tokio::time::timeout(
-        NETWORK_TIMEOUT,
-        tokio::io::copy(&mut stream, &mut tokio::io::sink()),
-    )
-    .await;
+    let _ = tokio::time::timeout(NETWORK_TIMEOUT, discard(&mut stream)).await;
     Ok(())
+}
+
+/// An empty response with `status` that ends the connection.
+fn refusal(status: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }
 
 /// Send an empty response with `status` and close.
 async fn send_status<S: AsyncWrite + Unpin>(mut stream: S, status: &str) -> Result<()> {
-    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.write_all(refusal(status).as_bytes()).await;
     let _ = stream.shutdown().await;
     Ok(())
 }
@@ -2716,6 +2794,8 @@ reservations:
             default_headers: BTreeMap::new(),
             default_response_headers: BTreeMap::new(),
             reservations: vec![],
+            forwarded_headers: true,
+            trusted_proxies: Vec::new(),
         }
     }
 
@@ -2803,21 +2883,248 @@ reservations:
             .collect()
     }
 
-    /// The splice buffer starts small and grows on a bulk transfer: nothing may
-    /// be lost or reordered across the change of size.
+    /// How a visitor connected, in tests that do not care.
+    const DIRECT: Forwarding = Forwarding {
+        https: false,
+        trusted: false,
+        enabled: false,
+    };
+
+    const TEST_HEAD: &[u8] = b"GET / HTTP/1.1\r\nHost: sub.example.com\r\n\r\n";
+
+    fn test_rules() -> RequestRules {
+        let visitor = IpAddr::from([127, 0, 0, 1]);
+        RequestRules::new(
+            "sub.example.com".into(),
+            "sub.example.com",
+            &[],
+            visitor,
+            DIRECT,
+        )
+    }
+
+    /// Relay a connection whose first head is `head` in the background: the
+    /// visitor's end, the backend's end and the task.
+    fn relayed(
+        head: &[u8],
+        buffer: usize,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (visitor, public) = tokio::io::duplex(buffer);
+        let (provider, backend) = tokio::io::duplex(buffer);
+        let head = head.to_vec();
+        let task = tokio::spawn(async move {
+            relay_exchange(public, provider, &test_rules(), &[], head).await
+        });
+        (visitor, backend, task)
+    }
+
+    async fn expect(stream: &mut (impl AsyncRead + Unpin), expected: &[u8]) {
+        let mut got = vec![0; expected.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(expected)
+        );
+    }
+
+    async fn rest(stream: &mut (impl AsyncRead + Unpin)) -> String {
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    /// The splice buffers start small and grow on a bulk transfer: nothing may
+    /// be lost or reordered across the change of size, in either direction.
     #[tokio::test]
-    async fn copy_grows_its_buffer_without_losing_bytes() {
+    async fn bulk_bodies_cross_the_relay_intact() {
         let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-        let mut source = payload.as_slice();
-        let mut sink = Vec::new();
-        let mut seen = Vec::new();
-        copy_one_direction_with_shutdown(&mut source, &mut sink, |chunk| seen.push(chunk.len()))
+        let length = payload.len();
+        let head =
+            format!("POST / HTTP/1.1\r\nHost: sub.example.com\r\nContent-Length: {length}\r\n\r\n");
+        let (visitor, backend, _task) = relayed(head.as_bytes(), 1 << 20);
+        let (mut visitor_read, mut visitor_write) = tokio::io::split(visitor);
+        let (mut backend_read, mut backend_write) = tokio::io::split(backend);
+        let upload = payload.clone();
+        tokio::spawn(async move { visitor_write.write_all(&upload).await });
+        expect(&mut backend_read, head.as_bytes()).await;
+        let mut got = vec![0; length];
+        backend_read.read_exact(&mut got).await.unwrap();
+        assert!(got == payload, "upload altered");
+
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+        let download = [head.as_bytes(), &payload].concat();
+        tokio::spawn(async move { backend_write.write_all(&download).await });
+        expect(&mut visitor_read, head.as_bytes()).await;
+        visitor_read.read_exact(&mut got).await.unwrap();
+        assert!(got == payload, "download altered");
+    }
+
+    /// A refused request gets its own answer, after the answer to the one before
+    /// it, and the backend never learns about it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_request_is_answered_in_turn() {
+        let (mut visitor, mut backend, task) = relayed(TEST_HEAD, 4096);
+        visitor
+            .write_all(b"GET /x HTTP/1.1\r\nHost: evil.test\r\n\r\n")
             .await
             .unwrap();
-        assert_eq!(sink, payload);
-        let full = proxy_buffer_size();
-        assert_eq!(seen[0], SPLICE_START_SIZE.min(full));
-        assert_eq!(seen[1], full.min(payload.len() - seen[0]));
+        expect(&mut backend, TEST_HEAD).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        backend.write_all(OK).await.unwrap();
+        expect(&mut visitor, OK).await;
+        assert_eq!(
+            rest(&mut visitor).await,
+            "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(rest(&mut backend).await, "");
+    }
+
+    /// Once the backend is done, a visitor that never closes is let go: it used
+    /// to keep its `--max-conns` slot for as long as it liked.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_does_not_close_is_let_go() {
+        let (mut visitor, mut backend, task) = relayed(TEST_HEAD, 4096);
+        expect(&mut backend, TEST_HEAD).await;
+        backend.write_all(OK).await.unwrap();
+        drop(backend);
+        expect(&mut visitor, OK).await;
+        let started = TokioInstant::now();
+        task.await.unwrap().unwrap();
+        assert_eq!(started.elapsed(), LINGER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_takes_nothing_is_let_go() {
+        let (visitor, mut backend, task) = relayed(TEST_HEAD, 256);
+        expect(&mut backend, TEST_HEAD).await;
+        let started = TokioInstant::now();
+        let sent = tokio::spawn(async move {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+            backend.write_all(head).await?;
+            backend.write_all(&vec![0; 1_000_000]).await
+        });
+        task.await.unwrap().unwrap();
+        assert_eq!(started.elapsed(), VISITOR_STALL);
+        assert!(sent.await.unwrap().is_err());
+        drop(visitor);
+    }
+
+    /// Between requests, or in the middle of one.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_goes_silent_is_let_go() {
+        for next in [
+            "",
+            "GET /",
+            "POST / HTTP/1.1\r\nHost: sub.example.com\r\nContent-Length: 9\r\n\r\nabc",
+        ] {
+            let (mut visitor, mut backend, task) = relayed(TEST_HEAD, 4096);
+            expect(&mut backend, TEST_HEAD).await;
+            // The clock starts when the last response ends, not when the last
+            // request did.
+            tokio::time::sleep(VISITOR_STALL * 2).await;
+            backend.write_all(OK).await.unwrap();
+            expect(&mut visitor, OK).await;
+            visitor.write_all(next.as_bytes()).await.unwrap();
+            let started = TokioInstant::now();
+            task.await.unwrap().unwrap();
+            assert_eq!(started.elapsed(), VISITOR_STALL, "{next:?}");
+        }
+    }
+
+    /// A slow answer, a stream of events and a WebSocket may all be silent for
+    /// much longer than a visitor may be.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_backend_is_waited_for() {
+        const UPGRADE: &[u8] =
+            b"GET /ws HTTP/1.1\r\nHost: sub.example.com\r\nUpgrade: websocket\r\n\r\n";
+        const EVENTS: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n";
+        const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+        for (request, response) in [(TEST_HEAD, OK), (TEST_HEAD, EVENTS), (UPGRADE, SWITCH)] {
+            let (mut visitor, mut backend, task) = relayed(request, 4096);
+            expect(&mut backend, request).await;
+            tokio::time::sleep(VISITOR_STALL * 3).await;
+            backend.write_all(response).await.unwrap();
+            expect(&mut visitor, response).await;
+            if response == OK {
+                continue;
+            }
+            tokio::time::sleep(VISITOR_STALL * 3).await;
+            assert!(!task.is_finished());
+            backend.write_all(b"1\r\nb\r\n").await.unwrap();
+            expect(&mut visitor, b"1\r\nb\r\n").await;
+            if response == SWITCH {
+                visitor.write_all(b"\x81\x00not http").await.unwrap();
+                expect(&mut backend, b"\x81\x00not http").await;
+            }
+        }
+    }
+
+    /// A visitor that half-closes after its request still gets the answer, and
+    /// the connection ends with it even if the backend would keep it open.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_visitor_gets_its_answer() {
+        let (mut visitor, mut backend, task) = relayed(TEST_HEAD, 4096);
+        visitor.shutdown().await.unwrap();
+        assert_eq!(rest(&mut backend).await.as_bytes(), TEST_HEAD);
+        backend.write_all(OK).await.unwrap();
+        assert_eq!(rest(&mut visitor).await.as_bytes(), OK);
+        task.await.unwrap().unwrap();
+    }
+
+    /// A backend that answers without reading the whole upload, and leaves: the
+    /// answer is delivered.
+    #[tokio::test(start_paused = true)]
+    async fn an_early_answer_to_an_upload_is_delivered() {
+        let head = b"POST / HTTP/1.1\r\nHost: sub.example.com\r\nContent-Length: 999999\r\n\r\n";
+        let (visitor, mut backend, task) = relayed(head, 1024);
+        let (mut read, mut write) = tokio::io::split(visitor);
+        tokio::spawn(async move { write.write_all(&vec![0; 999_999]).await });
+        expect(&mut backend, head).await;
+        backend.write_all(OK).await.unwrap();
+        drop(backend);
+        assert_eq!(rest(&mut read).await.as_bytes(), OK);
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn trusted_proxies_are_addresses_or_networks() {
+        let cfg = parse_config(
+            "base_domain: a.b\ntrusted_proxies: [10.1.0.0/16, '2001:db8::/32', 192.0.2.9, '::/0']\n",
+        )
+        .unwrap();
+        let trusts = |proxies: &[TrustedProxy], ip: &str| {
+            let ip = ip.parse().unwrap();
+            proxies.iter().any(|proxy| proxy.contains(ip))
+        };
+        let listed = &cfg.trusted_proxies[..3];
+        for ip in [
+            "10.1.255.1",
+            "::ffff:10.1.0.1",
+            "2001:db8:1::1",
+            "192.0.2.9",
+        ] {
+            assert!(trusts(listed, ip), "{ip}");
+        }
+        for ip in ["10.2.0.1", "2001:db9::1", "192.0.2.8", "::1"] {
+            assert!(!trusts(listed, ip), "{ip}");
+        }
+        assert!(trusts(&cfg.trusted_proxies[3..], "203.0.113.1"));
+        for bad in ["10.0.0.0/33", "10.0.0.0/", "host", "::/129"] {
+            let yaml = format!("base_domain: a.b\ntrusted_proxies: ['{bad}']\n");
+            assert!(parse_config(&yaml).is_err(), "{bad}");
+        }
+    }
+
+    /// Rewrite one complete head, in tests that only set headers.
+    fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
+        rewrite_lines(head.strip_suffix(b"\r\n\r\n").unwrap(), inject, |_| false)
     }
 
     /// Every spelling some backend reads as the injected header is dropped, or
@@ -2830,14 +3137,14 @@ reservations:
             "X-Real-User : root",
             " X-Real-User: root",
         ] {
-            let head = format!("GET / HTTP/1.1\r\nHost: x\r\n{sent}\r\n\r\n");
+            let head = format!("GET / HTTP/1.1\r\nHost: sub.example.com\r\n{sent}\r\n\r\n");
             assert_eq!(
                 String::from_utf8(rewrite_head(
                     head.as_bytes(),
                     &inject(&[("X-Real-User", "me")])
                 ))
                 .unwrap(),
-                "GET / HTTP/1.1\r\nHost: x\r\nX-Real-User: me\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: sub.example.com\r\nX-Real-User: me\r\n\r\n",
                 "{sent:?}"
             );
         }
@@ -2897,28 +3204,6 @@ reservations:
     }
 
     #[test]
-    fn rewrite_head_preserves_request_body() {
-        // The head reader can over-read body bytes that arrived in the same TCP
-        // segment as the headers; they must survive the rewrite (regression: they
-        // used to be dropped, corrupting every POST/PUT on the inject path).
-        let head = b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
-        let out = rewrite_head(head, &inject(&[("X-Inj", "1")]));
-        let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.ends_with("\r\n\r\nhello"),
-            "body must be preserved: {text}"
-        );
-        assert!(
-            text.contains("X-Inj: 1\r\n"),
-            "injected header must be present"
-        );
-        assert!(
-            text.contains("Content-Length: 5\r\n"),
-            "original headers kept"
-        );
-    }
-
-    #[test]
     fn rewrite_head_overrides_named_header_case_insensitively() {
         let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-A: old\r\n\r\n";
         let out = rewrite_head(head, &inject(&[("x-a", "new")]));
@@ -2932,15 +3217,6 @@ reservations:
             "old value must be dropped: {text}"
         );
         assert!(text.contains("Host: a\r\n"), "unrelated header kept");
-    }
-
-    #[test]
-    fn rewrite_head_without_terminator_is_returned_unchanged() {
-        // A head with no complete `\r\n\r\n` (e.g. truncated at the read cap) must
-        // not be rewritten — that would desync the stream. Returned as-is.
-        let head = b"POST /x HTTP/1.1\r\nHost: a\r\nX-Partial: incomplet";
-        let out = rewrite_head(head, &inject(&[("X-Inj", "1")]));
-        assert_eq!(out, head, "no terminator → returned verbatim");
     }
 
     #[test]
@@ -3034,7 +3310,7 @@ reservations:
         let auth = BasicAuth::parse("user:pass").unwrap();
         let entry = test_entry(Some(auth));
         let (public, mut peer) = tokio::io::duplex(4096);
-        let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        let head = b"GET / HTTP/1.1\r\nHost: sub.example.com\r\n\r\n".to_vec();
 
         let result = relay_vhost(
             public,
@@ -3050,6 +3326,7 @@ reservations:
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
             },
+            DIRECT,
         )
         .await;
 
@@ -3069,7 +3346,8 @@ reservations:
         let entry = test_entry(Some(auth));
         let (public, _peer) = tokio::io::duplex(4096);
         let head =
-            b"GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n".to_vec();
+            b"GET / HTTP/1.1\r\nHost: sub.example.com\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+                .to_vec();
 
         let result = relay_vhost(
             public,
@@ -3085,6 +3363,7 @@ reservations:
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
             },
+            DIRECT,
         )
         .await;
 
@@ -3194,10 +3473,9 @@ reservations:
 
     /// Drive `relay_vhost` with a fixed GET, half-closing the browser side so
     /// the relay completes, and return `(relay_result, response_bytes)`.
-    async fn drive_relay(entry: &VhostEntry, host: &str) -> (Result<()>, Vec<u8>) {
+    async fn drive_relay(entry: &VhostEntry) -> (Result<()>, Vec<u8>) {
         let (public, mut peer) = tokio::io::duplex(64 * 1024);
-        let head =
-            format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").into_bytes();
+        let head = b"GET / HTTP/1.1\r\nHost: sub.example.com\r\nConnection: close\r\n\r\n".to_vec();
         let relay = relay_vhost(
             public,
             "127.0.0.1:2".parse().unwrap(),
@@ -3212,6 +3490,7 @@ reservations:
                 logger: None,
                 dropped: Arc::new(AtomicU64::new(0)),
             },
+            DIRECT,
         );
         let read = async {
             // Signal no browser body so the relay's public→provider half EOFs.
@@ -3232,7 +3511,7 @@ reservations:
         let (entry, b) = backend_entry(true, Some("localhost".to_string()));
         spawn_mux_backend(b, Some((cert_pem, key_pem)), "backend-tls-ok");
 
-        let (res, resp) = tokio::time::timeout(Duration::from_secs(8), drive_relay(&entry, "sub"))
+        let (res, resp) = tokio::time::timeout(Duration::from_secs(8), drive_relay(&entry))
             .await
             .expect("relay must not hang");
         assert!(res.is_ok(), "relay over TLS backend failed: {res:?}");
@@ -3251,7 +3530,7 @@ reservations:
         let (entry, b) = backend_entry(false, None);
         spawn_mux_backend(b, None, "plaintext-ok");
 
-        let (res, resp) = tokio::time::timeout(Duration::from_secs(8), drive_relay(&entry, "sub"))
+        let (res, resp) = tokio::time::timeout(Duration::from_secs(8), drive_relay(&entry))
             .await
             .expect("relay must not hang");
         assert!(res.is_ok(), "plaintext relay failed: {res:?}");
@@ -3272,7 +3551,7 @@ reservations:
             "unused",
         );
 
-        let (res, _resp) = tokio::time::timeout(Duration::from_secs(3), drive_relay(&entry, "sub"))
+        let (res, _resp) = tokio::time::timeout(Duration::from_secs(3), drive_relay(&entry))
             .await
             .expect("bad SNI must fail fast, not hang");
         assert!(res.is_err(), "empty SNI must error, got: {res:?}");
@@ -3288,7 +3567,7 @@ reservations:
 
         let (res, _resp) = tokio::time::timeout(
             Duration::from_secs(BACKEND_TLS_HANDSHAKE_TIMEOUT.as_secs() + 2),
-            drive_relay(&entry, "sub"),
+            drive_relay(&entry),
         )
         .await
         .expect("non-TLS backend must not hang past the handshake timeout");
@@ -3536,61 +3815,8 @@ reservations:
         fut.as_mut().poll(&mut cx)
     }
 
-    #[test]
-    fn copy_loop_flushes_writes_before_parking_on_read() {
-        let state = Arc::new(StdMutex::new(FlushGateState::default()));
-        let mut writer = FlushGatedWriter(state.clone());
-        let mut reader = ChunksThenPark {
-            chunks: [b"first ".to_vec(), b"second".to_vec()].into(),
-            eof_when_empty: false,
-        };
-        let mut fut = Box::pin(copy_one_direction_with_shutdown(
-            &mut reader,
-            &mut writer,
-            |_| {},
-        ));
-        assert!(
-            poll_once(&mut fut).is_pending(),
-            "keep-alive copy must park on read, not complete"
-        );
-        drop(fut);
-
-        let st = state.lock().unwrap();
-        assert_eq!(
-            st.visible.as_slice(),
-            b"first second",
-            "all written bytes must be flushed to the wire before the loop parks on read"
-        );
-        assert!(st.pending.is_empty(), "no bytes may stay parked unflushed");
-        assert!(!st.shutdown, "no EOF seen — half-close must not fire");
-    }
-
-    #[test]
-    fn copy_loop_eof_propagates_half_close_and_publishes_tail() {
-        let state = Arc::new(StdMutex::new(FlushGateState::default()));
-        let mut writer = FlushGatedWriter(state.clone());
-        let mut reader = ChunksThenPark {
-            chunks: [b"payload".to_vec()].into(),
-            eof_when_empty: true,
-        };
-        let mut fut = Box::pin(copy_one_direction_with_shutdown(
-            &mut reader,
-            &mut writer,
-            |_| {},
-        ));
-        match poll_once(&mut fut) {
-            Poll::Ready(res) => res.expect("EOF path must complete cleanly"),
-            Poll::Pending => panic!("EOF must complete the copy, not park"),
-        }
-        drop(fut);
-
-        let st = state.lock().unwrap();
-        assert_eq!(st.visible.as_slice(), b"payload");
-        assert!(st.shutdown, "EOF must propagate half-close via shutdown");
-    }
-
-    #[test]
-    fn injected_response_head_and_body_flushed_before_keepalive_park() {
+    #[tokio::test]
+    async fn injected_response_head_and_body_flushed_before_keepalive_park() {
         let public_state = Arc::new(StdMutex::new(FlushGateState::default()));
         let provider_state = Arc::new(StdMutex::new(FlushGateState::default()));
         let public = MockDuplex {
@@ -3615,7 +3841,14 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, b""));
+        let rules = test_rules();
+        let mut fut = Box::pin(relay_exchange(
+            public,
+            provider,
+            &rules,
+            &inject,
+            TEST_HEAD.to_vec(),
+        ));
         assert!(
             poll_once(&mut fut).is_pending(),
             "keep-alive relay must park, not complete"
@@ -3697,8 +3930,8 @@ reservations:
     /// in-process TLS integration test of that class false-passes on loopback,
     /// so this asserts at the writer-mock level: the bytes must be VISIBLE, not
     /// merely written.
-    #[test]
-    fn origin_unreachable_502_is_flushed_on_the_injected_path() {
+    #[tokio::test]
+    async fn origin_unreachable_502_is_flushed_on_the_injected_path() {
         let public_state = Arc::new(StdMutex::new(FlushGateState::default()));
         let provider_state = Arc::new(StdMutex::new(FlushGateState::default()));
         let public = MockDuplex {
@@ -3717,7 +3950,14 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, b""));
+        let rules = test_rules();
+        let mut fut = Box::pin(relay_exchange(
+            public,
+            provider,
+            &rules,
+            &inject,
+            TEST_HEAD.to_vec(),
+        ));
         // The public side is a keep-alive park, so the request half never
         // finishes; polling until the response half has done its work is enough.
         let _ = poll_once(&mut fut);
@@ -3768,66 +4008,6 @@ reservations:
         assert!(
             String::from_utf8_lossy(&st.visible).starts_with("HTTP/1.1 502 Bad Gateway"),
             "and the visible bytes must be the 502 itself"
-        );
-    }
-
-    /// Phase 05.2 on the plain splice path, gated at the writer-mock level.
-    ///
-    /// `copy_bidirectional` shuts the public side down as soon as the provider
-    /// half-closes, so the 502 has to be written from INSIDE `poll_shutdown` —
-    /// and it has to be flushed there too. Both are asserted here because the
-    /// integration test cannot distinguish "written" from "visible" (real
-    /// rustls drains opportunistically on loopback, which is how this class of
-    /// bug false-passes).
-    #[test]
-    fn origin_failure_responder_synthesizes_and_flushes_on_shutdown() {
-        let state = Arc::new(StdMutex::new(FlushGateState::default()));
-        let mut responder = OriginFailureResponder::new(FlushGatedWriter(state.clone()));
-        let mut fut = Box::pin(async {
-            use tokio::io::AsyncWriteExt;
-            responder.shutdown().await
-        });
-        assert!(
-            poll_once(&mut fut).is_ready(),
-            "shutting down a silent connection must complete"
-        );
-        drop(fut);
-        let st = state.lock().unwrap();
-        let text = String::from_utf8_lossy(&st.visible);
-        assert!(
-            text.starts_with("HTTP/1.1 502 Bad Gateway"),
-            "a public side shut down with no response byte written must carry a \
-             502, not close silently: {text:?}"
-        );
-        assert!(
-            st.pending.is_empty(),
-            "and it must be flushed before the shutdown, or the client sees a hang"
-        );
-        assert!(st.shutdown, "the inner shutdown must still happen");
-    }
-
-    /// The other half: a connection that DID answer must be untouched. This is
-    /// the zero-regression side — every healthy request goes through this
-    /// wrapper, so a stray 502 appended to a real response would corrupt every
-    /// keep-alive connection on the plain path.
-    #[test]
-    fn origin_failure_responder_never_appends_to_a_real_response() {
-        let state = Arc::new(StdMutex::new(FlushGateState::default()));
-        let mut responder = OriginFailureResponder::new(FlushGatedWriter(state.clone()));
-        let mut fut = Box::pin(async {
-            use tokio::io::AsyncWriteExt;
-            responder
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
-                .await?;
-            responder.shutdown().await
-        });
-        assert!(poll_once(&mut fut).is_ready());
-        drop(fut);
-        let st = state.lock().unwrap();
-        let text = String::from_utf8_lossy(&st.visible);
-        assert_eq!(
-            text, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
-            "a real response must pass through byte-for-byte with nothing appended"
         );
     }
 }

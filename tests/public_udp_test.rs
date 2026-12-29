@@ -790,6 +790,80 @@ async fn an_ended_tunnel_returns_its_direct_budget_slot() -> Result<()> {
     Ok(())
 }
 
+/// The QUIC carriers of vhosts, public tunnels and jump hosts are told apart by
+/// their key: the bare label, `port:<N>`, `jump:<alias>`. A provider that could
+/// register the label `port:<N>` would join the pool of somebody else's public
+/// tunnel and receive part of its visitors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vhost_label_cannot_name_a_public_tunnel() -> Result<()> {
+    let _guard = SERIAL_GUARD.lock().await;
+    wait_for_control_port(false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_udp(true);
+    let free = TcpListener::bind("127.0.0.1:0").await?;
+    server.set_vhost_quic_port(free.local_addr()?.port());
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let http_port = http.local_addr()?.port();
+    drop((free, http));
+    server.set_vhost(bore_cli::vhost::parse_config(&format!(
+        "base_domain: b.test\nmode: http\nhttp_port: {http_port}\n"
+    ))?)?;
+    let reg = server.public_udp_registry();
+    tokio::spawn(server.listen());
+    wait_for_control_port(true).await;
+
+    let tunnel = Client::new(
+        "localhost",
+        spawn_echo_service().await?,
+        "localhost",
+        0,
+        None,
+        false,
+        bore_cli::shared::TunnelOptions {
+            carriers: 1,
+            udp: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    let port = tunnel.remote_port();
+    tokio::spawn(tunnel.listen());
+    wait_for_direct_carrier(&reg, port, 1).await;
+
+    for label in [
+        format!("port:{port}"),
+        "MyApp".into(),
+        "a.b".into(),
+        "-a".into(),
+    ] {
+        let intruder = Client::new_vhost_provider_with_udp(
+            "localhost",
+            9,
+            "localhost",
+            &label,
+            "x",
+            None,
+            false,
+            1,
+            true,
+            Default::default(),
+            None,
+        )
+        .await;
+        if let Ok(intruder) = intruder {
+            tokio::spawn(intruder.listen());
+            time::sleep(Duration::from_secs(2)).await;
+            panic!(
+                "label {label:?} was registered; carriers of port {port}: {}",
+                direct_carriers(&reg, port)
+            );
+        }
+    }
+    assert_eq!(direct_carriers(&reg, port), 1);
+    Ok(())
+}
+
 /// The server's offer names its certificate, so the client can check that the
 /// QUIC endpoint it reaches is the server and not someone on the way.
 #[tokio::test]

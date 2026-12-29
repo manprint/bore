@@ -4187,9 +4187,17 @@ https_port: 443   # default
 cert_file: /etc/bore/wildcard.crt
 key_file:  /etc/bore/wildcard.key
 
+# Optional: proxies in front of bore (addresses or networks). What they say about the
+# visitor is believed; what a visitor says about itself never is. Default: none.
+trusted_proxies: [10.0.0.0/8]
+
+# Optional: tell the application who the visitor is (X-Forwarded-For/-Proto/-Host and
+# X-Real-IP). Default: true.
+forwarded_headers: true
+
 # Optional default headers injected on every routed request.
 default_headers:
-  X-Forwarded-Proto: https
+  X-App-Env: production
 
 # Optional default headers injected on every routed response. A header here REPLACES the
 # one the application sends; with a leading `?` it is added only when the application
@@ -4224,12 +4232,35 @@ its own `--bind-domain` hostname.
 a connection, keep-alive included (interim `1xx` responses other than `101` pass through,
 and everything after a `101` or a `CONNECT` is opaque). If a response cannot be delimited
 with certainty (contradictory framing, a head over 64 KiB), the rest of that connection is
-forwarded untouched rather than guessed at. *Request* headers are set on the **first
-request** of a connection only, so do not rely on an injected request header as a security
-control. On a route with request headers to inject, a first request head larger than 16 KiB
-cannot be rewritten and is answered `431 Request Header Fields Too Large`. In that first
-request the visitor's own copy of an injected header is dropped in every spelling a backend
-may read as the same one (letter case, `_` for `-`), and a CR inside a line becomes a space.
+forwarded untouched rather than guessed at. *Request* headers are set on **every request**
+(since 1.7.0; only on the first one before). The visitor's own copy of an injected header is
+dropped in every spelling a backend may read as the same one (letter case, `_` for `-`), and
+a CR inside a line becomes a space.
+
+**Every request is checked (1.7.0).** Not only the first one of a connection:
+
+| Request | Answer |
+|---|---|
+| `Host`, or the host of an absolute URL, is not the site the connection was opened for | `421 Misdirected Request` |
+| Missing or repeated `Host`; contradictory, repeated or misspelled `Content-Length` / `Transfer-Encoding`; a folded header line; not HTTP/1.x | `400 Bad Request` |
+| Head over 64 KiB | `431 Request Header Fields Too Large` |
+
+The connection is then closed, and the refused request never reaches the application. An
+upgrade to HTTP/2 without TLS (`Upgrade: h2c`) is not passed on; WebSocket is.
+
+**Who the visitor is.** The application receives the visitor's address in `X-Forwarded-For`
+and `X-Real-IP`, the scheme in `X-Forwarded-Proto` and the name in `X-Forwarded-Host`. The
+visitor cannot choose them: its own `Forwarded`, `X-Real-IP` and `X-Forwarded-*` headers are
+removed. If another proxy (a CDN, a load balancer) stands in front of bore, list it in
+`trusted_proxies`: its headers are then kept, and its address is added at the end of
+`X-Forwarded-For`. **Without that, the application sees the proxy's address as the
+visitor's.** A header of the same name in `default_headers` or in a reservation wins.
+`forwarded_headers: false` sets none of them; the visitor's are removed all the same.
+
+**A visitor cannot hold a connection for ever.** It is closed after 5 minutes in which
+only the visitor could have moved it on: no new request, a request left half sent, or a
+response it does not read. Once the application has closed, the visitor has 10 s. A slow
+answer, a stream of events and an open WebSocket are never timed.
 
 **Replace or fill in.** An injected header replaces the application's header of the same name,
 on every response: a permissive `Content-Security-Policy` or `X-Frame-Options` here would

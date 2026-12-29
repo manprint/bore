@@ -3,7 +3,8 @@
 //! Only response heads are rewritten; every other byte leaves as it arrived.
 //! Finding the next head needs the framing of the previous message, and the
 //! request method (the answer to a `HEAD` declares a length and has no body),
-//! so both directions are followed.
+//! which the request direction ([`crate::http_requests`]) leaves in the
+//! [`Exchange`].
 //!
 //! Two rules keep a surprise from corrupting or stalling a connection:
 //! - when the framing cannot be told for certain, everything from there on is
@@ -11,79 +12,38 @@
 //! - nothing is ever held back unless it looks like a response head.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 
-use crate::http_framing::{
-    framing, request_line, status, Framer, Framing, RequestFramer, State, MAX_HEAD, MAX_WAITING,
-};
-
-/// What a request method changes about its response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Method {
-    Head,
-    Connect,
-    Other,
-}
-
-/// Methods of the requests still waiting for their response, oldest first.
-type Methods = Arc<Mutex<VecDeque<Method>>>;
-
-/// Follows the request direction, which it never changes, to learn which
-/// responses answer a `HEAD` or a `CONNECT`.
-pub(crate) struct RequestTracker {
-    framer: RequestFramer,
-    methods: Methods,
-}
-
-impl RequestTracker {
-    /// Record the requests in the next bytes sent towards the origin. Call it
-    /// before forwarding them, so no response can overtake its request.
-    pub(crate) fn observe(&mut self, input: &[u8]) {
-        let methods = &self.methods;
-        self.framer.observe(input, |head| {
-            let mut methods = methods.lock().unwrap();
-            if methods.len() < MAX_WAITING {
-                methods.push_back(match request_line(head).map(|line| line.method) {
-                    Some(b"HEAD") => Method::Head,
-                    Some(b"CONNECT") => Method::Connect,
-                    _ => Method::Other,
-                });
-            }
-        });
-    }
-}
+use crate::http_framing::{framing, status, Framer, Framing, State, MAX_HEAD};
+use crate::http_requests::{Exchange, Method};
 
 /// Rewrites the head of every final response; see the module documentation.
 pub(crate) struct ResponseInjector<'a> {
     framer: Framer,
-    methods: Methods,
+    exchange: &'a Exchange,
     inject: &'a [(String, String)],
 }
 
-/// The two halves of one connection's injection.
-pub(crate) fn injection(inject: &[(String, String)]) -> (RequestTracker, ResponseInjector<'_>) {
-    let methods = Methods::default();
-    (
-        RequestTracker {
-            framer: RequestFramer::new(),
-            methods: Arc::clone(&methods),
-        },
+impl<'a> ResponseInjector<'a> {
+    pub(crate) fn new(exchange: &'a Exchange, inject: &'a [(String, String)]) -> Self {
         ResponseInjector {
             framer: Framer::new(),
-            methods,
+            exchange,
             inject,
-        },
-    )
-}
+        }
+    }
 
-impl ResponseInjector<'_> {
     /// What to write for the next bytes read from the origin: `input` itself
     /// when nothing in it is rewritten (bodies are never copied), otherwise
     /// the assembly in `scratch`. One read gives at most one write, so a
     /// response head and its body still leave together. A partial head is kept
     /// until it completes.
-    pub(crate) fn feed<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    pub(crate) fn feed<'i>(&mut self, input: &'i [u8], scratch: &'i mut Vec<u8>) -> &'i [u8] {
+        let out = self.assemble(input, scratch);
+        self.exchange.responded(&self.framer);
+        out
+    }
+
+    fn assemble<'i>(&mut self, input: &'i [u8], scratch: &'i mut Vec<u8>) -> &'i [u8] {
         let mut rest = input;
         let Some(first) = self.next(&mut rest) else {
             return &[];
@@ -159,9 +119,7 @@ impl ResponseInjector<'_> {
         if (100..200).contains(&status) && status != 101 {
             return head;
         }
-        let method = self.methods.lock().unwrap().pop_front();
-        let method = method.unwrap_or(Method::Other);
-        let switches = status == 101 || method == Method::Connect && status / 100 == 2;
+        let (method, switches) = self.exchange.answer(status);
         self.framer.state = if switches {
             State::Opaque
         } else if method == Method::Head || status == 204 || status == 304 {
@@ -175,6 +133,9 @@ impl ResponseInjector<'_> {
                 Framing::Undeclared | Framing::Unclear => State::Opaque,
             }
         };
+        if self.inject.is_empty() {
+            return head;
+        }
         crate::vhost::rewrite_response_head(&head, self.inject)
     }
 }
@@ -183,20 +144,17 @@ impl ResponseInjector<'_> {
 mod tests {
     use super::*;
 
-    const HEAD_REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\n\r\n";
-    const GET_REQUEST: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+    const GET: Method = Method::Other;
 
     fn inject() -> Vec<(String, String)> {
         vec![("X-T".to_string(), "1".to_string())]
     }
 
-    /// Feed `responses` in pieces of `step` bytes after `requests`.
-    fn run(requests: &[u8], responses: &[u8], step: usize) -> Vec<u8> {
+    /// Feed `responses` to these requests in pieces of `step` bytes.
+    fn run(requests: &[Method], responses: &[u8], step: usize) -> Vec<u8> {
         let inject = inject();
-        let (mut tracker, mut injector) = injection(&inject);
-        for piece in requests.chunks(step) {
-            tracker.observe(piece);
-        }
+        let exchange = Exchange::expecting(requests);
+        let mut injector = ResponseInjector::new(&exchange, &inject);
         let mut out = Vec::new();
         let mut scratch = Vec::new();
         for piece in responses.chunks(step) {
@@ -211,7 +169,8 @@ mod tests {
     #[test]
     fn bodies_are_not_copied_and_a_head_leaves_with_its_body() {
         let inject = inject();
-        let (_, mut injector) = injection(&inject);
+        let exchange = Exchange::new();
+        let mut injector = ResponseInjector::new(&exchange, &inject);
         let mut scratch = Vec::new();
         let first = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab";
         assert_eq!(
@@ -224,7 +183,7 @@ mod tests {
     }
 
     /// The same output however the reads are cut.
-    fn check(requests: &[u8], responses: &str, expected: &str) {
+    fn check(requests: &[Method], responses: &str, expected: &str) {
         for step in [1, 2, 3, 5, 7, 16, 64, 1 << 16] {
             let got = run(requests, responses.as_bytes(), step);
             assert_eq!(String::from_utf8_lossy(&got), expected, "step {step}");
@@ -233,9 +192,8 @@ mod tests {
 
     #[test]
     fn every_final_head_is_rewritten_across_all_framings() {
-        let requests = [GET_REQUEST, GET_REQUEST, HEAD_REQUEST, GET_REQUEST].concat();
         check(
-            &requests,
+            &[GET, GET, Method::Head, GET],
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\
              HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n\
              HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n\
@@ -252,22 +210,11 @@ mod tests {
     #[test]
     fn a_bare_lf_head_is_rewritten_and_never_held() {
         check(
-            &[GET_REQUEST, GET_REQUEST].concat(),
+            &[GET, GET],
             "HTTP/1.1 200 OK\nContent-Length: 2\n\nokHTTP/1.1 200 OK\r\nContent-Length: 2\n\r\nok",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\nok\
              HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\nok",
         );
-    }
-
-    /// Nobody pops the queue once the responses are opaque.
-    #[test]
-    fn the_queue_of_waiting_requests_is_bounded() {
-        let inject = inject();
-        let (mut tracker, _injector) = injection(&inject);
-        for _ in 0..2 * MAX_WAITING {
-            tracker.observe(GET_REQUEST);
-        }
-        assert_eq!(tracker.methods.lock().unwrap().len(), MAX_WAITING);
     }
 
     /// Framing that cannot be trusted: the first head is still rewritten, the
@@ -283,14 +230,14 @@ mod tests {
             "Connection: close",
         ] {
             check(
-                GET_REQUEST,
+                &[GET],
                 &format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n{next}"),
                 &format!("HTTP/1.1 200 OK\r\n{framing}\r\nX-T: 1\r\n\r\n{next}"),
             );
         }
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
         check(
-            GET_REQUEST,
+            &[GET],
             &format!("{chunked}\r\n\r\nnot-a-size\r\n{next}"),
             &format!("{chunked}\r\nX-T: 1\r\n\r\nnot-a-size\r\n{next}"),
         );
@@ -300,12 +247,12 @@ mod tests {
     fn a_switched_protocol_is_not_touched() {
         let after = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         check(
-            GET_REQUEST,
+            &[GET],
             &format!("HTTP/1.1 101 Switching Protocols\r\n\r\n{after}"),
             &format!("HTTP/1.1 101 Switching Protocols\r\nX-T: 1\r\n\r\n{after}"),
         );
         check(
-            b"CONNECT a:1 HTTP/1.1\r\n\r\n",
+            &[Method::Connect],
             &format!("HTTP/1.1 200 OK\r\n\r\n{after}"),
             &format!("HTTP/1.1 200 OK\r\nX-T: 1\r\n\r\n{after}"),
         );
@@ -316,35 +263,23 @@ mod tests {
     #[test]
     fn what_is_not_a_head_is_never_held() {
         let inject = inject();
-        let (_, mut injector) = injection(&inject);
+        let exchange = Exchange::new();
+        let mut injector = ResponseInjector::new(&exchange, &inject);
         assert_eq!(injector.feed(b"ran", &mut Vec::new()), b"ran");
 
         // A head over the limit passes unrewritten.
         let big = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
-        assert_eq!(run(GET_REQUEST, big.as_bytes(), 4096), big.as_bytes());
+        assert_eq!(run(&[GET], big.as_bytes(), 4096), big.as_bytes());
         // A partial head is delivered when the origin closes.
-        assert_eq!(run(GET_REQUEST, b"HTTP/1.1 2", 3), b"HTTP/1.1 2");
+        assert_eq!(run(&[GET], b"HTTP/1.1 2", 3), b"HTTP/1.1 2");
     }
 
-    /// A request body is skipped by its framing, so its bytes are never taken
-    /// for a request line.
+    /// Without headers to set, a response passes byte for byte.
     #[test]
-    fn request_bodies_are_not_mistaken_for_requests() {
-        let requests = [
-            &b"POST / HTTP/1.1\r\nContent-Length: 19\r\n\r\nHEAD / HTTP/1.1\r\n\r\n"[..],
-            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHEAD\r\n0\r\n\r\n",
-            HEAD_REQUEST,
-        ]
-        .concat();
-        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-        let rewritten = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\nok";
-        // Third answer is to the real HEAD: no body, so the next head follows.
-        let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
-        let head_rewritten = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\n";
-        check(
-            &requests,
-            &format!("{ok}{ok}{head}{ok}"),
-            &format!("{rewritten}{rewritten}{head_rewritten}{rewritten}"),
-        );
+    fn nothing_to_inject_changes_nothing() {
+        let exchange = Exchange::expecting(&[GET, GET]);
+        let mut injector = ResponseInjector::new(&exchange, &[]);
+        let sent = b"HTTP/1.1 200 OK\nx:1\nContent-Length: 2\n\nokHTTP/1.1 304 X\r\n\r\n";
+        assert_eq!(injector.feed(sent, &mut Vec::new()), sent);
     }
 }

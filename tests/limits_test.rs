@@ -65,6 +65,8 @@ async fn vhost_server(ctrl: u16, http: u16, server: Server) -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     })?;
     start(server, ctrl).await?;
     wait_listening(http).await?;

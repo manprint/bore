@@ -202,6 +202,8 @@ fn http_vhost(http_port: u16) -> VhostConfig {
         default_headers: Default::default(),
         default_response_headers: Default::default(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     }
 }
 

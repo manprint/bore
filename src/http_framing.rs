@@ -89,6 +89,8 @@ pub(crate) struct Framer {
     line: Vec<u8>,
     /// Body bytes seen in total, chunk framing excluded.
     pub(crate) payload: u64,
+    /// Give up on chunk framing that some recipients read differently.
+    strict: bool,
 }
 
 impl Framer {
@@ -98,6 +100,16 @@ impl Framer {
             head: Vec::new(),
             line: Vec::new(),
             payload: 0,
+            strict: false,
+        }
+    }
+
+    /// For what is checked rather than observed: a chunk line or the end of a
+    /// chunk that is not delimited by exactly one CRLF is not followed.
+    pub(crate) fn strict() -> Self {
+        Framer {
+            strict: true,
+            ..Framer::new()
         }
     }
 
@@ -128,7 +140,15 @@ impl Framer {
                 State::Head | State::Opaque => break,
                 State::Body(left) | State::ChunkData(left) => {
                     let take = left.min((input.len() - at) as u64);
+                    let taken = &input[at..at + take as usize];
                     at += take as usize;
+                    if self.strict
+                        && matches!(self.state, State::ChunkData(_))
+                        && !ends_like_a_chunk(taken, left - take)
+                    {
+                        self.state = State::Opaque;
+                        break;
+                    }
                     // The last two bytes of a chunk are its CRLF.
                     let framing = if matches!(self.state, State::Body(_)) {
                         0
@@ -160,6 +180,11 @@ impl Framer {
     }
 
     fn end_line(&mut self) {
+        let bare = self.line.strip_suffix(b"\r\n");
+        if self.strict && bare.is_none_or(|line| line.contains(&b'\r')) {
+            self.state = State::Opaque;
+            return;
+        }
         let line = self.line.trim_ascii();
         self.state = if self.state == State::Trailer {
             if line.is_empty() {
@@ -185,6 +210,18 @@ impl Framer {
         };
         self.line.clear();
     }
+}
+
+/// Whether the last bytes of `taken`, with `left` still to come, agree with the
+/// CRLF that ends a chunk.
+fn ends_like_a_chunk(taken: &[u8], left: u64) -> bool {
+    let expected: &[u8] = match left {
+        0 => b"\r\n",
+        1 => b"\r",
+        _ => return true,
+    };
+    let seen = &taken[taken.len().saturating_sub(expected.len())..];
+    expected.ends_with(seen)
 }
 
 /// A byte some server splits a request line on: the ASCII blanks, plus what

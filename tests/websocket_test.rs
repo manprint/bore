@@ -277,6 +277,8 @@ fn http_config(base_domain: &str, http_port: u16) -> VhostConfig {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -560,6 +562,8 @@ async fn vhost_websocket_https_relay_round_trip() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CONTROL, false).await;
@@ -619,6 +623,8 @@ async fn vhost_websocket_https_udp_round_trip() -> Result<()> {
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CONTROL, false).await;

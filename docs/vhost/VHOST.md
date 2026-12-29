@@ -55,11 +55,16 @@ https_port: 443
 # cert_file: /path/to/fullchain.pem
 # key_file:  /path/to/privkey.pem
 
-# Default request headers injected on every routed request (first request head
-# only — see "MVP limitations" below).
+# Proxies in front of bore, as addresses or networks. Only they may say who the
+# visitor is (X-Forwarded-*, X-Real-IP, Forwarded). Default: none.
+# trusted_proxies: [10.0.0.0/8, "2001:db8::/32"]
+
+# Set X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host and X-Real-IP. Default: true.
+# forwarded_headers: true
+
+# Default request headers injected on every routed request.
 # default_headers:
-#   X-Forwarded-Proto: https
-#   X-Real-IP: ""
+#   X-App-Env: production
 
 # Default response headers injected on every routed response (every response of
 # a keep-alive connection). Use this for browser-visible security headers. A header
@@ -102,15 +107,16 @@ is configured. It never silently downgrades the mode.
 
 Headers are merged at registration time:
 
-1. `default_headers` from the config root apply to the first routed request head.
+1. `default_headers` from the config root apply to every routed request head.
 2. Per-reservation `headers` override `default_headers` (same key → reservation wins).
 3. `default_response_headers` from the config root apply to every routed response head.
 4. Per-reservation `response_headers` override `default_response_headers`.
    In any of the four maps a name with a leading `?` is a default: it is added only when the
    message carries no header of that name. Without it, the configured header replaces the
    message's own. `X-A` and `?X-A` are the same header for the merge.
-5. If no request or response headers are configured for a route, the connection is **pure-spliced**
-   (`copy_bidirectional`) with zero overhead — multi-GB file transfers work at full speed.
+
+Every connection goes through the same relay, with or without configured headers: only heads
+are parsed, bodies are forwarded as they were read, so multi-GB transfers run at full speed.
 
 ### Response headers: every response
 
@@ -120,18 +126,45 @@ chunked, the bodiless `HEAD`/`204`/`304`) and the request methods going the othe
 Bodies are not copied or re-framed. Interim `1xx` responses pass through; after a `101` or
 a successful `CONNECT` the connection is opaque. When the framing cannot be told for
 certain (contradictory `Content-Length`/`Transfer-Encoding`, a head over 64 KiB), the rest of
-the connection is spliced untouched, without the headers. A head whose lines end with a bare LF
+the responses is forwarded untouched, without the headers. A head whose lines end with a bare LF
 (CGI scripts, small devices) is rewritten with CRLF.
 
-### Request headers: first request only
+### Requests: every one is checked and rewritten
 
-**MVP limitation:** request headers are injected on the **first request head** of each TCP
-connection; later keep-alive requests are spliced raw, so an injected request header is
-**not** a security control. A route with request headers to inject answers `431` to a first
-request head larger than 16 KiB: it could only be forwarded unrewritten, with the visitor's
-own headers in place of the configured ones. Routes without request headers splice it
-through. In the rewritten head every spelling of an injected header is dropped (letter case,
-`_` for `-`, as CGI and WSGI read them) and a CR inside a line becomes a space.
+Since 1.7.0 (`src/http_requests.rs`). Before, only the first request of a connection was
+looked at, and the following ones reached the application with any `Host`.
+
+- **The site.** `Host`, and the host of an absolute target, must be the name the connection
+  was routed by (letter case and port are free). Otherwise `421`.
+- **One reading only.** A request that two servers could delimit or route differently is
+  refused with `400`: missing or repeated `Host`; contradictory, repeated or misspelled
+  `Content-Length` / `Transfer-Encoding`; both together; a chunked HTTP/1.0 request; folded
+  lines. A head over 64 KiB gets `431`.
+- **The visitor's identity.** `Forwarded`, `X-Real-IP` and every `X-Forwarded-*` sent by a
+  visitor are dropped, then `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
+  `X-Real-IP` are set. From an address in `trusted_proxies` they are kept instead: the
+  proxy's address is appended to `X-Forwarded-For`, and the other three are added only if missing.
+  Configured headers of the same name win. `forwarded_headers: false` stops setting them, not
+  dropping them.
+- **Injected headers** replace every spelling of the visitor's own copy (letter case, `_` for
+  `-`, as CGI and WSGI read them); a CR inside a line becomes a space.
+- `Upgrade: h2c` is removed: requests over clear-text HTTP/2 could not be checked. What
+  follows any other upgrade request waits for the answer, and is opaque only after `101`.
+
+A refused request never reaches the application; the ones before it are answered first, then
+the connection is closed.
+
+### Time limits
+
+| Situation | Limit |
+|---|---|
+| Only the visitor can move the connection on (idle keep-alive, half-sent request) | 5 min |
+| The visitor does not read its response | 5 min without a byte taken |
+| The application has closed, the visitor has not | 10 s |
+| The application is slow to answer, sends events, or the connection is a WebSocket | none |
+
+The limits stop a visitor from holding its place under `--max-conns*` for ever; how many
+places it can take at once is what `--max-conns-per-ip` and `--max-conns-per-tunnel` decide.
 
 ---
 
@@ -143,9 +176,7 @@ through. In the rewritten head every spelling of an injected header is dropped (
 - `wss://` over the HTTPS frontend
 - both the normal TCP relay path and `bore vhost --udp`
 
-The reason is simple: once the server has read the first HTTP request head to route by
-`Host` (and optionally inject request/response headers on those first heads), the
-connection is spliced full-duplex to the provider. After the upstream returns
+The upgrade request is checked and rewritten like any other. After the upstream returns
 `101 Switching Protocols`, WebSocket frames flow as an opaque byte stream.
 
 What is covered:
@@ -504,8 +535,6 @@ guard removes the registry entry synchronously).
 
 - **Single label only:** nested subdomains (`a.b.bore.mydomain.com`) are rejected.
   Future: allow configurable nesting depth.
-- **Header injection is first-request-only** on a keep-alive connection (see above).
-  Future: full per-request HTTP/1.1 framing parser.
 - **WebSocket support is HTTP/1.1 Upgrade based.** HTTP/2 extended CONNECT is not
   implemented.
 - **SNI-based multi-certificate:** not implemented. All subdomains share one wildcard cert.

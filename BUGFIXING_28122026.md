@@ -1,4 +1,4 @@
-# Bugfixing del 28/12/2026 — bore 1.6.0, 1.6.1 e 1.6.2
+# Bugfixing del 28/12/2026 — bore 1.6.0, 1.6.1, 1.6.2 e 1.7.0
 
 Esito di una revisione di sicurezza di bore 1.5.0, con attenzione al vhost: cosa è stato
 corretto, cosa cambia per chi aggiorna, cosa resta da fare.
@@ -29,7 +29,11 @@ La sigla `Sn` è quella usata nell'analisi.
 | S14 | Un header iniettato sostituiva quello, magari più severo, dell'applicazione | **corretto in 1.6.2**, opt-in (`?Nome`) |
 | S3, S4, S5, S6, S7, S15 | Casi rimasti scoperti nelle correzioni qui sopra | **corretti in 1.6.2** |
 | —   | Certificato rinnovato ignorato dalla porta di controllo | **corretto in 1.6.2** |
-| S9, S10, S11, S12, S17 | | aperti |
+| S6, S9 | Solo la prima richiesta di una connessione veniva controllata e riscritta | **corretto in 1.7.0** |
+| S10 | Il visitatore sceglieva l'IP visto dall'applicazione | **corretto in 1.7.0** |
+| —   | Un visitatore teneva occupata una connessione vhost per sempre | **corretto in 1.7.0** |
+| —   | Un vhost di nome `port:<N>` entrava nel pool QUIC di un tunnel pubblico | **corretto in 1.7.0** |
+| S11, S12, S17 | | aperti |
 
 ## Correzioni
 
@@ -263,6 +267,55 @@ connessioni TLS 6845 / 6637 al secondo, dentro la variazione tra un giro e l'alt
 - Le prove di riproduzione, rosse su 1.6.1, sono verdi su 1.6.2.
 - **macOS non verificato**: per 1.6.0 e 1.6.1 i job in CI sono stati annullati.
 
+## 1.7.0
+
+### S6 e S9 — Ogni richiesta di una connessione vhost
+**Problema.** Dopo la prima richiesta la connessione diventava un tubo: le successive arrivavano
+all'applicazione con qualunque `Host` o con un URL assoluto, e senza gli header configurati.
+Un'applicazione che costruisce i link da `Host` rispondeva `Location: http://evil.example/...`.
+**Correzione.** Un solo percorso per tutti i vhost, TCP e QUIC (`src/http_requests.rs`), che legge
+ogni richiesta: altro sito `421`, messaggio ambiguo `400`, testa oltre 64 KiB `431`. Una richiesta
+rifiutata non raggiunge l'applicazione.
+
+### S10 — IP del visitatore
+**Problema.** `X-Forwarded-For` del visitatore passava intatto e l'IP vero non veniva comunicato:
+bastava cambiarlo a ogni tentativo per aggirare un limite sui login falliti.
+**Correzione.** `Forwarded`, `X-Real-IP` e `X-Forwarded-*` del visitatore vengono tolti e bore
+scrive i valori veri. Un proxy davanti a bore va elencato in `trusted_proxies`.
+
+### Connessioni tenute per sempre
+**Problema.** Chi non chiudeva dopo `Connection: close`, o non leggeva la risposta, occupava un posto
+di `--max-conns*` senza scadenza: pochi indirizzi bastavano per bloccare un sito.
+**Correzione.** 5 minuti quando tocca solo al visitatore, 10 s quando l'applicazione ha chiuso.
+Risposte lente, flussi di eventi e WebSocket non hanno scadenza.
+**Limite.** Si può ancora riaprire: quanti posti prende un indirizzo lo decide
+`--max-conns-per-ip`.
+
+### Percorsi UDP
+- **vhost `--udp`**: usa lo stesso percorso, quindi le stesse correzioni.
+- **Label.** L'endpoint QUIC distingue i tunnel per nome (`port:<N>` per i pubblici) e la label
+  vhost non era validata: un client registrato come `port:51377` riceveva parte dei visitatori
+  del tunnel pubblico su quella porta. Serviva il `--secret` del server. Ora la label deve essere
+  un nome DNS.
+- **Proxy pubblico con porta**: trasporta byte qualsiasi (SSH, database), quindi i controlli HTTP
+  non si applicano e una scadenza chiuderebbe sessioni legittime. Nessuna modifica: valgono
+  `--max-conns-per-ip` e `--max-conns-per-tunnel`.
+
+### Cosa cambia aggiornando da 1.6.2
+- Protocollo invariato: basta aggiornare il server.
+- **Con un proxy davanti a bore, `trusted_proxies` è necessario**: altrimenti l'applicazione vede
+  l'indirizzo del proxy.
+- L'applicazione riceve `X-Forwarded-For`, `-Proto`, `-Host` e `X-Real-IP`
+  (`forwarded_headers: false` per non riceverli).
+- Header di richiesta configurati: ora su ogni richiesta.
+- Label con maiuscole, punti o altri caratteri: errore chiaro. Prima si registravano, ma nessun
+  visitatore poteva raggiungerle.
+
+### Prestazioni
+1.6.2 e 1.7.0 alternate tre volte in locale: nuove connessioni TLS e download da 32 MiB alla pari
+entro la variazione tra i giri; keep-alive con risposte minime 114k / 108k richieste/s (mediane), con
+circa il 15% di CPU in più per richiesta (3-4 µs): è il costo di leggerle tutte.
+
 ## Cosa cambia aggiornando da 1.5.0
 
 - Il server porta il limite soft dei file descriptor a `--max-conns + 512` (era `+ 256`).
@@ -292,8 +345,6 @@ connessioni TLS 6845 / 6637 al secondo, dentro la variazione tra un giro e l'alt
 
 | ID | Cosa | Direzione | Impegno |
 |----|------|-----------|---------|
-| S6/S9 | Header di richiesta e instradamento decisi per connessione, non per richiesta | parsing HTTP/1.1 per richiesta, oppure `Connection: close` sulle rotte con iniezione | grande |
-| S10 | Gestione degli `X-Forwarded-*` in ingresso | rimuoverli o riscriverli | medio |
 | S11 | Nessun avviso se il server parte senza `--secret` | `warn!` all'avvio | minimo |
 | S12 | Nessun avviso se il client usa `--to` senza `https://` | `warn!` all'avvio | minimo |
 | S17 | Senza `--ssh-gateway` le preconnessioni dei browser ricevono byte non HTTP | non avviare il mux prima del primo byte del peer | piccolo |
@@ -302,9 +353,6 @@ connessioni TLS 6845 / 6637 al secondo, dentro la variazione tra un giro e l'alt
 
 - `edge.rs` e `vhost.rs` estraggono `Host` con due parser diversi.
 - Nessun rate limit sul token admin.
-- Il percorso vhost **senza** header alloca due buffer da 256 KiB per ogni connessione:
-  con moltissime connessioni brevi c'è margine di ottimizzazione (comportamento storico).
-- La label vhost registrata non è validata dal server.
 - Tenant sullo stesso dominio base sono "same-site": meglio un dominio registrabile
   separato per i tenant.
 - Una testa di **risposta** oltre 64 KiB viene inoltrata senza gli header iniettati.

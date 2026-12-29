@@ -1,0 +1,855 @@
+//! The request direction of a vhost connection.
+//!
+//! Every request is checked and rewritten, not only the one that chose the
+//! tunnel. A backend must never see a request the router would have refused:
+//! another host name, a second reading of where a message ends, or an address
+//! and a scheme the visitor wrote itself.
+//!
+//! What a message is made of is decided here once, strictly, and written out in
+//! one canonical form, so that no backend can read it differently. The one
+//! thing that cannot be ruled out from outside is a backend that ignores the
+//! body it was announced and takes it for the next request.
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::Mutex;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use crate::http_framing::{
+    framing, request_line, Framer, Framing, RequestLine, State, MAX_HEAD, MAX_WAITING,
+};
+use crate::vhost::{overrides, rewrite_lines, ONLY_IF_MISSING};
+
+/// Status lines of the refusals.
+const BAD_REQUEST: &str = "400 Bad Request";
+const MISDIRECTED: &str = "421 Misdirected Request";
+const HEAD_TOO_LARGE: &str = "431 Request Header Fields Too Large";
+
+// ─── The state both directions share ─────────────────────────────────────────
+
+/// What a request method changes about its response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Method {
+    Head,
+    Connect,
+    Other,
+}
+
+/// Why no more requests will come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The visitor sent all it had to.
+    Finished,
+    /// A request was refused: this is the answer it gets, after the answers to
+    /// the ones before it.
+    Refused(&'static str),
+}
+
+/// Requests and responses of one connection, as far as each direction needs to
+/// know about the other.
+pub(crate) struct Exchange {
+    state: Mutex<ExchangeState>,
+    /// The responses moved on; waited for by the request direction.
+    responded: Notify,
+    /// The requests ended or the responses moved on; waited for by the response
+    /// direction.
+    ended: Notify,
+}
+
+struct ExchangeState {
+    /// Requests still without their final response, oldest first.
+    waiting: VecDeque<Method>,
+    /// A response has started and has not ended.
+    answering: bool,
+    /// Responses can still be told apart.
+    followed: bool,
+    /// A protocol switch was accepted: neither direction is HTTP any more.
+    tunnel: bool,
+    end: Option<End>,
+    last_response: Instant,
+}
+
+impl ExchangeState {
+    /// Every request so far has been answered in full.
+    fn idle(&self) -> bool {
+        self.followed && !self.answering && self.waiting.is_empty()
+    }
+}
+
+impl Exchange {
+    pub(crate) fn new() -> Self {
+        Exchange {
+            state: Mutex::new(ExchangeState {
+                waiting: VecDeque::new(),
+                answering: false,
+                followed: true,
+                tunnel: false,
+                end: None,
+                last_response: Instant::now(),
+            }),
+            responded: Notify::new(),
+            ended: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expecting(methods: &[Method]) -> Self {
+        let exchange = Exchange::new();
+        exchange.lock().waiting.extend(methods);
+        exchange
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ExchangeState> {
+        self.state.lock().unwrap()
+    }
+
+    /// The oldest request gets its final response, with this status. Returns
+    /// its method and whether the connection leaves HTTP with it.
+    pub(crate) fn answer(&self, status: u16) -> (Method, bool) {
+        let mut state = self.lock();
+        let method = state.waiting.pop_front().unwrap_or(Method::Other);
+        state.tunnel |= status == 101 || method == Method::Connect && status / 100 == 2;
+        (method, state.tunnel)
+    }
+
+    /// Bytes of the responses went by; `framer` is where they stand now.
+    pub(crate) fn responded(&self, framer: &Framer) {
+        let mut state = self.lock();
+        state.followed = framer.state != State::Opaque;
+        state.answering = framer.state != State::Head || !framer.head.is_empty();
+        state.last_response = Instant::now();
+        drop(state);
+        self.responded.notify_one();
+        self.ended.notify_one();
+    }
+
+    /// Wait until the responses move on.
+    pub(crate) async fn progress(&self) {
+        self.responded.notified().await;
+    }
+
+    pub(crate) fn end(&self, end: End) {
+        self.lock().end = Some(end);
+        self.ended.notify_one();
+    }
+
+    /// Resolves when no more requests will come and all have been answered.
+    pub(crate) async fn finished(&self) -> End {
+        loop {
+            {
+                let state = self.lock();
+                if let (Some(end), true) = (state.end, state.idle()) {
+                    return end;
+                }
+            }
+            self.ended.notified().await;
+        }
+    }
+
+    pub(crate) fn followed(&self) -> bool {
+        self.lock().followed
+    }
+
+    /// Since when the connection has been waiting for the visitor alone, or
+    /// `None` when it is the backend's turn (a slow answer, a stream of events)
+    /// or the connection is not HTTP any more. `mid_message`: a request has
+    /// started and is not complete.
+    pub(crate) fn waits_for_visitor(&self, mid_message: bool) -> Option<Instant> {
+        let state = self.lock();
+        let visitors_turn = state.followed && !state.answering && !state.tunnel;
+        (visitors_turn && (mid_message || state.waiting.is_empty())).then_some(state.last_response)
+    }
+}
+
+// ─── What the backend is told about the visitor ──────────────────────────────
+
+/// How a connection reached the server, for the `X-Forwarded-*` headers.
+#[derive(Clone, Copy, Debug)]
+pub struct Forwarding {
+    /// The visitor's side of the connection is TLS.
+    pub https: bool,
+    /// The peer is a proxy of `trusted_proxies`: what it says about the
+    /// original visitor is kept.
+    pub trusted: bool,
+    /// `forwarded_headers`: tell the backend who the visitor is.
+    pub enabled: bool,
+}
+
+/// What applies to every request of one connection.
+pub(crate) struct RequestRules {
+    /// The host name this connection was routed by.
+    host: String,
+    /// Headers to set, configured ones first.
+    inject: Vec<(String, String)>,
+    /// Drop what the visitor says about addresses, schemes and hosts.
+    strip: bool,
+    /// The address to append to a trusted proxy's `X-Forwarded-For`.
+    chain: Option<String>,
+}
+
+const FORWARDED_FOR: &str = "X-Forwarded-For";
+
+impl RequestRules {
+    /// `host` is the registered name; `authority` what the first request called
+    /// it (it can carry a port). A header that is `configured`, in either form,
+    /// is the operator's and is not set here.
+    pub(crate) fn new(
+        host: String,
+        authority: &str,
+        configured: &[(String, String)],
+        visitor: IpAddr,
+        forwarding: Forwarding,
+    ) -> Self {
+        let is_configured = |name: &str| {
+            configured.iter().any(|(configured, _)| {
+                overrides(
+                    configured.trim_start_matches(ONLY_IF_MISSING),
+                    name.as_bytes(),
+                )
+            })
+        };
+        let visitor = visitor.to_canonical().to_string();
+        let mut inject = configured.to_vec();
+        let mut chain = None;
+        if forwarding.enabled {
+            if !is_configured(FORWARDED_FOR) {
+                if forwarding.trusted {
+                    chain = Some(visitor.clone());
+                } else {
+                    inject.push((FORWARDED_FOR.into(), visitor.clone()));
+                }
+            }
+            let proto = if forwarding.https { "https" } else { "http" };
+            for (name, value) in [
+                ("X-Forwarded-Proto", proto),
+                ("X-Forwarded-Host", authority),
+                ("X-Real-IP", &visitor),
+            ] {
+                if !is_configured(name) {
+                    let form = if forwarding.trusted { "?" } else { "" };
+                    inject.push((format!("{form}{name}"), value.to_string()));
+                }
+            }
+        }
+        RequestRules {
+            host,
+            inject,
+            strip: !forwarding.trusted,
+            chain,
+        }
+    }
+
+    /// The status line this complete head is refused with, if it is.
+    pub(crate) fn refusal(&self, head: &[u8]) -> Option<&'static str> {
+        self.check(head).err()
+    }
+
+    fn check<'h>(&self, head: &'h [u8]) -> Result<Checked<'h>, &'static str> {
+        let line = request_line(head).ok_or(BAD_REQUEST)?;
+        let minor = line.version[5..].strip_prefix(b"1.").ok_or(BAD_REQUEST)?;
+        let mut host = None;
+        let mut encoded = false;
+        let mut upgrade = None;
+        for (name, value) in header_lines(head) {
+            // RFC 9112 §5.2: a folded line is refused, since backends disagree
+            // on which header it belongs to.
+            if matches!(name.first(), Some(b' ' | b'\t')) {
+                return Err(BAD_REQUEST);
+            }
+            let Some(value) = value else { continue };
+            // The headers that route and delimit must be spelled in the one way
+            // every backend reads alike.
+            for decisive in ["Host", "Content-Length", "Transfer-Encoding"] {
+                if overrides(decisive, name.trim_ascii())
+                    && !name.eq_ignore_ascii_case(decisive.as_bytes())
+                {
+                    return Err(BAD_REQUEST);
+                }
+            }
+            if name.eq_ignore_ascii_case(b"host") {
+                if host.replace(value).is_some() {
+                    return Err(BAD_REQUEST);
+                }
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                encoded = true;
+            } else if name.eq_ignore_ascii_case(b"upgrade") {
+                // HTTP/2 without TLS would carry requests nothing here reads.
+                let h2c = value.windows(3).any(|w| w.eq_ignore_ascii_case(b"h2c"));
+                upgrade = Some(upgrade == Some(false) || h2c).map(|h2c| !h2c);
+            }
+        }
+        if !self.names_this_host(host.ok_or(BAD_REQUEST)?) || !self.targets_this_host(&line)? {
+            return Err(MISDIRECTED);
+        }
+        let framing = framing(head);
+        // A chunked HTTP/1.0 request has no meaning a backend must agree on.
+        if framing == Framing::Unclear || encoded && minor == b"0" {
+            return Err(BAD_REQUEST);
+        }
+        Ok(Checked {
+            method: line.method,
+            framing,
+            switches: upgrade == Some(true) || line.method == b"CONNECT",
+            h2c: upgrade == Some(false),
+        })
+    }
+
+    fn names_this_host(&self, authority: &[u8]) -> bool {
+        let digits = authority.iter().rev().take_while(|b| b.is_ascii_digit());
+        let without_port = &authority[..authority.len() - digits.count()];
+        let name = without_port.strip_suffix(b":").unwrap_or(authority);
+        name.eq_ignore_ascii_case(self.host.as_bytes())
+    }
+
+    /// An absolute request target names a host too, and takes precedence over
+    /// `Host` (RFC 9112 §3.2.2).
+    fn targets_this_host(&self, line: &RequestLine<'_>) -> Result<bool, &'static str> {
+        let target = line.target;
+        if target.starts_with(b"/") || target == b"*" || line.method == b"CONNECT" {
+            return Ok(true);
+        }
+        let at = target
+            .windows(3)
+            .position(|w| w == b"://")
+            .ok_or(BAD_REQUEST)?;
+        let rest = &target[at + 3..];
+        let end = rest.iter().position(|b| b"/?#".contains(b));
+        Ok(self.names_this_host(&rest[..end.unwrap_or(rest.len())]))
+    }
+
+    /// The head as the backend gets it.
+    fn rewrite(&self, head: &[u8], checked: &Checked<'_>) -> Vec<u8> {
+        let end = head.iter().rposition(|b| !matches!(b, b'\r' | b'\n'));
+        let region = &head[..end.map_or(0, |at| at + 1)];
+        let dropped = |name: &[u8]| {
+            self.strip && about_the_visitor(name)
+                || checked.h2c && (overrides("Upgrade", name) || overrides("HTTP2-Settings", name))
+        };
+        let Some(visitor) = &self.chain else {
+            return rewrite_lines(region, &self.inject, dropped);
+        };
+        let mut chain = Vec::new();
+        for (_, value) in header_lines(head)
+            .filter(|(name, _)| overrides(FORWARDED_FOR, name.trim_ascii()))
+            .filter_map(|(name, value)| Some((name, value?)))
+        {
+            chain.push(String::from_utf8_lossy(value).into_owned());
+        }
+        chain.push(visitor.clone());
+        let mut inject = self.inject.clone();
+        inject.push((FORWARDED_FOR.into(), chain.join(", ")));
+        rewrite_lines(region, &inject, dropped)
+    }
+}
+
+/// `Forwarded`, `X-Real-IP` and every `X-Forwarded-*`: only a proxy has
+/// something to say with them, and backends believe what they say.
+fn about_the_visitor(name: &[u8]) -> bool {
+    const PREFIX: &str = "X-Forwarded-";
+    name.get(..PREFIX.len())
+        .is_some_and(|start| overrides(PREFIX, start))
+        || overrides("Forwarded", name)
+        || overrides("X-Real-IP", name)
+}
+
+/// The header lines of `head`: name as written, and value unless the line has
+/// no colon.
+fn header_lines(head: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    head.split(|&b| b == b'\n')
+        .skip(1)
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(|line| match memchr::memchr(b':', line) {
+            Some(colon) => (&line[..colon], Some(line[colon + 1..].trim_ascii())),
+            None => (line, None),
+        })
+}
+
+/// What the rest of the relay needs to know of an accepted head.
+struct Checked<'h> {
+    method: &'h [u8],
+    framing: Framing,
+    /// What follows may not be HTTP: it waits for the response.
+    switches: bool,
+    /// Asks for HTTP/2 without TLS, which is not passed on.
+    h2c: bool,
+}
+
+// ─── The gate ────────────────────────────────────────────────────────────────
+
+/// What to do after forwarding what [`RequestGate::feed`] returned.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Read more.
+    Continue,
+    /// The rest of the input can only be judged after the next response.
+    Await,
+    /// Stop here and answer with this status line.
+    Refuse(&'static str),
+}
+
+/// Lets through the requests that belong to this connection; see the module
+/// documentation.
+pub(crate) struct RequestGate<'a> {
+    framer: Framer,
+    rules: &'a RequestRules,
+    exchange: &'a Exchange,
+    /// The last request asked for a protocol switch.
+    switching: bool,
+    tunnel: bool,
+}
+
+impl<'a> RequestGate<'a> {
+    pub(crate) fn new(rules: &'a RequestRules, exchange: &'a Exchange) -> Self {
+        RequestGate {
+            framer: Framer::strict(),
+            rules,
+            exchange,
+            switching: false,
+            tunnel: false,
+        }
+    }
+
+    /// A request has started and is not complete.
+    pub(crate) fn mid_message(&self) -> bool {
+        self.framer.state != State::Head || !self.framer.head.is_empty()
+    }
+
+    /// What to forward of `input`, which is advanced past what was judged: a
+    /// slice of it when it is all body (never copied), else the assembly in
+    /// `scratch`.
+    pub(crate) fn feed<'s, 'i: 's>(
+        &mut self,
+        input: &mut &'i [u8],
+        scratch: &'s mut Vec<u8>,
+    ) -> (&'s [u8], Verdict) {
+        scratch.clear();
+        while !input.is_empty() {
+            if self.tunnel {
+                let bytes = std::mem::take(input);
+                if scratch.is_empty() {
+                    return (bytes, Verdict::Continue);
+                }
+                scratch.extend_from_slice(bytes);
+            } else if self.framer.state == State::Head {
+                match self.head(input, scratch) {
+                    Verdict::Continue => {}
+                    verdict => return (scratch, verdict),
+                }
+            } else {
+                let used = self.framer.skip(input);
+                if self.framer.state == State::Opaque {
+                    return (scratch, Verdict::Refuse(BAD_REQUEST));
+                }
+                let (body, rest) = input.split_at(used);
+                *input = rest;
+                if scratch.is_empty() && rest.is_empty() {
+                    return (body, Verdict::Continue);
+                }
+                scratch.extend_from_slice(body);
+            }
+        }
+        (scratch, Verdict::Continue)
+    }
+
+    fn head(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Verdict {
+        if self.framer.head.is_empty() {
+            {
+                let state = self.exchange.lock();
+                if self.switching {
+                    if state.tunnel {
+                        self.tunnel = true;
+                        return Verdict::Continue;
+                    }
+                    if state.followed && !state.waiting.is_empty() {
+                        return Verdict::Await;
+                    }
+                    self.switching = false;
+                }
+                if state.waiting.len() >= MAX_WAITING {
+                    return Verdict::Await;
+                }
+            }
+            // Empty lines before a request line are ignored.
+            if matches!(input[0], b'\r' | b'\n') {
+                *input = &input[1..];
+                return Verdict::Continue;
+            }
+        }
+        let complete = self.framer.take_line(input);
+        if self.framer.head.len() >= MAX_HEAD {
+            return Verdict::Refuse(HEAD_TOO_LARGE);
+        }
+        if !complete {
+            return Verdict::Continue;
+        }
+        let head = std::mem::take(&mut self.framer.head);
+        let checked = match self.rules.check(&head) {
+            Ok(checked) => checked,
+            Err(status) => return Verdict::Refuse(status),
+        };
+        self.switching = checked.switches;
+        self.framer.state = match checked.framing {
+            Framing::Length(n) if n > 0 => State::Body(n),
+            Framing::Chunked => State::ChunkSize,
+            _ => State::Head,
+        };
+        let mut state = self.exchange.lock();
+        // Nobody answers, in order, once the responses are not followed.
+        if state.followed {
+            state.waiting.push_back(match checked.method {
+                b"HEAD" => Method::Head,
+                b"CONNECT" => Method::Connect,
+                _ => Method::Other,
+            });
+        }
+        drop(state);
+        out.extend_from_slice(&self.rules.rewrite(&head, &checked));
+        Verdict::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST: &str = "app.b.test";
+
+    fn rules(configured: &[(&str, &str)], trusted: bool, enabled: bool) -> RequestRules {
+        let configured: Vec<_> = configured
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        RequestRules::new(
+            HOST.into(),
+            HOST,
+            &configured,
+            "::ffff:203.0.113.7".parse().unwrap(),
+            Forwarding {
+                https: true,
+                trusted,
+                enabled,
+            },
+        )
+    }
+
+    /// Nothing added or removed, so that only the checks show.
+    fn plain() -> RequestRules {
+        rules(&[], true, false)
+    }
+
+    /// What reaches the backend, and the verdict, for different cuts of the
+    /// same input into reads.
+    fn runs(rules: &RequestRules, input: &[u8]) -> [(String, Verdict); 6] {
+        [1, 2, 3, 7, 64, 1 << 16].map(|step| {
+            let exchange = Exchange::new();
+            let mut gate = RequestGate::new(rules, &exchange);
+            let mut out = Vec::new();
+            let mut verdict = Verdict::Continue;
+            for mut piece in input.chunks(step) {
+                let mut scratch = Vec::new();
+                let (bytes, next) = gate.feed(&mut piece, &mut scratch);
+                out.extend_from_slice(bytes);
+                verdict = next;
+                if verdict != Verdict::Continue {
+                    break;
+                }
+            }
+            (String::from_utf8_lossy(&out).into_owned(), verdict)
+        })
+    }
+
+    /// The same, when it must not depend on the cut.
+    fn run(rules: &RequestRules, input: &[u8]) -> (String, Verdict) {
+        let [first, others @ ..] = runs(rules, input);
+        for other in others {
+            assert_eq!(other, first);
+        }
+        first
+    }
+
+    const FIRST: &str = "GET /1 HTTP/1.1\r\nHost: app.b.test\r\n\r\n";
+
+    /// The point of the whole module: a request on an open connection is held to
+    /// the same name as the one that opened it, wherever it names a host.
+    #[test]
+    fn a_later_request_for_another_host_never_reaches_the_backend() {
+        for (second, status) in [
+            ("GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n", MISDIRECTED),
+            (
+                "GET / HTTP/1.1\r\nHost: app.b.test.evil\r\n\r\n",
+                MISDIRECTED,
+            ),
+            ("GET / HTTP/1.1\r\nHost: other.b.test\r\n\r\n", MISDIRECTED),
+            ("GET / HTTP/1.1\r\nHost:\r\n\r\n", MISDIRECTED),
+            (
+                "GET / HTTP/1.1\r\nHost: evil:80@app.b.test\r\n\r\n",
+                MISDIRECTED,
+            ),
+            (
+                "GET http://evil.test/ HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+                MISDIRECTED,
+            ),
+            (
+                "GET http://evil.test?@app.b.test HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+                MISDIRECTED,
+            ),
+            (
+                "GET evil.test/ HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+                BAD_REQUEST,
+            ),
+            ("GET / HTTP/1.1\r\n\r\n", BAD_REQUEST),
+            (
+                "GET / HTTP/1.1\r\nHost: app.b.test\r\nHost: evil.test\r\n\r\n",
+                BAD_REQUEST,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: app.b.test\r\nHost : evil.test\r\n\r\n",
+                BAD_REQUEST,
+            ),
+            ("GET / HTTP/1.1\nHost: evil.test\n\n", MISDIRECTED),
+            ("PRI * HTTP/2.0\r\n\r\n", BAD_REQUEST),
+            ("GET /\r\n\r\n", BAD_REQUEST),
+        ] {
+            let (out, verdict) = run(&plain(), format!("{FIRST}{second}").as_bytes());
+            assert_eq!(verdict, Verdict::Refuse(status), "{second:?}");
+            assert_eq!(out, FIRST, "{second:?}");
+        }
+    }
+
+    #[test]
+    fn every_way_to_write_this_host_is_accepted() {
+        for request in [
+            "GET / HTTP/1.1\r\nHost: APP.b.test:443\r\n\r\n",
+            "GET / HTTP/1.0\r\nhost:app.b.test\r\n\r\n",
+            "OPTIONS * HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+            "GET https://App.b.test:8443/x?y=://evil HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+            "GET /r?to=http://evil.test/ HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+            "GET http://app.b.test HTTP/1.1\r\nHost: app.b.test\r\n\r\n",
+        ] {
+            let (out, verdict) = run(&plain(), format!("{FIRST}\r\n{request}").as_bytes());
+            assert_eq!(verdict, Verdict::Continue, "{request:?}");
+            assert_eq!(out, format!("{FIRST}{request}"));
+        }
+    }
+
+    /// Two readings of where a message ends would let a request hide in the body
+    /// of another.
+    #[test]
+    fn a_message_that_can_be_read_in_two_ways_is_refused() {
+        for headers in [
+            "Content-Length: 5\r\nTransfer-Encoding: chunked",
+            "Content-Length: 5\r\nContent-Length: 6",
+            "Content-Length: +5",
+            "Content-Length : 5",
+            "Content_Length: 5",
+            "Transfer-Encoding : chunked",
+            "Transfer_Encoding: chunked",
+            "Transfer-Encoding: gzip",
+            "Transfer-Encoding:\r\n chunked",
+            "X: 1\r\n Content-Length: 5",
+            "\tX: 1",
+        ] {
+            let request = format!("POST / HTTP/1.1\r\nHost: app.b.test\r\n{headers}\r\n\r\n");
+            let (out, verdict) = run(&plain(), request.as_bytes());
+            assert_eq!((out.as_str(), verdict), ("", Verdict::Refuse(BAD_REQUEST)));
+        }
+        let old = "POST / HTTP/1.0\r\nHost: app.b.test\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            run(&plain(), old.as_bytes()).1,
+            Verdict::Refuse(BAD_REQUEST)
+        );
+
+        // The same inside a chunked body.
+        let head = "POST / HTTP/1.1\r\nHost: app.b.test\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for body in [
+            "3\nabc\r\n0\r\n\r\n",
+            "3\r\nabcX\r\n0\r\n\r\n",
+            "3;a\rb\r\nabc\r\n",
+            "-3\r\n",
+        ] {
+            // What came before the mistake may have left already.
+            for (_, verdict) in runs(&plain(), format!("{head}{body}").as_bytes()) {
+                assert_eq!(verdict, Verdict::Refuse(BAD_REQUEST), "{body:?}");
+            }
+        }
+        let whole = format!("{head}3;x=y\r\nabc\r\n0\r\nT: 1\r\n\r\n{FIRST}");
+        assert_eq!(run(&plain(), whole.as_bytes()), (whole, Verdict::Continue));
+    }
+
+    /// A body is told apart by its framing: what it holds is not judged.
+    #[test]
+    fn a_body_that_looks_like_a_request_is_just_a_body() {
+        let evil = "GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+        let requests = format!(
+            "POST / HTTP/1.1\r\nHost: app.b.test\r\nContent-Length: {}\r\n\r\n{evil}\
+             POST / HTTP/1.1\r\nHost: app.b.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{evil}\r\n0\r\n\r\n{FIRST}",
+            evil.len(),
+            evil.len(),
+        );
+        assert_eq!(
+            run(&plain(), requests.as_bytes()),
+            (requests, Verdict::Continue)
+        );
+    }
+
+    /// A CR alone ends a line for some backends: it must not carry a header past
+    /// the checks.
+    #[test]
+    fn a_lone_cr_does_not_hide_a_header() {
+        let request = b"GET / HTTP/1.1\r\nHost: app.b.test\r\nX: a\rHost: evil\r\n\r\n";
+        assert_eq!(
+            run(&plain(), request).0,
+            "GET / HTTP/1.1\r\nHost: app.b.test\r\nX: a Host: evil\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn an_endless_head_is_refused() {
+        let request = format!("{}X: {}", &FIRST[..FIRST.len() - 2], "a".repeat(MAX_HEAD));
+        assert_eq!(
+            run(&plain(), request.as_bytes()),
+            (String::new(), Verdict::Refuse(HEAD_TOO_LARGE))
+        );
+    }
+
+    const SPOOFED: &str = "GET /1 HTTP/1.1\r\nHost: app.b.test\r\nX-Forwarded-For: 1.2.3.4\r\n\
+        x_forwarded_proto: gopher\r\nX-Forwarded-User: root\r\nForwarded: for=1.2.3.4\r\n\
+        X-Real-Ip: 1.2.3.4\r\nX-Other: 1\r\n\r\n";
+
+    /// On every request, not only the first of the connection.
+    #[test]
+    fn the_backend_is_told_the_real_visitor() {
+        let told = "GET /1 HTTP/1.1\r\nHost: app.b.test\r\nX-Other: 1\r\nX-A: 1\r\n\
+            X-Forwarded-For: 203.0.113.7\r\nX-Forwarded-Proto: https\r\n\
+            X-Forwarded-Host: app.b.test\r\nX-Real-IP: 203.0.113.7\r\n\r\n";
+        let (out, _) = run(
+            &rules(&[("X-A", "1")], false, true),
+            format!("{SPOOFED}{SPOOFED}").as_bytes(),
+        );
+        assert_eq!(out, format!("{told}{told}"));
+
+        // Turned off, the visitor still cannot write them.
+        let (out, _) = run(&rules(&[], false, false), SPOOFED.as_bytes());
+        assert_eq!(
+            out,
+            "GET /1 HTTP/1.1\r\nHost: app.b.test\r\nX-Other: 1\r\n\r\n"
+        );
+    }
+
+    /// A header the operator configures is the operator's, in either form.
+    #[test]
+    fn a_configured_forwarded_header_wins() {
+        let configured = [("X-Forwarded-Proto", "http"), ("?X-Real-IP", "0.0.0.0")];
+        let (out, _) = run(&rules(&configured, false, true), SPOOFED.as_bytes());
+        assert!(out.contains("\r\nX-Forwarded-Proto: http\r\nX-Real-IP: 0.0.0.0\r\n"));
+        assert_eq!(out.matches("X-Real-IP").count(), 1);
+        assert_eq!(out.matches("X-Forwarded-Proto").count(), 1);
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_believed_and_added_to_the_chain() {
+        let (out, _) = run(&rules(&[], true, true), SPOOFED.as_bytes());
+        for kept in [
+            "x_forwarded_proto: gopher",
+            "Forwarded: for=1.2.3.4",
+            "X-Real-Ip: 1.2.3.4",
+        ] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+        assert!(
+            out.contains("X-Forwarded-For: 1.2.3.4, 203.0.113.7\r\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("X-Forwarded-For").count(), 1);
+        let (out, _) = run(&rules(&[], true, true), FIRST.as_bytes());
+        assert!(out.contains("X-Forwarded-For: 203.0.113.7\r\n"), "{out}");
+        assert!(out.contains("X-Forwarded-Proto: https\r\n"), "{out}");
+    }
+
+    fn feed(gate: &mut RequestGate<'_>, input: &[u8]) -> (Vec<u8>, Verdict, usize) {
+        let mut rest = input;
+        let mut scratch = Vec::new();
+        let (bytes, verdict) = gate.feed(&mut rest, &mut scratch);
+        (bytes.to_vec(), verdict, rest.len())
+    }
+
+    fn respond(exchange: &Exchange, status: u16) {
+        exchange.answer(status);
+        exchange.responded(&Framer::new());
+    }
+
+    /// The bytes after an upgrade request are judged once the backend has
+    /// answered: frames if it accepted, a request like any other if it did not.
+    #[test]
+    fn what_follows_an_upgrade_waits_for_the_answer() {
+        let rules = plain();
+        let upgrade = "GET /ws HTTP/1.1\r\nHost: app.b.test\r\nUpgrade: websocket\r\n\r\n";
+        let next = "GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+        for (status, expected) in [
+            (101, (next.as_bytes().to_vec(), Verdict::Continue, 0)),
+            (400, (Vec::new(), Verdict::Refuse(MISDIRECTED), 0)),
+        ] {
+            let exchange = Exchange::new();
+            let mut gate = RequestGate::new(&rules, &exchange);
+            let both = format!("{upgrade}{next}");
+            assert_eq!(
+                feed(&mut gate, both.as_bytes()),
+                (upgrade.as_bytes().to_vec(), Verdict::Await, next.len())
+            );
+            respond(&exchange, status);
+            assert_eq!(feed(&mut gate, next.as_bytes()), expected, "{status}");
+        }
+    }
+
+    /// Accepted, it would carry requests that nothing here reads.
+    #[test]
+    fn an_upgrade_to_clear_text_http2_is_not_passed_on() {
+        let request = "GET / HTTP/1.1\r\nHost: app.b.test\r\nUpgrade: H2C\r\n\
+            HTTP2-Settings: AAMAAABkAAQAAP__\r\nX: 1\r\n\r\n";
+        assert_eq!(
+            run(&plain(), request.as_bytes()),
+            (
+                "GET / HTTP/1.1\r\nHost: app.b.test\r\nX: 1\r\n\r\n".into(),
+                Verdict::Continue
+            )
+        );
+    }
+
+    #[test]
+    fn pipelined_requests_wait_when_too_many_are_unanswered() {
+        let rules = plain();
+        let exchange = Exchange::new();
+        let mut gate = RequestGate::new(&rules, &exchange);
+        let (_, verdict, left) = feed(&mut gate, FIRST.repeat(MAX_WAITING + 1).as_bytes());
+        assert_eq!((verdict, left), (Verdict::Await, FIRST.len()));
+        respond(&exchange, 200);
+        assert_eq!(feed(&mut gate, FIRST.as_bytes()).1, Verdict::Continue);
+    }
+
+    /// Whose turn it is decides whether silence ends the connection.
+    #[test]
+    fn silence_is_the_visitors_only_when_nothing_else_is_due() {
+        let exchange = Exchange::new();
+        assert!(exchange.waits_for_visitor(false).is_some());
+        exchange.lock().waiting.push_back(Method::Other);
+        // A slow answer is not the visitor's fault; an unfinished request is.
+        assert!(exchange.waits_for_visitor(false).is_none());
+        assert!(exchange.waits_for_visitor(true).is_some());
+        // Nor is a response in progress, however long.
+        let mut framer = Framer::new();
+        framer.state = State::ChunkSize;
+        exchange.answer(200);
+        exchange.responded(&framer);
+        assert!(exchange.waits_for_visitor(false).is_none());
+        assert!(exchange.waits_for_visitor(true).is_none());
+        exchange.responded(&Framer::new());
+        assert!(exchange.waits_for_visitor(false).is_some());
+        // A WebSocket can stay silent.
+        exchange.answer(101);
+        assert!(exchange.waits_for_visitor(false).is_none());
+    }
+}

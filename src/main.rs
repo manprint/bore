@@ -3043,6 +3043,8 @@ async fn dispatch(command: Command) -> Result<()> {
                     default_headers: Default::default(),
                     default_response_headers: Default::default(),
                     reservations: Vec::new(),
+                    forwarded_headers: true,
+                    trusted_proxies: Vec::new(),
                 })
             } else {
                 None

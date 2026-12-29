@@ -202,6 +202,8 @@ async fn spawn_fast_server(
             default_headers: Default::default(),
             default_response_headers: Default::default(),
             reservations: vec![],
+            forwarded_headers: true,
+            trusted_proxies: Vec::new(),
         },
         Topology::Unified { http_port } => {
             let acceptor = transport::server_tls_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())?;
@@ -216,6 +218,8 @@ async fn spawn_fast_server(
                 default_headers: Default::default(),
                 default_response_headers: Default::default(),
                 reservations: vec![],
+                forwarded_headers: true,
+                trusted_proxies: Vec::new(),
             }
         }
     };
@@ -663,6 +667,8 @@ async fn a_disabled_server_routes_the_fast_host_like_any_vhost() -> Result<()> {
         default_headers: Default::default(),
         default_response_headers: Default::default(),
         reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     };
 
     wait_port(CTRL, false).await;

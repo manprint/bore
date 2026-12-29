@@ -2158,6 +2158,8 @@ reservations:
             default_headers: Default::default(),
             default_response_headers: Default::default(),
             reservations: Vec::new(),
+            forwarded_headers: true,
+            trusted_proxies: Vec::new(),
         };
         server.set_vhost(vhost_cfg).expect("install vhost config");
 

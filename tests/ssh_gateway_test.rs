@@ -414,6 +414,8 @@ fn vhost_config(base_domain: &str, http_port: u16, reservations: Vec<Reservation
         default_headers: BTreeMap::new(),
         default_response_headers: BTreeMap::new(),
         reservations,
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -3912,7 +3914,7 @@ async fn t_ssh_banner_secret_consumer_fires_once() -> Result<()> {
     wait_port(lp, true).await;
 
     let banner =
-        wait_buf_contains(&capture.buf, "Attached to secret", Duration::from_secs(10)).await;
+        wait_buf_contains(&capture.buf, "Provider identity:", Duration::from_secs(10)).await;
     assert!(
         capture.child.try_wait()?.is_none(),
         "consumer connection must survive the implicit shell request; captured: {banner:?}"

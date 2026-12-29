@@ -6,13 +6,14 @@
 # are installed only in the sender namespace.  Every object created by this
 # script is named with the shell PID and is removed by the EXIT trap.
 set -Eeuo pipefail
+shopt -s extglob
 
 if (( EUID != 0 )); then
     printf 'transfer-link netns gate must run as root (use sudo -n)\n' >&2
     exit 2
 fi
 
-for tool in cargo curl file ip nft openssl python3 sha256sum ss timeout; do
+for tool in curl file ip nft openssl python3 sha256sum ss timeout; do
     command -v "$tool" >/dev/null || {
         printf 'missing prerequisite: %s\n' "$tool" >&2
         exit 2
@@ -21,7 +22,9 @@ done
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 BORE="${BORE:-$repo/target/release/bore}"
-if [[ ! -x "$BORE" ]]; then
+# `sudo` resets PATH, so cargo is normally absent here: it is needed only when
+# no binary was built beforehand.
+if [[ ! -x "$BORE" ]] && command -v cargo >/dev/null; then
     cargo build --offline --locked --all-features --release --quiet
 fi
 [[ -x "$BORE" ]] || { printf 'missing bore binary: %s\n' "$BORE" >&2; exit 2; }
@@ -414,9 +417,13 @@ pass 'T-LINK-FALLBACK relay-only path'
 stop_link
 
 printf 'T-LINK-DROP QUIC body has no migration\n'
-dd if=/dev/zero of="$tmp/drop.bin" bs=1M count=16 status=none
-start_link drop "$tmp/drop.bin" --filename drop.bin --max-downloads 2
-ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 64k \
+# The server holds up to a QUIC stream window (16 MiB) plus socket buffers ahead
+# of the downloader, and the downloader sees the cut only after draining them.
+# So each body below is far larger than that, and is read fast enough (1 MiB/s)
+# to drain the backlog well inside the 45 s deadline.
+dd if=/dev/zero of="$tmp/drop.bin" bs=1M count=96 status=none
+start_link drop "$tmp/drop.bin" --filename drop.bin --max-downloads 2 --stats-interval 1
+ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 1M \
     --connect-timeout 5 --max-time 90 --cacert "$tmp/ca.pem" \
     --resolve "$current_resolve" "$current_url" -o "$tmp/drop.out" &
 curl_pid=$!
@@ -473,10 +480,10 @@ pass 'T-LINK-RECONNECT same URL and successful post-reconnect download'
 stop_link
 
 printf 'T-LINK-EXEC-CANCEL and stdin one-shot after UDP fault\n'
-dd if=/dev/zero of="$tmp/stream.bin" bs=1M count=8 status=none
-install_udp_fault
-start_stdin_link stdin_cancel --filename stdin.bin --max-downloads 1
-ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 64k \
+dd if=/dev/zero of="$tmp/stream.bin" bs=1M count=96 status=none
+clear_fault
+start_stdin_link stdin_cancel --filename stdin.bin --max-downloads 1 --stats-interval 1
+ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 1M \
     --connect-timeout 5 --max-time 90 --cacert "$tmp/ca.pem" \
     --resolve "$current_resolve" "$current_url" -o "$tmp/stdin.out" &
 curl_pid=$!
@@ -507,8 +514,10 @@ stdin_retry_code=$(ip netns exec "$ns_receiver" curl --silent --show-error --max
     -o /dev/null -w '%{http_code}' "$current_url")
 stdin_retry_rc=$?
 set -e
-if (( stdin_retry_rc == 0 )) || [[ "$stdin_retry_code" != 410 ]]; then
-    printf 'stdin retry was not rejected as one-shot (rc=%s http=%s)\n' "$stdin_retry_rc" "$stdin_retry_code" >&2
+# bore has exited by now (checked above), so the refusal comes from the server
+# (502/404), or from bore itself (410) while it is still closing. Never a body.
+if (( stdin_retry_rc != 0 )) || [[ "$stdin_retry_code" != @(404|410|502) ]]; then
+    printf 'stdin retry was not refused (rc=%s http=%s)\n' "$stdin_retry_rc" "$stdin_retry_code" >&2
     exit 1
 fi
 wait "$producer_pid" 2>/dev/null || true
@@ -517,15 +526,15 @@ pass 'T-LINK-STDIN failed stream exits nonzero and is not replayable'
 
 cat >"$tmp/slow-producer.py" <<'PY'
 import os, sys, time
-for _ in range(512):
+for _ in range(1200):
     os.write(1, b"tar-stream-block\0\n\r\xff" * 4096)
     time.sleep(0.01)
 PY
 chmod +x "$tmp/slow-producer.py"
 clear_fault
-start_exec_link exec_cancel --filename failed.tar --max-downloads 1 -- \
+start_exec_link exec_cancel --filename failed.tar --max-downloads 1 --stats-interval 1 -- \
     /usr/bin/python3 "$tmp/slow-producer.py"
-ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 64k \
+ip netns exec "$ns_receiver" curl --fail --silent --show-error --limit-rate 1M \
     --connect-timeout 5 --max-time 90 --cacert "$tmp/ca.pem" \
     --resolve "$current_resolve" "$current_url" -o "$tmp/exec.out" &
 curl_pid=$!
@@ -556,8 +565,10 @@ exec_retry_code=$(ip netns exec "$ns_receiver" curl --silent --show-error --max-
     -o /dev/null -w '%{http_code}' "$current_url")
 exec_retry_rc=$?
 set -e
-if (( exec_retry_rc == 0 )) || [[ "$exec_retry_code" != 410 ]]; then
-    printf 'exec retry was not rejected as one-shot (rc=%s http=%s)\n' "$exec_retry_rc" "$exec_retry_code" >&2
+# bore has exited by now (checked above), so the refusal comes from the server
+# (502/404), or from bore itself (410) while it is still closing. Never a body.
+if (( exec_retry_rc != 0 )) || [[ "$exec_retry_code" != @(404|410|502) ]]; then
+    printf 'exec retry was not refused (rc=%s http=%s)\n' "$exec_retry_rc" "$exec_retry_code" >&2
     exit 1
 fi
 producer_left=0

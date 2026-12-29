@@ -152,6 +152,9 @@ jobs:
         # EXIT trap clean up its netns/nft state), then SIGKILL 60 s later.
         # `timeout` runs under sudo (as root) so it can signal root-spawned
         # children. The step's own 30 m timeout-minutes is a backstop.
+        # `shell: bash` turns on `pipefail`: without it the pipe to `tee`
+        # reports success for every failed script, and the gate gates nothing.
+        shell: bash
         run: |
           sudo -n timeout --kill-after=60 ${{ matrix.secs }} \
             "$GITHUB_WORKSPACE/scripts/${{ matrix.script }}.sh" \

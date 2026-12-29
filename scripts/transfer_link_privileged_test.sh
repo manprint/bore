@@ -208,7 +208,7 @@ PY
         printf 'root tar download had no completion record\n' >&2
         exit 1
     }
-    kill -INT "$link_pid"
+    kill -INT "$link_pid" 2>/dev/null || true # a failed one-shot has already exited
     deadline=$((SECONDS + 10))
     while kill -0 "$link_pid" 2>/dev/null && (( SECONDS < deadline )); do
         sleep 0.05
@@ -273,7 +273,7 @@ PY
         printf 'failed exec was logged as completed\n' >&2
         exit 1
     fi
-    kill -INT "$link_pid"
+    kill -INT "$link_pid" 2>/dev/null || true # a failed one-shot has already exited
     deadline=$((SECONDS + 10))
     while kill -0 "$link_pid" 2>/dev/null && (( SECONDS < deadline )); do
         sleep 0.05
@@ -349,7 +349,7 @@ PY
             "$producer_pid" "$grandchild_pid" >&2
         exit 1
     fi
-    kill -INT "$cancel_pid"
+    kill -INT "$cancel_pid" 2>/dev/null || true # a failed one-shot has already exited
     wait "$cancel_pid" 2>/dev/null || true
     cancel_pid=''
     printf 'transfer-link privileged exec cancellation: PASS\n'

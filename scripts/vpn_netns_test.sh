@@ -651,6 +651,15 @@ pinmtu_run() { # <label> <extra-connector-flags...> ; echoes "before after"
     ip netns exec ns1 ip link set dev veth0p mtu 1280 2>/dev/null
     ip netns exec ns2 ip link set dev veth1p mtu 1280 2>/dev/null
 
+    # quinn notices a smaller path only by losing full-size packets: without
+    # traffic the detection is a matter of luck, in either arm.
+    local peer ping_pid=""
+    peer="$(ip netns exec ns1 ip addr show bore0 2>/dev/null | grep "inet " | awk '{print $2}' | cut -d/ -f1)"
+    if [ -n "$peer" ]; then
+        ip netns exec ns2 ping -q -i 0.2 -s 1300 "$peer" >/dev/null 2>&1 &
+        ping_pid=$!
+    fi
+
     # The monitor ticks every 5 s and shrinks on a single low sample.
     after="$before"
     for i in $(seq 1 12); do
@@ -658,6 +667,8 @@ pinmtu_run() { # <label> <extra-connector-flags...> ; echoes "before after"
         after="$(pinmtu_tun_mtu ns2)"
         [ -n "$after" ] && [ "$after" != "$before" ] && break
     done
+
+    [ -n "$ping_pid" ] && kill "$ping_pid" 2>/dev/null
 
     # Restore, or every later test runs on a 1280 path.
     ip netns exec ns0 ip link set dev veth0s mtu 1500 2>/dev/null

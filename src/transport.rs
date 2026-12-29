@@ -10,9 +10,11 @@
 //! TLS uses the `ring` crypto provider so static (musl) builds keep working.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -24,11 +26,14 @@ use tokio_rustls::rustls::client::danger::{
 use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
     SignatureScheme,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tracing::{info, warn};
 
 /// The rustls `ring` provider, the single construction point for every TLS
 /// and QUIC config. rustls 0.23.48 deprecates `ring::default_provider` only
@@ -355,27 +360,108 @@ pub(crate) fn backend_server_name(name: &str) -> Result<ServerName<'static>> {
 
 /// Build a TLS acceptor for the server from PEM-encoded certificate and key.
 pub fn server_tls_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor> {
+    let key = certified_key(cert_pem, key_pem)?;
+    acceptor_serving(Arc::new(SingleCertAndKey::from(key)))
+}
+
+fn certified_key(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey> {
     let certs = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("failed to parse certificate PEM")?;
     anyhow::ensure!(!certs.is_empty(), "no certificates found in cert file");
     let key = PrivateKeyDer::from_pem_slice(key_pem).context("failed to parse private key PEM")?;
+    CertifiedKey::from_der(certs, key, &ring_provider()).context("invalid certificate or key")
+}
 
+fn acceptor_serving(cert: Arc<dyn ResolvesServerCert>) -> Result<TlsAcceptor> {
     let config = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to configure TLS protocol versions")?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("invalid certificate or key")?;
+        .with_cert_resolver(cert);
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 /// Build a TLS acceptor by reading the certificate and key from files.
 pub fn load_server_tls(cert_file: &str, key_file: &str) -> Result<TlsAcceptor> {
-    let cert_pem =
-        std::fs::read(cert_file).with_context(|| format!("failed to read {cert_file}"))?;
-    let key_pem = std::fs::read(key_file).with_context(|| format!("failed to read {key_file}"))?;
-    server_tls_from_pem(&cert_pem, &key_pem)
+    server_tls_from_pem(&read_file(cert_file)?, &read_file(key_file)?)
+}
+
+fn read_file(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let path = path.as_ref();
+    std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+/// A server certificate that follows its files: once they are replaced, every
+/// acceptor made from it (clones included) serves the new one to new
+/// connections, without a restart.
+#[derive(Debug)]
+pub struct ReloadingCert {
+    cert_file: PathBuf,
+    key_file: PathBuf,
+    current: RwLock<Arc<CertifiedKey>>,
+}
+
+/// When each of the two files last changed.
+type CertStamp = [Option<SystemTime>; 2];
+
+impl ReloadingCert {
+    /// Read the certificate and key; an unusable pair is an error.
+    pub fn load(cert_file: PathBuf, key_file: PathBuf) -> Result<Arc<Self>> {
+        let current = certified_key(&read_file(&cert_file)?, &read_file(&key_file)?)?;
+        Ok(Arc::new(ReloadingCert {
+            cert_file,
+            key_file,
+            current: RwLock::new(Arc::new(current)),
+        }))
+    }
+
+    /// An acceptor that always serves the current certificate.
+    pub fn acceptor(self: &Arc<Self>) -> Result<TlsAcceptor> {
+        acceptor_serving(Arc::clone(self) as Arc<dyn ResolvesServerCert>)
+    }
+
+    fn stamp(&self) -> CertStamp {
+        [&self.cert_file, &self.key_file]
+            .map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+    }
+
+    /// Re-read the files whenever they change. A pair that does not load (half
+    /// written, or a new certificate with the old key) leaves the current one in
+    /// place and is tried again.
+    pub(crate) async fn watch(self: Arc<Self>, every: Duration) {
+        let mut loaded = self.stamp();
+        let mut complained = loaded;
+        loop {
+            tokio::time::sleep(every).await;
+            let now = self.stamp();
+            if now == loaded {
+                continue;
+            }
+            let read = || certified_key(&read_file(&self.cert_file)?, &read_file(&self.key_file)?);
+            match read() {
+                Ok(new) => {
+                    *self.current.write().unwrap() = Arc::new(new);
+                    loaded = now;
+                    info!(cert = %self.cert_file.display(), "TLS certificate reloaded");
+                }
+                Err(err) if complained != now => {
+                    complained = now;
+                    warn!(
+                        err = format!("{err:#}"),
+                        "TLS certificate reload failed; keeping the old one"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+impl ResolvesServerCert for ReloadingCert {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.current.read().unwrap()))
+    }
 }
 
 /// A certificate verifier that accepts any server certificate (`--insecure`).
@@ -519,5 +605,60 @@ mod tests {
         // An invalid SNI must return an error, never panic.
         assert!(backend_server_name("").is_err());
         assert!(backend_server_name("not a host").is_err());
+    }
+
+    fn pem(name: &str) -> (Vec<u8>, String, String) {
+        let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        let der = made.cert.der().to_vec();
+        (der, made.cert.pem(), made.signing_key.serialize_pem())
+    }
+
+    /// The certificate `acceptor` serves right now.
+    async fn served(acceptor: &TlsAcceptor) -> Vec<u8> {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let acceptor = acceptor.clone();
+        let server = tokio::spawn(async move { acceptor.accept(server).await });
+        let name = ServerName::try_from("localhost").unwrap();
+        let tls = insecure_tls_connector()
+            .unwrap()
+            .connect(name, client)
+            .await
+            .unwrap();
+        server.await.unwrap().unwrap();
+        tls.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+    }
+
+    /// A renewed certificate reaches an acceptor that was cloned before the
+    /// renewal, and a pair that does not match never replaces a working one.
+    #[tokio::test]
+    async fn a_renewed_certificate_is_served_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_file, key_file) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        let (old, cert, key) = pem("old");
+        std::fs::write(&cert_file, cert).unwrap();
+        std::fs::write(&key_file, key).unwrap();
+
+        let source = ReloadingCert::load(cert_file.clone(), key_file.clone()).unwrap();
+        let acceptor = source.acceptor().unwrap().clone();
+        tokio::spawn(source.watch(Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(served(&acceptor).await, old);
+
+        let (new, cert, key) = pem("new");
+        std::fs::write(&cert_file, cert).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            served(&acceptor).await,
+            old,
+            "new certificate with the old key"
+        );
+        std::fs::write(&key_file, key).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while served(&acceptor).await != new {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the renewed certificate was never served");
     }
 }

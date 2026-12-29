@@ -1306,6 +1306,11 @@ Core:
 > NAT or a reverse proxy many visitors share one address, so size the per-address cap for
 > that (browsers open several connections each).
 >
+> **What takes a `--max-conns` slot.** A vhost or fast-link connection takes one when its
+> request has been read and routed, a session on `--ssh-port` when it has authenticated, a
+> public-port connection when it is accepted. A peer that connects and says nothing takes
+> none (see below). A vhost over the limit answers `503`.
+>
 > **`--max-conns` and the file-descriptor limit.** Each admitted connection
 > costs one descriptor, so the bound can only refuse *gracefully* (one
 > connection dropped, `conn_rejections` incremented, everything else still
@@ -1323,9 +1328,11 @@ Core:
 > port for ~30 s under ~976 held connections through one public tunnel, with
 > `conn_rejections` still at 0.
 
-> **Connections that have not identified themselves.** A control-port (or `--ssh-port`)
-> connection counts as pending until it authenticates, or until its HTTP request head is
-> complete. A bore client must open its control stream within 10 s (SSH peers have 30 s to
+> **Connections that have not identified themselves.** A connection to the control port,
+> `--ssh-port` or a vhost port counts as pending until it authenticates (bore, SSH, a member
+> of a web-transfer room) or its request is routed to a tunnel. Pages the server answers
+> itself (admin, web-transfer assets, `404`) never leave that state, and must be read within
+> 60 s. A bore client must open its control stream within 10 s (SSH peers have 30 s to
 > authenticate). The number of pending connections is bounded — the descriptors left after
 > `--max-conns` and 256 for the server itself, at least 256 and at most
 > `max(--max-conns, 1024)` — and at the bound the **oldest** pending one is dropped to admit
@@ -1427,21 +1434,30 @@ must be given **together**; the same certificate is reused for the optional TLS 
 on tunnel ports (`--https`) and for the vhost HTTPS frontend unless
 `--vhost-cert-file`/`--vhost-key-file` override it.
 
+**Renewal needs no restart.** The files are checked every 2 seconds: once both are replaced,
+new connections get the new certificate on the control port, on `--https` tunnel ports and on
+the SSH gateway's own TLS. Open connections are not touched. A pair that does not load
+(half-written files, a new certificate next to the old key) is logged once and retried, and
+the old certificate stays in use.
+
 ### Basic auth on tunnels
 
 Any tunnel — public or secret — can be protected with HTTP Basic auth via `--basic-auth
 "user:pass"` on `bore local`. HTTP requests without valid credentials get a `401`. Anything
 shaped like an HTTP request line (`token SP ...`) is
-treated as HTTP and gated — also in the forms only a lenient backend accepts (blanks or empty
-lines before the method, a tab, a control character or a lone CR as separator) — — **any** method (WebDAV `PROPFIND`/`MKCOL`/..., lowercase or custom
-tokens) and the HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0`) included — there is no
+treated as HTTP and gated, also in the forms only a lenient backend accepts (blanks or empty
+lines before the method, a tab, a control character or a lone CR as separator, characters
+that a method may not contain): **any** method (WebDAV `PROPFIND`/`MKCOL`/..., lowercase or
+custom tokens) and the HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0`) included — there is no
 method allow-list. The gate is fail-closed: a connection that sends nothing (or only an
 unclassifiable fragment) within ~3 s is closed, never forwarded, so it cannot idle past the
 window and then speak HTTP to the service unauthenticated. Only bytes that positively are not
-HTTP (TLS records, binary frames, an `SSH-` banner line without `HTTP/` in it, `token CRLF`
-text such as `PING`) are
-forwarded unprotected (Basic auth is HTTP-only). Consequences: a protocol where the *server*
-speaks first no longer works behind `--basic-auth`, and an **HTTPS backend** reached over a
+HTTP (TLS records, binary frames, a text line without `HTTP/` in it such as an `SSH-` banner,
+`PING` or a line of JSON) are forwarded unprotected (Basic auth is HTTP-only), and only on
+`bore local` tunnels: `bore vhost` carries HTTP by definition, so there **nothing** passes
+without credentials. Consequences: a protocol where the *server*
+speaks first, or a text protocol that never ends its first line, does not work behind
+`--basic-auth`, and an **HTTPS backend** reached over a
 plain (non-`--https`) tunnel is not protected, because its encrypted records are not HTTP the
 gate can read — terminate TLS on the tunnel (`--https`) or at the backend's own auth. For a **public** tunnel the
 server enforces it; for a **secret** tunnel the provider enforces it (covering both the relay
@@ -4175,9 +4191,12 @@ key_file:  /etc/bore/wildcard.key
 default_headers:
   X-Forwarded-Proto: https
 
-# Optional default headers injected on every routed response.
+# Optional default headers injected on every routed response. A header here REPLACES the
+# one the application sends; with a leading `?` it is added only when the application
+# sends none (the right form for a Content-Security-Policy).
 default_response_headers:
   X-Frame-Options: DENY
+  "?Content-Security-Policy": "object-src 'self'; base-uri 'self'; frame-ancestors 'self'"
 
 # Optional reservations: lock a subdomain to a specific client id.
 reservations:
@@ -4194,7 +4213,8 @@ reservations:
 it only prevents accidents between providers that already share `--secret`. Add `key:` to
 make the label require proof: the provider passes it with `--reservation-key` (env
 `BORE_RESERVATION_KEY`, preferred over the command line), and the server challenges it
-before registering the label. The key is never logged or shown by the admin API (which
+before registering the label. Labels are case-insensitive, in the file too. The key is never
+logged (a parse error of the file names the line, not its text) or shown by the admin API (which
 reports only `keyed: true`); use at least 16 random characters. SSH providers need no key:
 their `client_id` is already the identity proven by the SSH login. A provider older than
 1.6.1 cannot register a keyed label. The server also refuses to register a label equal to
@@ -4207,7 +4227,34 @@ with certainty (contradictory framing, a head over 64 KiB), the rest of that con
 forwarded untouched rather than guessed at. *Request* headers are set on the **first
 request** of a connection only, so do not rely on an injected request header as a security
 control. On a route with request headers to inject, a first request head larger than 16 KiB
-cannot be rewritten and is answered `431 Request Header Fields Too Large`.
+cannot be rewritten and is answered `431 Request Header Fields Too Large`. In that first
+request the visitor's own copy of an injected header is dropped in every spelling a backend
+may read as the same one (letter case, `_` for `-`), and a CR inside a line becomes a space.
+
+**Replace or fill in.** An injected header replaces the application's header of the same name,
+on every response: a permissive `Content-Security-Policy` or `X-Frame-Options` here would
+weaken a stricter one set by the application. Prefix the name with `?` (quote it in YAML) to
+add it only when it is missing. The prefix works in all four header maps; a reservation's
+`X-A` or `?X-A` wins over either form in the defaults. A server older than 1.6.2 does not
+know the prefix and would send the name with the `?` in it.
+
+**Browser security headers.** A set that is safe for most applications and satisfies the usual
+scanners:
+
+```yaml
+default_response_headers:
+  Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+  X-Content-Type-Options: "nosniff"
+  "?X-Frame-Options": "SAMEORIGIN"
+  "?Referrer-Policy": "strict-origin-when-cross-origin"
+  "?Permissions-Policy": "geolocation=(self), microphone=(self), camera=(self)"
+  "?Content-Security-Policy": "object-src 'self'; base-uri 'self'; frame-ancestors 'self'"
+```
+
+That `Content-Security-Policy` blocks third-party plugins, `<base>` hijacking and framing by other
+sites (`object-src 'none'` is stricter, but may stop a browser from showing a PDF it is served on). It
+does not restrict scripts, so it is not a defence against XSS: only the application can define
+one that is.
 
 The whole merged result — this file with the `--vhost-*` flags applied over it —
 is readable at `/admin/api/v1/config` as `vhost_default_request_headers`,
@@ -4234,7 +4281,9 @@ bore server --vhost-config /etc/bore/vhost.yml
 ### Hot reload
 
 The server polls `vhost.yml`, `cert_file`, and `key_file` every 2 seconds. On a detected
-mtime change it reloads atomically — in-flight connections are unaffected.
+mtime change it reloads atomically — in-flight connections are unaffected. The control port,
+which also serves vhosts when they share port 443, follows `--cert-file`/`--key-file` the same
+way.
 
 Values given as flags or environment variables (`--vhost-base-domain`, `--vhost-mode`,
 `--vhost-http-port`, `--vhost-https-port`, `--vhost-cert-file`, `--vhost-key-file`) win over
@@ -4499,14 +4548,17 @@ IP - - [timestamp] "METHOD PATH HTTP/x.y" status_code bytes "referer" "user-agen
 ```
 
 Every request of a connection gets one line, with or without injected headers; `bytes` is
-the response body. Interim `1xx` answers are not lines of their own. After a `101 Switching
+the response body, also when only the end of the connection delimits it. A malformed request
+that the server forwarded is logged like any other (control characters are written `\xNN`). A
+download cut short shows the bytes sent; a request whose connection ended before any answer has
+status `499`. Interim `1xx` answers are not lines of their own. After a `101 Switching
 Protocols` the connection is opaque and closes with one connection-level line.
 
-Non-HTTP or TLS-encrypted connections (detected by sniffing the first bytes) are logged at
+What cannot be read as HTTP (TLS, other protocols, contradictory message framing) is logged at
 connection level:
 
 ```
-IP - - [timestamp] "raw" - bytes_sent+bytes_recv - "-" "-"
+IP - - [timestamp] "-" - bytes_received/bytes_sent "-" "raw"
 ```
 
 For **vhost HTTPS**, the server terminates TLS, so per-request logging works. For a public

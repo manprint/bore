@@ -1,10 +1,45 @@
-//! Caps that keep one tunnel, or one visitor address, from taking all of
-//! `--max-conns`. Both are off by default.
+//! `--max-conns` ([`Admission`]), and the caps that keep one tunnel, or one
+//! visitor address, from taking all of it. Those are off by default.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// The way into `--max-conns`.
+///
+/// Go through it once the connection has shown what it wants (a routed request,
+/// an authenticated session), NEVER at accept: until then it belongs to the
+/// pre-authentication gate, which drops the oldest silent peer. A permit taken
+/// at accept let a few silent sockets on one listener refuse every other tunnel.
+#[derive(Clone)]
+pub struct Admission {
+    permits: Arc<Semaphore>,
+    /// The server's `conn_rejections`.
+    rejections: Arc<AtomicU64>,
+}
+
+impl Admission {
+    pub(crate) fn new(permits: Arc<Semaphore>, rejections: Arc<AtomicU64>) -> Self {
+        Admission {
+            permits,
+            rejections,
+        }
+    }
+
+    /// Take a slot, held until the permit drops, and leave the
+    /// pre-authentication gate. `None`, counted, when they are all taken.
+    pub(crate) fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            self.rejections.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        crate::preauth::identified();
+        Some(permit)
+    }
+}
 
 /// The per-tunnel and per-address caps of one server.
 #[derive(Default)]

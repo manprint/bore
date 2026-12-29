@@ -119,6 +119,13 @@ ip netns add ns2
 ip netns add ns3
 ip netns add ns4
 
+# A peer killed with SIGKILL leaves its ip_forward markers in /run, keyed by the
+# inode of its namespace. The kernel reuses that number: drop what an earlier run
+# left for the namespaces just created, or bore sees another active user.
+for ns in ns0 ns1 ns2 ns3 ns4; do
+    rm -f "/run/bore-vpn-ns$(stat -L -c %i "/run/netns/$ns")"[.-]*
+done
+
 # ns0 ↔ ns1: create veth pair in root, move ends to namespaces
 ip link add veth0s type veth peer name veth0p
 ip link set veth0s netns ns0

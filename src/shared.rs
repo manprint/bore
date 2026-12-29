@@ -239,6 +239,12 @@ pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 /// trips on what may be a slow mobile link.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time a peer has to read a whole response the server itself produces (admin
+/// page, web-transfer assets). Unbounded, a peer that sends a request and never
+/// reads the answer holds a task and a descriptor for ever. The largest asset is
+/// a few hundred KiB, so this only cuts off links below ~5 KB/s.
+pub(crate) const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default timeout (seconds) before re-checking the preferred UDP port after
 /// detecting it was remapped by NAT. During this window the socket binds on an
 /// ephemeral port so the NAT entry for the preferred port expires naturally.

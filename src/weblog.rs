@@ -5,13 +5,11 @@
 //! - `AccessRecord`: HTTP request/response + raw connection events.
 //! - `AccessLogger`: registry of per-target writer tasks + bounded channel.
 //! - `format_combined`: nginx-combined format with control-char escaping.
-//! - `HttpAccessTap<S>`: thin AsyncRead+AsyncWrite wrapper that taps bytes in-flight,
-//!   parses HTTP/1.1 headers and body framing (Content-Length/chunked), detects TLS/raw,
-//!   and emits AccessRecord on keep-alive boundaries.
+//! - `HttpAccessTap<S>`: thin AsyncRead+AsyncWrite wrapper that follows the HTTP/1.1
+//!   framing of the bytes in-flight and emits one AccessRecord per request.
 
 use anyhow;
 use dashmap::DashMap;
-use httparse;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -24,6 +22,11 @@ use time::format_description;
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+
+use crate::http_framing::{
+    framing, request_line, status, Framer, Framing, RequestFramer, RequestLine, State, MAX_HEAD,
+    MAX_WAITING,
+};
 
 /// Access log configuration: directory and rotation policy.
 ///
@@ -249,12 +252,20 @@ impl RotatingFileWriter {
     }
 }
 
-/// Escape control characters (CR, LF, `"`) in a string for log safety.
+/// Escape control characters, `"` and `\` so a value stays on its line and in its quotes.
 fn escape_for_log(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Format an access record as an nginx-combined format line.
@@ -459,483 +470,45 @@ struct PendingRequest {
     user_agent: Option<String>,
 }
 
-// ============================================================================
-// Shared helpers for ReqParser and RespParser
-// ============================================================================
-
-#[derive(Debug, Clone)]
-enum MsgState {
-    Header,
-    Body(u64),
-    ChunkSize,
-    ChunkData(u64),
-    ChunkCrlf(u64),
-    ChunkEnd(u64),
-}
-
-fn next_state(body_len: u64) -> MsgState {
-    match body_len {
-        0 => MsgState::Header,
-        u64::MAX => MsgState::ChunkSize,
-        n => MsgState::Body(n),
-    }
-}
-
-fn parse_hex_size(line: &[u8]) -> Option<u64> {
-    let s = std::str::from_utf8(line).ok()?;
-    let s = s.split(';').next().unwrap_or("").trim();
-    u64::from_str_radix(s, 16).ok()
-}
-
-const HEAD_LIMIT: usize = 64 * 1024;
-
-/// Extract body length from HTTP headers.
-/// Returns 0 if no body (or Content-Length: 0), u64::MAX if chunked, or the Content-Length value.
-pub(crate) fn body_length(headers: &[httparse::Header]) -> u64 {
-    for h in headers {
-        let name_lower = h.name.to_lowercase();
-        if name_lower == "content-length" {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                if let Ok(len) = s.trim().parse::<u64>() {
-                    return len;
-                }
-            }
-        } else if name_lower == "transfer-encoding" {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                if s.to_lowercase().contains("chunked") {
-                    return u64::MAX;
-                }
-            }
+impl PendingRequest {
+    /// What the log shows of a request head, complete or cut. Anything the
+    /// framer took for a request is loggable: a request must not be able to
+    /// hide from the log by being malformed.
+    fn from_head(head: &[u8]) -> Self {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let line = request_line(head).unwrap_or(RequestLine {
+            method: b"-",
+            target: b"-",
+            version: b"-",
+        });
+        let header = |name: &str| {
+            head.split(|&b| b == b'\n')
+                .skip(1)
+                .filter_map(|line| line.split_at_checked(memchr::memchr(b':', line)?))
+                .find(|(found, _)| found.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+                .map(|(_, value)| text(value[1..].trim_ascii()))
+        };
+        PendingRequest {
+            method: text(line.method),
+            path: text(line.target),
+            version: text(line.version),
+            referer: header("referer"),
+            user_agent: header("user-agent"),
         }
     }
-    0
 }
 
-// ============================================================================
-// HTTP Request Parser (cursor-based, no body buffering)
-// ============================================================================
+/// Status logged for a request whose connection ended before any answer.
+const STATUS_NO_ANSWER: u16 = 499;
 
-/// HTTP request parser state machine using a single-cursor algorithm.
-/// Only headers and chunk-size lines are buffered; body bytes are consumed via cursor only.
-struct ReqParser {
-    partial: Vec<u8>,
-    pub(crate) state: MsgState,
-}
-
-impl ReqParser {
-    fn new() -> Self {
-        ReqParser {
-            partial: Vec::new(),
-            state: MsgState::Header,
-        }
-    }
-
-    /// Feed bytes from a read operation. Return a list of pending requests found.
-    /// On parse error or head buffer overflow, set degraded flag (caller switches to Raw).
-    fn feed(&mut self, chunk: &[u8], degraded: &mut bool) -> Vec<PendingRequest> {
-        let mut out = Vec::new();
-        let mut i = 0;
-
-        loop {
-            match &mut self.state {
-                MsgState::Header => {
-                    let mut found = false;
-                    while i < chunk.len() {
-                        self.partial.push(chunk[i]);
-                        i += 1;
-                        let n = self.partial.len();
-                        if n >= 4 && &self.partial[n - 4..] == b"\r\n\r\n" {
-                            found = true;
-                            break;
-                        }
-                        if n > HEAD_LIMIT {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                    if !found {
-                        break; // need more bytes; partial keeps the prefix
-                    }
-
-                    // Parse the header in an inner scope so the borrow ends before clearing.
-                    let (parsed_req, body_len) = {
-                        let mut headers = [httparse::EMPTY_HEADER; 64];
-                        let mut req = httparse::Request::new(&mut headers);
-                        match req.parse(&self.partial) {
-                            Ok(httparse::Status::Complete(_)) => {
-                                let method = req.method.unwrap_or("").to_string();
-                                let path = req.path.unwrap_or("").to_string();
-                                let version = match req.version {
-                                    Some(0) => "HTTP/1.0".to_string(),
-                                    Some(1) => "HTTP/1.1".to_string(),
-                                    _ => "HTTP/?".to_string(),
-                                };
-                                let mut referer = None;
-                                let mut user_agent = None;
-                                for h in req.headers.iter().filter(|h| !h.name.is_empty()) {
-                                    match h.name.to_lowercase().as_str() {
-                                        "referer" => {
-                                            referer = String::from_utf8(h.value.to_vec()).ok();
-                                        }
-                                        "user-agent" => {
-                                            user_agent = String::from_utf8(h.value.to_vec()).ok();
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                let body_len = Self::extract_body_length(req.headers);
-                                (
-                                    Some(PendingRequest {
-                                        method,
-                                        path,
-                                        version,
-                                        referer,
-                                        user_agent,
-                                    }),
-                                    body_len,
-                                )
-                            }
-                            _ => {
-                                *degraded = true;
-                                return out;
-                            }
-                        }
-                    };
-
-                    if let Some(req) = parsed_req {
-                        out.push(req);
-                    }
-                    self.partial.clear();
-                    self.state = next_state(body_len);
-                }
-                MsgState::Body(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::Header;
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkSize => {
-                    let mut found = false;
-                    while i < chunk.len() {
-                        self.partial.push(chunk[i]);
-                        i += 1;
-                        let n = self.partial.len();
-                        if n >= 2 && &self.partial[n - 2..] == b"\r\n" {
-                            found = true;
-                            break;
-                        }
-                        if n > HEAD_LIMIT {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                    if !found {
-                        break;
-                    }
-                    match parse_hex_size(&self.partial[..self.partial.len() - 2]) {
-                        Some(0) => {
-                            self.partial.clear();
-                            self.state = MsgState::ChunkEnd(2);
-                        }
-                        Some(s) => {
-                            self.partial.clear();
-                            self.state = MsgState::ChunkData(s);
-                        }
-                        None => {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                }
-                MsgState::ChunkData(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::ChunkCrlf(2);
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkCrlf(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::ChunkSize;
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkEnd(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::Header;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        out
-    }
-
-    /// Extract body length from headers.
-    fn extract_body_length(headers: &[httparse::Header]) -> u64 {
-        for h in headers {
-            let name_lower = h.name.to_lowercase();
-            if name_lower == "content-length" {
-                if let Ok(s) = String::from_utf8(h.value.to_vec()) {
-                    if let Ok(len) = s.trim().parse::<u64>() {
-                        return len;
-                    }
-                }
-            } else if name_lower == "transfer-encoding" {
-                if let Ok(s) = String::from_utf8(h.value.to_vec()) {
-                    if s.to_lowercase().contains("chunked") {
-                        return u64::MAX;
-                    }
-                }
-            }
-        }
-        0
-    }
-}
-
-// ============================================================================
-// HTTP Response Parser (cursor-based, no body buffering)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct ParsedResponse {
+/// The response being sent.
+struct Answer {
+    request: Option<PendingRequest>,
     status: u16,
-    bytes_sent: u64,
-}
-
-/// HTTP response parser state machine using a single-cursor algorithm.
-/// Only headers and chunk-size lines are buffered; body bytes are consumed via cursor only.
-/// Tracks bytes_sent (body bytes only, excluding headers and framing).
-struct RespParser {
-    partial: Vec<u8>,
-    state: MsgState,
-    cur_status: u16,
-    bytes_sent: u64,
-    /// One entry per queued request, in order: was it a `HEAD`?
-    head_requests: VecDeque<bool>,
-    /// A `101` was answered: what follows is not HTTP in either direction.
-    upgraded: bool,
-}
-
-impl RespParser {
-    fn new() -> Self {
-        RespParser {
-            partial: Vec::new(),
-            state: MsgState::Header,
-            cur_status: 0,
-            bytes_sent: 0,
-            head_requests: VecDeque::new(),
-            upgraded: false,
-        }
-    }
-
-    /// Feed bytes from a write operation. Return parsed responses found.
-    /// Tracks bytes_sent (body bytes only, not headers).
-    fn feed(&mut self, chunk: &[u8], degraded: &mut bool) -> Vec<ParsedResponse> {
-        let mut out = Vec::new();
-        let mut i = 0;
-
-        loop {
-            match &mut self.state {
-                MsgState::Header => {
-                    let mut found = false;
-                    while i < chunk.len() {
-                        self.partial.push(chunk[i]);
-                        i += 1;
-                        let n = self.partial.len();
-                        if n >= 4 && &self.partial[n - 4..] == b"\r\n\r\n" {
-                            found = true;
-                            break;
-                        }
-                        if n > HEAD_LIMIT {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                    if !found {
-                        break; // need more bytes
-                    }
-
-                    // Parse the header in an inner scope.
-                    let (status, body_len) = {
-                        let mut headers = [httparse::EMPTY_HEADER; 64];
-                        let mut resp = httparse::Response::new(&mut headers);
-                        match resp.parse(&self.partial) {
-                            Ok(httparse::Status::Complete(_)) => {
-                                let status = resp.code.unwrap_or(0);
-                                let body_len = Self::extract_body_length(resp.headers);
-                                (status, body_len)
-                            }
-                            _ => {
-                                *degraded = true;
-                                return out;
-                            }
-                        }
-                    };
-
-                    self.partial.clear();
-
-                    // An interim response (`100 Continue`, `103 Early Hints`)
-                    // answers nothing: the real one follows.
-                    if (100..200).contains(&status) && status != 101 {
-                        continue;
-                    }
-                    self.cur_status = status;
-                    self.bytes_sent = 0;
-
-                    // These never carry a body, whatever length they declare.
-                    let head_request = self.head_requests.pop_front().unwrap_or(false);
-                    let body_len = match status {
-                        101 | 204 | 304 => 0,
-                        _ if head_request => 0,
-                        _ => body_len,
-                    };
-                    if status == 101 {
-                        self.upgraded = true;
-                        out.push(ParsedResponse {
-                            status,
-                            bytes_sent: 0,
-                        });
-                        return out;
-                    }
-
-                    // If body_len is 0, emit immediately and return to Header state.
-                    if body_len == 0 {
-                        out.push(ParsedResponse {
-                            status: self.cur_status,
-                            bytes_sent: 0,
-                        });
-                        self.state = MsgState::Header;
-                    } else {
-                        self.state = next_state(body_len);
-                    }
-                }
-                MsgState::Body(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    self.bytes_sent += take as u64;
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        out.push(ParsedResponse {
-                            status: self.cur_status,
-                            bytes_sent: self.bytes_sent,
-                        });
-                        self.bytes_sent = 0;
-                        self.state = MsgState::Header;
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkSize => {
-                    let mut found = false;
-                    while i < chunk.len() {
-                        self.partial.push(chunk[i]);
-                        i += 1;
-                        let n = self.partial.len();
-                        if n >= 2 && &self.partial[n - 2..] == b"\r\n" {
-                            found = true;
-                            break;
-                        }
-                        if n > HEAD_LIMIT {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                    if !found {
-                        break;
-                    }
-                    match parse_hex_size(&self.partial[..self.partial.len() - 2]) {
-                        Some(0) => {
-                            self.partial.clear();
-                            self.state = MsgState::ChunkEnd(2);
-                        }
-                        Some(s) => {
-                            self.partial.clear();
-                            self.state = MsgState::ChunkData(s);
-                        }
-                        None => {
-                            *degraded = true;
-                            return out;
-                        }
-                    }
-                }
-                MsgState::ChunkData(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    self.bytes_sent += take as u64;
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::ChunkCrlf(2);
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkCrlf(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        self.state = MsgState::ChunkSize;
-                    } else {
-                        break;
-                    }
-                }
-                MsgState::ChunkEnd(rem) => {
-                    let take = std::cmp::min(*rem as usize, chunk.len() - i);
-                    i += take;
-                    *rem -= take as u64;
-                    if *rem == 0 {
-                        out.push(ParsedResponse {
-                            status: self.cur_status,
-                            bytes_sent: self.bytes_sent,
-                        });
-                        self.bytes_sent = 0;
-                        self.state = MsgState::Header;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        out
-    }
-
-    fn extract_body_length(headers: &[httparse::Header]) -> u64 {
-        for h in headers {
-            let name_lower = h.name.to_lowercase();
-            if name_lower == "content-length" {
-                if let Ok(s) = String::from_utf8(h.value.to_vec()) {
-                    if let Ok(len) = s.trim().parse::<u64>() {
-                        return len;
-                    }
-                }
-            } else if name_lower == "transfer-encoding" {
-                if let Ok(s) = String::from_utf8(h.value.to_vec()) {
-                    if s.to_lowercase().contains("chunked") {
-                        return u64::MAX;
-                    }
-                }
-            }
-        }
-        0
-    }
+    /// [`Framer::payload`] when its body started.
+    payload_before: u64,
+    /// Delimited by the end of the connection: everything after the head counts.
+    until_close: bool,
 }
 
 /// Thin AsyncRead+AsyncWrite wrapper that taps bytes in-flight, parses HTTP/1.1,
@@ -946,37 +519,185 @@ impl RespParser {
 ///
 /// - No second copy of payload bytes; parsing reads the same buffers.
 /// - FIFO request↔response pairing via a pending queue.
-/// - TLS/raw detected on first bytes; degrades gracefully.
+/// - Every request gets one record, answered or not. What cannot be followed
+///   (TLS, a switched protocol, contradictory framing) gets one record for the
+///   whole connection when it closes.
 /// - Delegates half-close and flush to inner stream.
 pub struct HttpAccessTap<S> {
     inner: S,
+    log: TapLog,
+}
+
+/// The state of a tap that does not depend on the stream it wraps.
+struct TapLog {
     real_ip: Option<String>,
     tx: mpsc::Sender<AccessRecord>,
     dropped: Arc<AtomicU64>,
 
-    // Parsers for HTTP/1.1 framing.
-    req_parser: ReqParser,
-    resp_parser: RespParser,
-    pending_reqs: VecDeque<PendingRequest>,
+    requests: RequestFramer,
+    responses: Framer,
+    pending: VecDeque<PendingRequest>,
+    answer: Option<Answer>,
 
-    // Mode: HTTP or Raw (TLS/non-HTTP).
-    mode: TapMode,
-
-    // The first request head was consumed before the tap was attached, so the
-    // first bytes read here are its body or the next request.
-    primed: bool,
-
-    // Raw mode: track bytes in/out.
+    /// Part of the connection was not followed.
+    raw: bool,
+    /// A record was emitted.
+    recorded: bool,
     bytes_in: u64,
     bytes_out: u64,
-
-    // Whether we've emitted a raw record (on drop).
-    raw_emitted: bool,
 }
 
-enum TapMode {
-    Http,
-    Raw,
+impl TapLog {
+    fn on_request_bytes(&mut self, bytes: &[u8]) {
+        self.bytes_in += bytes.len() as u64;
+        let pending = &mut self.pending;
+        // No answer will be seen for a request that comes after the responses
+        // stopped being followed: the connection record stands for it.
+        let answers_followed = self.responses.state != State::Opaque;
+        let mut unpaired = false;
+        self.requests.observe(bytes, |head| {
+            unpaired |= !answers_followed || pending.len() >= MAX_WAITING;
+            if !unpaired {
+                pending.push_back(PendingRequest::from_head(head));
+            }
+        });
+        if unpaired {
+            self.requests.0.give_up();
+        }
+        self.raw |= self.requests.is_opaque();
+    }
+
+    fn on_response_bytes(&mut self, mut bytes: &[u8]) {
+        self.bytes_out += bytes.len() as u64;
+        while !bytes.is_empty() {
+            match self.responses.state {
+                State::Opaque => {
+                    if self.answer.as_ref().is_some_and(|a| a.until_close) {
+                        self.responses.payload += bytes.len() as u64;
+                    }
+                    return;
+                }
+                State::Head => {
+                    if self.responses.head.is_empty() && matches!(bytes[0], b'\r' | b'\n') {
+                        bytes = &bytes[1..];
+                        continue;
+                    }
+                    let complete = self.responses.take_line(&mut bytes);
+                    let head = &self.responses.head;
+                    let start = head.len().min(5);
+                    if head[..start] != b"HTTP/"[..start] || head.len() >= MAX_HEAD {
+                        self.responses.give_up();
+                        self.raw = true;
+                    } else if complete {
+                        let head = std::mem::take(&mut self.responses.head);
+                        self.on_response_head(&head);
+                    }
+                }
+                _ => {
+                    let used = self.responses.skip(bytes);
+                    bytes = &bytes[used..];
+                    match self.responses.state {
+                        State::Head => self.answered(),
+                        State::Opaque => self.raw = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_response_head(&mut self, head: &[u8]) {
+        let Some(status) = status(head) else {
+            self.responses.give_up();
+            self.raw = true;
+            return;
+        };
+        // An interim response (`100 Continue`, `103 Early Hints`) answers
+        // nothing: the real one follows.
+        if (100..200).contains(&status) && status != 101 {
+            return;
+        }
+        let request = self.pending.pop_front();
+        let method = request.as_ref().map_or("", |r| r.method.as_str());
+        let switches = status == 101 || method == "CONNECT" && status / 100 == 2;
+        // These never carry a body, whatever length they declare.
+        let bodiless = switches || matches!(status, 204 | 304) || method == "HEAD";
+        self.answer = Some(Answer {
+            request,
+            status,
+            payload_before: self.responses.payload,
+            until_close: false,
+        });
+        if switches {
+            self.responses.give_up();
+            self.requests.0.give_up();
+            self.raw = true;
+        }
+        if bodiless {
+            return self.answered();
+        }
+        match framing(head) {
+            Framing::Length(0) => self.answered(),
+            Framing::Length(n) => self.responses.state = State::Body(n),
+            Framing::Chunked => self.responses.state = State::ChunkSize,
+            framing => {
+                self.responses.give_up();
+                self.raw |= framing == Framing::Unclear;
+                if let Some(answer) = &mut self.answer {
+                    answer.until_close = true;
+                }
+            }
+        }
+    }
+
+    /// The current response is over (or its connection is): log it.
+    fn answered(&mut self) {
+        let Some(answer) = self.answer.take() else {
+            return;
+        };
+        let sent = self.responses.payload - answer.payload_before;
+        if let Some(request) = answer.request {
+            self.record(request, answer.status, sent);
+        }
+    }
+
+    fn record(&mut self, request: PendingRequest, status: u16, bytes_sent: u64) {
+        self.recorded = true;
+        let rec = AccessRecord::http(
+            OffsetDateTime::now_utc(),
+            self.real_ip.clone(),
+            request.method,
+            request.path,
+            request.version,
+            status,
+            bytes_sent,
+            request.referer,
+            request.user_agent,
+        );
+        try_log(&self.tx, rec, &self.dropped);
+    }
+}
+
+impl Drop for TapLog {
+    fn drop(&mut self) {
+        // A download cut half-way, or a response that only the close ends.
+        self.answered();
+        // Where the answers were not followed, a missing one means nothing.
+        if self.responses.state != State::Opaque {
+            while let Some(request) = self.pending.pop_front() {
+                self.record(request, STATUS_NO_ANSWER, 0);
+            }
+        }
+        if self.raw || (!self.recorded && self.bytes_in + self.bytes_out > 0) {
+            let rec = AccessRecord::raw(
+                OffsetDateTime::now_utc(),
+                self.real_ip.clone(),
+                self.bytes_in,
+                self.bytes_out,
+            );
+            try_log(&self.tx, rec, &self.dropped);
+        }
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> HttpAccessTap<S> {
@@ -989,78 +710,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpAccessTap<S> {
     ) -> Self {
         HttpAccessTap {
             inner,
-            real_ip,
-            tx,
-            dropped,
-            req_parser: ReqParser::new(),
-            resp_parser: RespParser::new(),
-            pending_reqs: VecDeque::new(),
-            mode: TapMode::Http,
-            primed: false,
-            bytes_in: 0,
-            bytes_out: 0,
-            raw_emitted: false,
+            log: TapLog {
+                real_ip,
+                tx,
+                dropped,
+                requests: RequestFramer::new(),
+                responses: Framer::new(),
+                pending: VecDeque::new(),
+                answer: None,
+                raw: false,
+                recorded: false,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
         }
     }
 
-    /// Inject a pending HTTP request (used when the request header was already consumed
-    /// before the tap was attached, e.g., in vhost HTTP handler). This queues the request
-    /// so it can be paired with the upcoming response.
-    ///
-    /// `body_len`: 0 = no body, N = Content-Length, u64::MAX = chunked.
-    /// Primes the request parser's body-skip state so that body bytes flowing through
-    /// the tap are properly framed and not mis-parsed as new requests (BUG-1 fix).
-    pub fn inject_pending_request(
-        &mut self,
-        method: String,
-        path: String,
-        version: String,
-        referer: Option<String>,
-        user_agent: Option<String>,
-        body_len: u64,
-    ) {
-        self.primed = true;
-        self.queue_request(PendingRequest {
-            method,
-            path,
-            version,
-            referer,
-            user_agent,
-        });
-        // Prime the ReqParser state to skip the request body so that body bytes
-        // are not mis-parsed as new requests.
-        self.req_parser.state = next_state(body_len);
-    }
-
-    /// Queue a request for pairing with its response.
-    fn queue_request(&mut self, request: PendingRequest) {
-        self.resp_parser
-            .head_requests
-            .push_back(request.method == "HEAD");
-        self.pending_reqs.push_back(request);
-    }
-
-    /// Check if first bytes indicate TLS or non-HTTP.
-    fn detect_tls_or_non_http(&mut self, buf: &[u8]) -> bool {
-        if buf.is_empty() {
-            return false;
-        }
-        // TLS handshake starts with 0x16 (Handshake) and version 0x03.
-        if buf[0] == 0x16 && buf.len() > 1 && buf[1] == 0x03 {
-            return true;
-        }
-        // Try to parse as HTTP request; if it fails at the start, flag as non-HTTP.
-        // Heuristic: if we have at least 5 bytes and no recognizable method,
-        // likely non-HTTP.
-        if buf.len() >= 5 {
-            let methods = [
-                "GET ", "POST", "HEAD", "PUT ", "DELE", "CONN", "OPTI", "PATC", "TRAC",
-            ];
-            if !methods.iter().any(|m| buf.starts_with(m.as_bytes())) {
-                return true;
-            }
-        }
-        false
+    /// Bytes already read from the caller before the tap was attached (the head
+    /// a router or an authentication gate consumed). They are part of the
+    /// stream: without them the first request is missing from the log and its
+    /// body is taken for a request.
+    pub(crate) fn observe_consumed(&mut self, bytes: &[u8]) {
+        self.log.on_request_bytes(bytes);
     }
 }
 
@@ -1070,47 +741,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpAccessTap<S> {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Delegate to inner.
         let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let after = buf.filled().len();
-                let filled = after - before;
-
-                if filled == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-
-                // Extract just-filled bytes (no copy).
-                let filled_chunk = &buf.filled()[before..after];
-
-                // If in HTTP mode, feed to request parser.
-                if matches!(self.mode, TapMode::Http) {
-                    // On the very first read, detect TLS/non-HTTP.
-                    if !self.primed
-                        && self.bytes_in == 0
-                        && self.detect_tls_or_non_http(filled_chunk)
-                    {
-                        self.mode = TapMode::Raw;
-                    }
-
-                    if matches!(self.mode, TapMode::Http) {
-                        let mut degraded = false;
-                        let reqs = self.req_parser.feed(filled_chunk, &mut degraded);
-                        if degraded {
-                            self.mode = TapMode::Raw;
-                        }
-                        for req in reqs {
-                            self.queue_request(req);
-                        }
-                    }
-                }
-
-                self.bytes_in += filled as u64;
-                Poll::Ready(Ok(()))
-            }
-            other => other,
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            // Just the new bytes, where they are (no copy).
+            self.log.on_request_bytes(&buf.filled()[before..]);
         }
+        polled
     }
 }
 
@@ -1120,40 +757,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpAccessTap<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                // Feed accepted bytes (only [0..n]) to response parser.
-                let written_chunk = &buf[..n];
-
-                if matches!(self.mode, TapMode::Http) {
-                    let mut degraded = false;
-                    let resps = self.resp_parser.feed(written_chunk, &mut degraded);
-                    if degraded || self.resp_parser.upgraded {
-                        self.mode = TapMode::Raw;
-                    }
-                    for resp in resps.iter() {
-                        if let Some(req) = self.pending_reqs.pop_front() {
-                            let rec = AccessRecord::http(
-                                OffsetDateTime::now_utc(),
-                                self.real_ip.clone(),
-                                req.method,
-                                req.path,
-                                req.version,
-                                resp.status,
-                                resp.bytes_sent,
-                                req.referer,
-                                req.user_agent,
-                            );
-                            try_log(&self.tx, rec, &self.dropped);
-                        }
-                    }
-                }
-
-                self.bytes_out += n as u64;
-                Poll::Ready(Ok(n))
-            }
-            other => other,
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(accepted)) = polled {
+            self.log.on_response_bytes(&buf[..accepted]);
         }
+        polled
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1162,22 +770,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpAccessTap<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-impl<S> Drop for HttpAccessTap<S> {
-    fn drop(&mut self) {
-        // If in Raw mode and we haven't emitted a record yet, emit one now.
-        if matches!(self.mode, TapMode::Raw) && !self.raw_emitted {
-            let rec = AccessRecord::raw(
-                OffsetDateTime::now_utc(),
-                self.real_ip.clone(),
-                self.bytes_in,
-                self.bytes_out,
-            );
-            try_log(&self.tx, rec, &self.dropped);
-            self.raw_emitted = true;
-        }
     }
 }
 
@@ -1541,178 +1133,230 @@ mod tests {
     // Phase 1.1: HttpAccessTap unit tests
     // ========================================================================
 
-    #[test]
-    fn tap_http_single_request() {
-        // Test parser directly without tokio
-        let mut req_parser = ReqParser::new();
-        let req = b"GET /api/test HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut degraded = false;
-        let reqs = req_parser.feed(req, &mut degraded);
-        if degraded {
-            eprintln!("Parser degraded unexpectedly");
+    /// What the tap logs, as `method path status bytes` per request or
+    /// `raw in/out` per unfollowed connection, for `consumed` + `requests` read
+    /// from the caller and `responses` written to it, cut in pieces of `step`.
+    fn logged_in_steps(
+        consumed: &[u8],
+        requests: &[u8],
+        responses: &[u8],
+        step: usize,
+    ) -> Vec<String> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut tap = HttpAccessTap::new(inner, None, tx, Arc::new(AtomicU64::new(0)));
+        tap.observe_consumed(consumed);
+        for piece in requests.chunks(step) {
+            tap.log.on_request_bytes(piece);
         }
-        assert!(!degraded, "should not degrade on valid HTTP");
-        assert_eq!(reqs.len(), 1, "should parse one request");
-        assert_eq!(reqs[0].method, "GET");
-        assert_eq!(reqs[0].path, "/api/test");
-        assert_eq!(reqs[0].version, "HTTP/1.1");
+        for piece in responses.chunks(step) {
+            tap.log.on_response_bytes(piece);
+        }
+        drop(tap);
+        let mut lines = Vec::new();
+        while let Ok(rec) = rx.try_recv() {
+            lines.push(match rec.kind {
+                RecordKind::Http => format!(
+                    "{} {} {} {}",
+                    rec.method.unwrap(),
+                    rec.path.unwrap(),
+                    rec.status.unwrap(),
+                    rec.bytes_sent
+                ),
+                RecordKind::Raw => format!("raw {}/{}", rec.bytes_in, rec.bytes_sent),
+            });
+        }
+        lines
     }
 
-    #[test]
-    fn tap_http_keepalive_multi() {
-        // Three sequential requests - feed one at a time.
-        let mut req_parser = ReqParser::new();
-
-        let req1 = b"GET /1 HTTP/1.1\r\n\r\n";
-        let req2 = b"GET /2 HTTP/1.1\r\n\r\n";
-        let req3 = b"GET /3 HTTP/1.1\r\n\r\n";
-
-        let mut degraded = false;
-        let mut reqs = req_parser.feed(req1, &mut degraded);
-        assert_eq!(reqs.len(), 1, "should parse first request");
-        reqs.extend(req_parser.feed(req2, &mut degraded));
-        assert_eq!(reqs.len(), 2, "should parse second request");
-        reqs.extend(req_parser.feed(req3, &mut degraded));
-
-        assert!(!degraded, "should not degrade");
-        assert_eq!(reqs.len(), 3, "should parse 3 keepalive requests");
-        assert_eq!(reqs[0].path, "/1");
-        assert_eq!(reqs[1].path, "/2");
-        assert_eq!(reqs[2].path, "/3");
+    /// [`logged_in_steps`], which must not depend on how the bytes are cut.
+    fn logged(consumed: &str, requests: &[u8], responses: &[u8]) -> Vec<String> {
+        let whole = logged_in_steps(consumed.as_bytes(), requests, responses, 1 << 20);
+        for step in [1, 2, 3, 7, 64] {
+            let cut = logged_in_steps(consumed.as_bytes(), requests, responses, step);
+            assert_eq!(cut, whole, "step {step}");
+        }
+        whole
     }
 
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
     #[test]
-    fn tap_pipelined_requests() {
-        // Two pipelined requests fed in ONE call (both present in input).
-        let mut req_parser = ReqParser::new();
-
-        let data = b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n";
-
-        let mut degraded = false;
-        let reqs = req_parser.feed(data, &mut degraded);
-
-        assert!(!degraded, "should not degrade");
+    fn tap_pairs_every_request_with_its_response() {
+        let requests = b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\n\
+              POST /2 HTTP/1.1\r\nContent-Length: 11\r\n\r\nhelloworld!\
+              POST /3 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n\
+              GET /4 HTTP/1.1\r\n\r\n";
+        let responses = [
+            OK,
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            OK,
+        ]
+        .concat();
         assert_eq!(
-            reqs.len(),
-            2,
-            "single feed should parse both pipelined requests"
+            logged("", requests, &responses),
+            [
+                "GET /1 200 2",
+                "POST /2 404 0",
+                "POST /3 200 3",
+                "GET /4 200 2"
+            ]
         );
-        assert_eq!(reqs[0].method, "GET", "first request method");
-        assert_eq!(reqs[0].path, "/1", "first request path");
-        assert_eq!(reqs[1].method, "GET", "second request method");
-        assert_eq!(reqs[1].path, "/2", "second request path");
+    }
+
+    /// The consumed bytes are part of the stream: a body that came with them is
+    /// not expected again, one that follows is not taken for a request.
+    #[test]
+    fn tap_consumed_head_is_logged_and_frames_its_body() {
+        let next = b"GET /next HTTP/1.1\r\n\r\n";
+        let two = [OK, OK].concat();
+        let expected = ["POST /up 200 2", "GET /next 200 2"];
+        let head = "POST /up HTTP/1.1\r\nContent-Length: 5\r\n\r\n";
+        for (came_with_head, later) in [("", "hello"), ("he", "llo"), ("hello", "")] {
+            let requests = [later.as_bytes(), next].concat();
+            assert_eq!(
+                logged(&format!("{head}{came_with_head}"), &requests, &two),
+                expected
+            );
+        }
+    }
+
+    /// Malformed enough to be refused by a strict parser, served by a lenient
+    /// backend: such a request must not be able to hide.
+    #[test]
+    fn tap_logs_requests_a_strict_parser_refuses() {
+        let many = "X: 1\r\n".repeat(100);
+        for head in [
+            format!("GET /x HTTP/1.1\r\n{many}\r\n"),
+            "GET /x HTTP/1.1\r\nFoo Bar: 1\r\n\r\n".into(),
+            " GET /x HTTP/1.1\r\n\r\n".into(),
+            "GET\t/x HTTP/1.1\nHost: a\n\n".into(),
+        ] {
+            assert_eq!(logged(&head, b"", OK), ["GET /x 200 2"], "{head:?}");
+            assert_eq!(
+                logged("", head.as_bytes(), OK),
+                ["GET /x 200 2"],
+                "{head:?}"
+            );
+        }
+        let endless = format!("GET /x HTTP/1.1\r\nX: {}\r\n", "a".repeat(MAX_HEAD));
+        let records = logged(&endless, b"", OK);
+        assert_eq!(records[0], "GET /x 200 2");
     }
 
     #[test]
-    fn tap_chunked_body_boundary() {
-        // A chunked-body request followed by another request.
-        let mut req_parser = ReqParser::new();
-
-        let data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /after HTTP/1.1\r\n\r\n";
-        let mut degraded = false;
-        let reqs = req_parser.feed(data, &mut degraded);
-
-        assert!(!degraded, "should not degrade on valid chunked");
+    fn tap_bodiless_and_interim_responses() {
+        let requests = b"POST /up HTTP/1.1\r\nContent-Length: 2\r\n\r\nok\
+              GET /a HTTP/1.1\r\n\r\nHEAD /b HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\n\r\n";
+        let responses = b"HTTP/1.1 100 Continue\r\n\r\n\
+              HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n\
+              HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         assert_eq!(
-            reqs.len(),
-            2,
-            "should parse chunked request and next request"
+            logged("", requests, responses),
+            [
+                "POST /up 201 0",
+                "GET /a 304 0",
+                "HEAD /b 200 0",
+                "GET /c 200 2"
+            ]
         );
-        assert_eq!(reqs[0].method, "POST", "first request method");
-        assert_eq!(reqs[0].path, "/", "first request path");
-        assert_eq!(reqs[1].method, "GET", "second request method");
-        assert_eq!(reqs[1].path, "/after", "second request path");
     }
 
+    /// Trailers end the message they follow, not the log of the connection.
     #[test]
-    fn tap_content_length_skip() {
-        // Request with Content-Length body, then next request.
-        let mut req_parser = ReqParser::new();
-
-        let data =
-            b"POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\nhelloworld!GET /next HTTP/1.1\r\n\r\n";
-        let mut degraded = false;
-        let reqs = req_parser.feed(data, &mut degraded);
-
-        assert!(!degraded, "should not degrade");
-        assert_eq!(reqs.len(), 2, "should parse both requests (POST then GET)");
-        assert_eq!(reqs[0].method, "POST", "first request method");
-        assert_eq!(reqs[0].path, "/", "first request path");
-        assert_eq!(reqs[1].method, "GET", "second request method");
-        assert_eq!(reqs[1].path, "/next", "second request path");
-    }
-
-    #[test]
-    fn tap_partial_header_across_reads() {
-        // Request header split across two feed calls.
-        let mut req_parser = ReqParser::new();
-
-        let part1 = b"GET /api/test HTTP/1.1\r\nHost: ex";
-        let part2 = b"ample.com\r\n\r\n";
-
-        let mut degraded = false;
-        let reqs1 = req_parser.feed(part1, &mut degraded);
-        assert_eq!(reqs1.len(), 0, "first part shouldn't complete");
-        assert!(!degraded, "first part should not degrade (incomplete)");
-
-        let reqs2 = req_parser.feed(part2, &mut degraded);
-        assert!(!degraded, "should not degrade after completion");
-        assert_eq!(reqs2.len(), 1, "should parse request after second part");
-        assert_eq!(reqs2[0].path, "/api/test");
-    }
-
-    #[test]
-    fn req_parser_does_not_hang_on_partial() {
-        // Guard regression: partial header with no more bytes must RETURN, not hang.
-        let mut req_parser = ReqParser::new();
-        let mut degraded = false;
-
-        // Feed a partial header (no \r\n\r\n) and ensure it returns.
-        let reqs = req_parser.feed(b"GET / HTTP/1.1\r\nHo", &mut degraded);
-        assert_eq!(reqs.len(), 0, "should return 0 reqs on incomplete header");
-        assert!(
-            !degraded,
-            "should not degrade (incomplete is OK, not error)"
+    fn tap_follows_a_connection_past_trailers() {
+        let requests = b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n";
+        let trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              2\r\nok\r\n0\r\nX-T: 1\r\n\r\n";
+        let responses = [trailers, OK].concat();
+        assert_eq!(
+            logged("", requests, &responses),
+            ["GET /1 200 2", "GET /2 200 2"]
         );
-        // If we get here, the hang regression is fixed.
     }
 
+    /// A response with no declared length is all the bytes up to the close.
     #[test]
-    fn tap_raw_first_bytes() {
-        // Non-HTTP bytes: TLS or raw binary. Verify degradation or heuristic detection.
-        let mut req_parser = ReqParser::new();
-        let mut degraded = false;
-
-        // TLS handshake starts with 0x16 0x03.
-        let tls_data = b"\x16\x03\x01\x00\x50\x01\x00\x00\x4c\x03\x03";
-        let reqs = req_parser.feed(tls_data, &mut degraded);
-        // TLS doesn't start with a valid HTTP method, so httparse should fail.
-        // The parser fills head_buf with these bytes; they don't match \r\n\r\n,
-        // so no parsing happens. But it won't degrade unless we add more non-HTTP.
-        // Feed enough random bytes to trigger head_buf limit or degradation.
-        let non_http = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f";
-        let _ = req_parser.feed(non_http, &mut degraded);
-        // After enough non-HTTP bytes without finding \r\n\r\n, head_buf will be full
-        // or a parse attempt will fail. For simplicity, just verify no panic.
-        assert_eq!(reqs.len(), 0, "TLS/binary should not parse as requests");
+    fn tap_counts_a_response_delimited_by_the_close() {
+        let request = b"GET /x HTTP/1.1\r\n\r\n";
+        for size in [0, 5, 200_000] {
+            let mut response = b"HTTP/1.0 200 OK\r\nServer: x\r\n\r\n".to_vec();
+            response.extend(std::iter::repeat_n(b'x', size));
+            assert_eq!(
+                logged("", request, &response),
+                [format!("GET /x 200 {size}")]
+            );
+        }
     }
 
+    /// Cut half-way, or never answered: still a request the backend may have
+    /// carried out.
     #[test]
-    fn tap_tls_handshake_detected_raw() {
-        // TLS handshake bytes start with 0x16 0x03.
-        let tls_data = &[0x16u8, 0x03, 0x01, 0x00, 0x50];
+    fn tap_logs_what_the_close_interrupted() {
+        let request = b"GET /x HTTP/1.1\r\n\r\nGET /y HTTP/1.1\r\n\r\n";
+        let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
+        assert_eq!(logged("", request, cut), ["GET /x 200 3", "GET /y 499 0"]);
+        assert_eq!(logged("", request, b""), ["GET /x 499 0", "GET /y 499 0"]);
+    }
 
-        // Create a tap and verify TLS detection.
-        let mut tap = HttpAccessTap::new(
-            tokio::io::duplex(1024).0,
-            Some("1.1.1.1".to_string()),
-            tokio::sync::mpsc::channel(1).0,
-            Arc::new(AtomicU64::new(0)),
+    /// Requests nobody will pair must not pile up in memory.
+    #[test]
+    fn tap_waiting_requests_are_bounded() {
+        let requests = b"GET / HTTP/1.1\r\n\r\n".repeat(2 * MAX_WAITING);
+        let unclear = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+        let (tx, _rx) = mpsc::channel(1);
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut tap = HttpAccessTap::new(inner, None, tx, Arc::new(AtomicU64::new(0)));
+        tap.log.on_request_bytes(&requests);
+        assert_eq!(tap.log.pending.len(), MAX_WAITING);
+        tap.log.on_response_bytes(unclear);
+        tap.log.on_request_bytes(&requests);
+        assert_eq!(tap.log.pending.len(), MAX_WAITING - 1);
+    }
+
+    /// What is not HTTP, or stops being HTTP, is one line for the connection.
+    #[test]
+    fn tap_unfollowed_traffic_is_one_connection_record() {
+        let tls = b"\x16\x03\x01\x00\x05hello";
+        assert_eq!(logged("", tls, b"\x16\x03\x03"), ["raw 10/3"]);
+        assert_eq!(logged("", b"PING\r\n", b"+PONG\r\n"), ["raw 6/7"]);
+        // The server speaks first, the peer never does.
+        assert_eq!(logged("", b"", b"220 ready\r\n"), ["raw 0/11"]);
+        // Nothing at all: a preconnection is not an access.
+        assert!(logged("", b"", b"").is_empty());
+
+        let upgrade = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
+        let switched = b"HTTP/1.1 101 Switching Protocols\r\n\r\n\x81\x02ok";
+        let records = logged(upgrade, b"\x81\x82aaaabb", switched);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], "GET /ws 101 0");
+        assert!(records[1].starts_with("raw "), "{records:?}");
+    }
+
+    /// The visitor writes the method and the path: they must stay on one line
+    /// and inside their quotes.
+    #[test]
+    fn a_hostile_request_line_cannot_forge_a_log_line() {
+        let request = PendingRequest::from_head(
+            b"G\x1b[2JT /a\" 200 0 \"-\rnext\\ HTTP/1.1\r\nReferer: \x07\"\r\n\r\n",
         );
-
-        // The detect_tls_or_non_http method checks for TLS marker.
-        let is_tls = tap.detect_tls_or_non_http(tls_data);
-        assert!(is_tls, "should detect TLS handshake");
+        let line = format_combined(&AccessRecord::http(
+            OffsetDateTime::now_utc(),
+            None,
+            request.method,
+            request.path,
+            request.version,
+            200,
+            0,
+            request.referer,
+            request.user_agent,
+        ));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        let quotes = line.replace("\\\\", "").replace("\\\"", "");
+        assert_eq!(quotes.matches('"').count(), 6, "{line}");
     }
 
     #[test]
@@ -1824,35 +1468,6 @@ mod tests {
         assert_eq!(&buf[..n], &payload[..], "echo must be byte-identical");
     }
 
-    #[test]
-    fn tap_fifo_request_response_pairing() {
-        // Verify request/response FIFO pairing in tap via direct parser calls.
-        let mut req_parser = ReqParser::new();
-        let mut resp_parser = RespParser::new();
-
-        let req_data = b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n";
-        let resp_data = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-
-        let mut degraded = false;
-
-        // Parse both requests in one feed.
-        let reqs = req_parser.feed(req_data, &mut degraded);
-        assert!(!degraded, "requests should parse cleanly");
-        assert_eq!(reqs.len(), 2, "should parse 2 requests");
-        assert_eq!(reqs[0].path, "/1");
-        assert_eq!(reqs[1].path, "/2");
-
-        // Parse both responses in one feed.
-        let resps = resp_parser.feed(resp_data, &mut degraded);
-        assert!(!degraded, "responses should parse cleanly");
-        assert_eq!(resps.len(), 2, "should parse 2 responses");
-        assert_eq!(resps[0].status, 200);
-        assert_eq!(resps[1].status, 404);
-
-        // Verify FIFO pairing: the tap pairs these in order.
-        // (In real tap, pending_reqs queue holds parsed requests, responses pop from front.)
-    }
-
     #[tokio::test]
     async fn tap_never_blocks_on_full_channel() {
         // Saturate the channel, then verify poll_write still returns Ready.
@@ -1899,131 +1514,5 @@ mod tests {
         // Verify dropped counter is accessible (it should track dropped records).
         let _dropped_count = dropped.load(Ordering::SeqCst);
         // Just verify we didn't panic; the counter tracks any drops under saturation.
-    }
-
-    #[test]
-    fn tap_inject_primes_body_skip() {
-        // BUG-1 fix: inject_pending_request should prime the body-skip state.
-        // Verify that after injecting a request with a body, the parser is in Body-skip state
-        // and doesn't try to parse the body bytes as a new request.
-        // Test the core logic: body_length extraction and inject_pending_request state priming.
-
-        // Test 1: body_length extraction from headers.
-        let mut headers = [httparse::EMPTY_HEADER; 2];
-        headers[0] = httparse::Header {
-            name: "Content-Length",
-            value: b"11",
-        };
-        let len = body_length(&headers);
-        assert_eq!(len, 11, "Content-Length: 11 should be 11");
-
-        let mut headers = [httparse::EMPTY_HEADER; 2];
-        headers[0] = httparse::Header {
-            name: "Transfer-Encoding",
-            value: b"chunked",
-        };
-        let len = body_length(&headers);
-        assert_eq!(
-            len,
-            u64::MAX,
-            "Transfer-Encoding: chunked should be u64::MAX"
-        );
-
-        let headers = [httparse::EMPTY_HEADER; 2];
-        let len = body_length(&headers);
-        assert_eq!(len, 0, "no Content-Length should be 0");
-
-        // Test 2: inject_pending_request primes state (via direct parser test).
-        // Create a request parser and verify state transitions.
-        let mut req_parser = ReqParser::new();
-        assert!(matches!(req_parser.state, MsgState::Header));
-
-        // Simulate what inject_pending_request does: set state via next_state.
-        req_parser.state = next_state(11); // body_len = 11
-        assert!(matches!(req_parser.state, MsgState::Body(11)));
-
-        // Verify that with Body state, the parser consumes 11 bytes without parsing them as requests.
-        let mut degraded = false;
-        let body_and_req2 = b"helloworld!GET /2 HTTP/1.1\r\n\r\n";
-        let reqs = req_parser.feed(body_and_req2, &mut degraded);
-
-        // Should parse the second request only (req2), not try to parse the body as a request.
-        assert!(!degraded, "should not degrade");
-        assert_eq!(reqs.len(), 1, "should parse exactly 1 request (req2)");
-        assert_eq!(reqs[0].path, "/2", "should be the GET /2 request");
-    }
-
-    /// Run `script` against a tap whose first request was consumed before it
-    /// was attached (the vhost relay), and return `(path, status)` per record.
-    async fn tap_records(
-        first: (&str, &str, u64),
-        later_requests: &[u8],
-        responses: &[u8],
-    ) -> Vec<(String, u16)> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (inner, mut visitor) = tokio::io::duplex(64 * 1024);
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut tap = HttpAccessTap::new(inner, None, tx, Arc::new(AtomicU64::new(0)));
-        let (method, path, body_len) = first;
-        tap.inject_pending_request(
-            method.into(),
-            path.into(),
-            "HTTP/1.1".into(),
-            None,
-            None,
-            body_len,
-        );
-        visitor.write_all(later_requests).await.unwrap();
-        let mut buf = vec![0u8; later_requests.len()];
-        tap.read_exact(&mut buf).await.unwrap();
-        tap.write_all(responses).await.unwrap();
-        let mut records = Vec::new();
-        while let Ok(rec) = rx.try_recv() {
-            records.push((rec.path.unwrap_or_default(), rec.status.unwrap_or(0)));
-        }
-        records
-    }
-
-    fn rec(path: &str, status: u16) -> (String, u16) {
-        (path.to_string(), status)
-    }
-
-    /// The first bytes the tap reads after a consumed head are BODY, not a
-    /// request line: they must not be mistaken for a non-HTTP stream.
-    #[tokio::test]
-    async fn tap_primed_upload_body_is_not_taken_for_raw_traffic() {
-        let records = tap_records(
-            ("POST", "/up", 5),
-            b"hello",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-        )
-        .await;
-        assert_eq!(records, [rec("/up", 200)]);
-    }
-
-    #[tokio::test]
-    async fn tap_interim_response_is_not_the_answer() {
-        let records = tap_records(
-            ("POST", "/up", 2),
-            b"ok",
-            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
-        )
-        .await;
-        assert_eq!(records, [rec("/up", 201)]);
-    }
-
-    /// `304`, `204` and answers to `HEAD` may declare a length and carry no
-    /// body; reading one there swallows the following responses.
-    #[tokio::test]
-    async fn tap_bodiless_responses_do_not_swallow_the_next_one() {
-        let records = tap_records(
-            ("GET", "/a", 0),
-            b"HEAD /b HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\n\r\n",
-            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n\
-              HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n\
-              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
-        )
-        .await;
-        assert_eq!(records, [rec("/a", 304), rec("/b", 200), rec("/c", 200)]);
     }
 }

@@ -184,7 +184,7 @@ async fn gate_stream<S: EdgeIo + 'static>(
     mut stream: S,
     auth: &BasicAuth,
 ) -> Result<Option<TunnelStream>> {
-    match basicauth::gate(&mut stream, auth).await? {
+    match basicauth::gate(&mut stream, auth, false).await? {
         Gate::Forward(prefix) => Ok(Some(TunnelStream::Buffered(Box::new(Prefixed::new(
             prefix, stream,
         ))))),

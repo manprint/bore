@@ -1,4 +1,4 @@
-# Bugfixing del 28/12/2026 — bore 1.6.0 e 1.6.1
+# Bugfixing del 28/12/2026 — bore 1.6.0, 1.6.1 e 1.6.2
 
 Esito di una revisione di sicurezza di bore 1.5.0, con attenzione al vhost: cosa è stato
 corretto, cosa cambia per chi aggiorna, cosa resta da fare.
@@ -26,6 +26,9 @@ La sigla `Sn` è quella usata nell'analisi.
 | S4 | `--max-conns` unico per tutto il server | **corretto in 1.6.1**, opt-in |
 | S6 | Header di **risposta** solo sulla prima risposta | **corretto in 1.6.1** (la richiesta resta solo la prima) |
 | S7 | Prenotazioni basate su un `client_id` dichiarato | **corretto in 1.6.1**, opt-in |
+| S14 | Un header iniettato sostituiva quello, magari più severo, dell'applicazione | **corretto in 1.6.2**, opt-in (`?Nome`) |
+| S3, S4, S5, S6, S7, S15 | Casi rimasti scoperti nelle correzioni qui sopra | **corretti in 1.6.2** |
+| —   | Certificato rinnovato ignorato dalla porta di controllo | **corretto in 1.6.2** |
 | S9, S10, S11, S12, S17 | | aperti |
 
 ## Correzioni
@@ -182,6 +185,84 @@ Misure in locale (16 core, 1.5.0 / 1.6.0 / 1.6.1 alternate, mediane di più giri
 - API della libreria: le funzioni di `holepunch` che chiamano un peer ricevono l'impronta
   attesa (`Option<CertPin>`).
 
+## 1.6.2
+
+La 1.6.1 è stata riverificata riproducendo ogni difetto. Le correzioni di S1, S2, S8, S13, S16 e
+`100 Continue` hanno tenuto; le altre avevano casi scoperti.
+
+### S7 — Una prenotazione con maiuscole perdeva la chiave
+`subdomain: MyApp` con `key:` si registrava come `myapp` senza chiave: due ricerche della stessa
+prenotazione usavano regole diverse. Ora la ricerca è una sola, senza distinzione di maiuscole.
+Inoltre un errore di sintassi in `vhost.yml` stampava nel log le righe vicine, chiave compresa:
+ora riporta solo riga e colonna.
+
+### S5 — Basic auth
+Restavano fuori i metodi con caratteri non ammessi (`GE(T`, `@`). Ora una prima riga che contiene
+`HTTP/` è HTTP qualunque sia la prima parola. Su `bore vhost`, che trasporta solo HTTP, senza
+credenziali non passa più **nulla**.
+
+### S3 e S4 — Posti di `--max-conns`
+- Chi chiedeva una pagina del server (admin, risorse web-transfer) senza mai leggerla usciva dal
+  limite delle connessioni non identificate e restava per sempre. Ora ne esce solo chi si
+  autentica, entra in una stanza o viene instradato, e le risposte del server scadono in 60 s.
+- Sulle porte vhost dedicate un posto di `--max-conns` si occupava all'arrivo: poche connessioni
+  mute bloccavano ogni tunnel, anche con `--max-conns-per-ip`. Ora si occupa dopo
+  l'instradamento (vhost, fast link) o l'autenticazione (`--ssh-port`), e anche quelle porte
+  scartano la connessione muta più vecchia. Al limite un vhost risponde `503`.
+
+### S6 — Header di richiesta iniettati
+Nella prima richiesta la copia del visitatore passava se scritta con `_` al posto di `-` o dopo un
+CR isolato dentro un'altra riga. Ora viene tolta in ogni grafia.
+
+### S15 — Access log
+Una richiesta poteva non comparire nel log pur essendo servita: più di 64 header, un header
+malformato, uno spazio iniziale. Con `--basic-auth` il log del provider restava vuoto. Le
+risposte senza `Content-Length` segnavano 0 byte. Ora ogni richiesta inoltrata ha la sua riga;
+una rimasta senza risposta ha stato `499`. I caratteri di controllo sono sempre codificati.
+
+### S14 — Header di default che non sostituiscono
+Un nome con `?` davanti (`"?Content-Security-Policy"`) viene aggiunto solo se l'applicazione non
+manda quell'header. Senza `?` il comportamento resta la sostituzione. `README.md` riporta un
+insieme pronto di header di sicurezza.
+
+### Regressione della 1.6.1: risposte con LF semplice
+Dalla seconda risposta di una connessione, una testa con righe terminate da solo `LF` restava
+bloccata. Il framing HTTP è ora in un modulo solo (`src/http_framing.rs`), usato da iniezione e
+log, e accetta entrambe le forme.
+
+### Certificato della porta di controllo
+`--cert-file` / `--key-file` si rileggono quando cambiano, senza riavvio, su porta di controllo,
+tunnel `--https` e SSH su TLS. Una coppia non valida lascia in uso il certificato precedente.
+
+### Altro
+- Le pagine del server (admin, 404) hanno `Content-Security-Policy`, `Referrer-Policy`,
+  `Permissions-Policy`, `nosniff` e `X-Frame-Options`.
+- Il gateway SSH propone solo i metodi configurati: senza file delle password non chiede più una
+  password che nessuno può indovinare.
+- `--no-default-features --features ssh-gateway` ora compila.
+
+### Cosa cambia aggiornando da 1.6.1
+- Protocollo invariato: client e server si aggiornano in qualsiasi ordine.
+- `--basic-auth` su `bore vhost` rifiuta anche il traffico non HTTP. Su un tunnel TCP pubblico
+  una riga di testo non terminata viene trattenuta fino a 3 s e poi chiusa.
+- L'access log ha righe in più (richieste malformate, `499`).
+- Sulle porte vhost dedicate l'eccesso di connessioni riceve `503` invece di una chiusura.
+
+### Prestazioni
+1.6.1 e 1.6.2 alternate tre volte in locale, HTTPS sulla porta unificata con access log e header:
+keep-alive 111k / 113k richieste/s (mediane) con circa il 6% di CPU in meno nel server; nuove
+connessioni TLS 6845 / 6637 al secondo, dentro la variazione tra un giro e l'altro; download da
+32 MiB invariati.
+
+### Verifiche
+- `cargo fmt`, `clippy -D warnings` su sei combinazioni di feature; 1635 test, 0 falliti.
+- Tutte le suite netns bloccanti della CI, più NAT/UDP, in locale: 0 falliti. Le due suite VPN
+  eseguite di seguito sulla stessa macchina si disturbavano (marker lasciato in `/run` da un
+  processo ucciso, inode di namespace riciclato): corretto negli script.
+- E2e web su Chromium, Firefox e WebKit.
+- Le prove di riproduzione, rosse su 1.6.1, sono verdi su 1.6.2.
+- **macOS non verificato**: per 1.6.0 e 1.6.1 i job in CI sono stati annullati.
+
 ## Cosa cambia aggiornando da 1.5.0
 
 - Il server porta il limite soft dei file descriptor a `--max-conns + 512` (era `+ 256`).
@@ -211,7 +292,7 @@ Misure in locale (16 core, 1.5.0 / 1.6.0 / 1.6.1 alternate, mediane di più giri
 
 | ID | Cosa | Direzione | Impegno |
 |----|------|-----------|---------|
-| S6/S9 | Header di richiesta e instradamento decisi per connessione, non per richiesta; varianti con `_` | parsing HTTP/1.1 per richiesta, oppure `Connection: close` sulle rotte con iniezione | grande |
+| S6/S9 | Header di richiesta e instradamento decisi per connessione, non per richiesta | parsing HTTP/1.1 per richiesta, oppure `Connection: close` sulle rotte con iniezione | grande |
 | S10 | Gestione degli `X-Forwarded-*` in ingresso | rimuoverli o riscriverli | medio |
 | S11 | Nessun avviso se il server parte senza `--secret` | `warn!` all'avvio | minimo |
 | S12 | Nessun avviso se il client usa `--to` senza `https://` | `warn!` all'avvio | minimo |

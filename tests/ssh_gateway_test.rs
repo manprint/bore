@@ -1224,6 +1224,78 @@ async fn t_ssh_pub1_fixed_port_forward_and_admin_entry() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// T-SSH-CAP1 — on `--ssh-port` a session takes a `--max-conns` slot when it has
+// authenticated: a silent peer takes none, an authenticated one is refused when
+// they are all taken.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ssh_cap1_only_authenticated_sessions_take_max_conns() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    skip_without_ssh_cli!();
+    wait_port(CONTROL_PORT, false).await;
+
+    let dir = tempfile::tempdir()?;
+    let auth_dir = dir.path().join("auth");
+    std::fs::create_dir_all(&auth_dir)?;
+    let client_priv = gen_keypair(dir.path(), "client").await?;
+    write_authorized_keys(&auth_dir, &client_priv, None)?;
+
+    let gw_port = free_port().await?;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_max_conns(2);
+    server.set_ssh_gateway(SshGatewayConfig {
+        port: Some(gw_port),
+        host_key_file: dir.path().join("host_key"),
+        authorized_keys_dir: Some(auth_dir),
+        passwords_file: None,
+        banner: None,
+        window_size: bore_cli::sshgw::SSH_DEFAULT_WINDOW_SIZE,
+        advertise_address: None,
+        advertise_port: None,
+    })?;
+    tokio::spawn(server.listen());
+    wait_port(gw_port, true).await;
+
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(TcpStream::connect(("127.0.0.1", gw_port)).await?);
+    }
+    time::sleep(Duration::from_millis(200)).await;
+
+    let service = spawn_echo_service().await?;
+    let forward = |port: u16| {
+        Command::new("ssh")
+            .args(ssh_args(gw_port, &client_priv, &[(port, service)], None))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let (first, second) = (free_port().await?, free_port().await?);
+    let _one = forward(first)?;
+    wait_port(first, true).await;
+    // One slot is the session's, the other this connection's (once the port
+    // probe above has given it back).
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    let held = loop {
+        let mut stream = TcpStream::connect(("127.0.0.1", first)).await?;
+        let mut buf = [0u8; 4];
+        if stream.write_all(b"cap1").await.is_ok() && stream.read_exact(&mut buf).await.is_ok() {
+            break stream;
+        }
+        anyhow::ensure!(time::Instant::now() < deadline, "the tunnel never served");
+        time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut two = forward(second)?;
+    let status = time::timeout(Duration::from_secs(20), two.wait()).await??;
+    assert!(!status.success(), "a third slot was found");
+    drop((held, silent));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // T-SSH-PUB2 — `-R 0:...`: parse the "Allocated port" ssh announces, roundtrip
 // against it.
 // ---------------------------------------------------------------------------

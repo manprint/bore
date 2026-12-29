@@ -1071,6 +1071,55 @@ async fn read_snapshot(
     Ok((revision, peers, offers))
 }
 
+/// A WebSocket that never proves it belongs to a room is still an unidentified
+/// connection, so it is dropped when room is needed; a member never is.
+#[tokio::test]
+async fn t_web_only_members_leave_the_preauth_gate() -> Result<()> {
+    use bore_cli::web_transfer::{MemberToken, OwnerLease, OwnerToken};
+    let port = support::free_port().await?;
+    let mut args = support::enabled_args();
+    args.base_url = Some(format!("http://127.0.0.1:{port}/"));
+    let config = bore_cli::web_transfer::resolve_server_config(&args, false, port)?
+        .expect("config resolves");
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(port);
+    server.set_max_pending_connections(1);
+    server.set_web_transfer(config)?;
+    let registry = server.web_transfer().expect("registry enabled");
+    tokio::spawn(server.listen());
+    support::wait_port(port, true).await;
+
+    let member = MemberToken::from_bytes([0x51u8; 32]);
+    let owner = OwnerToken::from_bytes([0x52u8; 32]);
+    let lease = OwnerLease::create(&registry, member.sha256_hash(), owner.sha256_hash(), false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let room = lease.id().to_string();
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://{host}");
+
+    let mut joined = support::WsPeer::connect(&host, &room, &origin).await?;
+    joined.hello(&member.to_string(), None).await?;
+    let (typ, _) = control_msg(
+        &joined
+            .next_text(Duration::from_secs(5))
+            .await?
+            .expect("welcome"),
+    );
+    assert_eq!(typ, "welcome");
+    let mut stranger = support::WsPeer::connect(&host, &room, &origin).await?;
+
+    // The gate has one place: the newcomer takes the stranger's.
+    let _newcomer = tokio::net::TcpStream::connect(&host).await?;
+    let dropped = stranger.close_code(Duration::from_secs(3)).await;
+    assert!(matches!(dropped, Ok(None)), "still connected: {dropped:?}");
+    let member_alive = joined.close_code(Duration::from_secs(1)).await;
+    assert!(
+        member_alive.is_err(),
+        "a member was dropped: {member_alive:?}"
+    );
+    Ok(())
+}
+
 /// T-WEB-PEERS: three real WebSocket clients authenticate, receive stable
 /// sorted snapshots and join/rename/leave events; a lagged receiver past 256
 /// events resynchronizes with a fresh snapshot; a stalled reader is removed

@@ -8,13 +8,16 @@
 //! gated. The gate is fail-closed: a connection that sends nothing (or only an
 //! undecidable fragment) within the timeout is dropped, not forwarded. Only bytes
 //! that positively are not HTTP (TLS records, binary, an SSH banner, ...) are
-//! forwarded unprotected (see [`gate`]). The same gate is used by the server for
-//! public tunnels and by a secret-tunnel provider for its own connections.
+//! forwarded unprotected, and only on a tunnel that may carry anything: a vhost
+//! is HTTP by definition, so there they are refused too (see [`gate`]). The same
+//! gate is used by the server for public tunnels and by a provider for its own
+//! secret and vhost connections.
 
 use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+use crate::http_framing::is_blank;
 use crate::shared::NETWORK_TIMEOUT;
 
 /// Cap on the request-head bytes read while checking authorization.
@@ -83,7 +86,9 @@ pub enum Gate {
 ///   already read (to be replayed downstream).
 /// - If they are an unauthorized HTTP request, writes `401` and returns `Reject`.
 /// - If they positively are not HTTP (see [`sniff`]), returns `Forward` with
-///   whatever was read — non-HTTP traffic is not gated.
+///   whatever was read — non-HTTP traffic is not gated. With `http_only` (a
+///   vhost, whose visitors were routed by their `Host`) they are answered `401`:
+///   whatever [`sniff`] makes of them, the backend is an HTTP server.
 /// - If the peer sends nothing, or only a fragment that cannot be classified,
 ///   within [`NETWORK_TIMEOUT`] (or hits EOF / [`MAX_HEAD`] undecided), returns
 ///   `Reject` **without** forwarding: forwarding an idle connection would let the
@@ -91,6 +96,7 @@ pub enum Gate {
 pub async fn gate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     auth: &BasicAuth,
+    http_only: bool,
 ) -> Result<Gate> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -124,14 +130,14 @@ pub async fn gate<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = timeout(NETWORK_TIMEOUT, read_head).await;
 
     match sniff(&buf) {
-        Sniff::NotHttp => Ok(Gate::Forward(buf)),
+        Sniff::NotHttp if !http_only => Ok(Gate::Forward(buf)),
         Sniff::NeedMore => {
             // Nothing, or a fragment we cannot classify: never forward.
             let _ = stream.shutdown().await;
             Ok(Gate::Reject)
         }
         Sniff::Http if auth.authorized(&buf) => Ok(Gate::Forward(buf)),
-        Sniff::Http => {
+        Sniff::Http | Sniff::NotHttp => {
             stream.write_all(UNAUTHORIZED.as_bytes()).await?;
             stream.flush().await?;
             // Close cleanly so a TLS peer sees a `close_notify`, not an unexpected EOF.
@@ -174,13 +180,6 @@ fn is_tchar(b: u8) -> bool {
         )
 }
 
-/// Bytes some server splits a request line on: the ASCII blanks, plus what
-/// Python's `str.split()` also treats as space in a latin-1 line (FS/GS/RS/US,
-/// NEL, NBSP).
-fn is_blank(b: u8) -> bool {
-    matches!(b, b'\t' | 0x0b | 0x0c | b' ' | 0x1c..=0x1f | 0x85 | 0xa0)
-}
-
 /// Decide from the shape of the request line whether `buf` is HTTP.
 ///
 /// Deliberately **not** a list of known methods: an allow-list of "HTTP" means
@@ -189,52 +188,47 @@ fn is_blank(b: u8) -> bool {
 /// authentication. Instead a request line is `token SP ...`, and the gate
 /// decides on credentials. What a lenient backend tolerates counts too: blanks
 /// or empty lines before the token (RFC 7230 §3.5), any [`is_blank`] byte or a
-/// lone CR as the separator. Misjudging towards HTTP costs a 401; the other way
-/// round is an authentication bypass.
+/// lone CR as the separator, and a method with characters no token may have
+/// (`GE(T`), which reaches a handler that ignores the method. Misjudging towards
+/// HTTP costs a 401; the other way round is an authentication bypass.
 ///
-/// Only bytes that cannot be a request line are `NotHttp`: a first byte outside
-/// `tchar` (TLS records start 0x16, binary frames), a token followed by the end
-/// of the line (`PING\r\n`) or by another byte, and an SSH banner.
+/// `NotHttp` is therefore only: a control byte in the first word (TLS records
+/// start 0x16, binary frames), a first word that ends the line (`PING\r\n`), and,
+/// when the first word is an SSH banner or not a token, a first line without
+/// `HTTP/` in it.
 fn sniff(buf: &[u8]) -> Sniff {
     let start = buf
         .iter()
         .position(|&b| !(is_blank(b) || matches!(b, b'\r' | b'\n')))
         .unwrap_or(buf.len());
     let rest = &buf[start..];
-    if rest.is_empty() {
-        return Sniff::NeedMore;
-    }
-    const SSH: &[u8] = b"SSH-";
-    if rest.starts_with(SSH) {
-        // `SSH-X` is also a valid method: the banner is told apart from a
-        // request line by the whole first line.
-        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
-            return Sniff::NeedMore;
-        };
-        let request_line = rest[..end]
-            .windows(5)
-            .any(|w| w.eq_ignore_ascii_case(b"HTTP/"));
-        return if request_line {
-            Sniff::Http
-        } else {
-            Sniff::NotHttp
-        };
-    }
-    if rest.len() < SSH.len() && SSH.starts_with(rest) {
-        return Sniff::NeedMore; // could still become an SSH banner
-    }
-    if !is_tchar(rest[0]) {
+    let word = rest
+        .iter()
+        .position(|&b| is_blank(b) || b.is_ascii_control());
+    // `SSH-X` is also a valid method: the banner is told apart from a request
+    // line by the whole first line, and so is a word that is not a token.
+    let token = rest[..word.unwrap_or(rest.len())]
+        .iter()
+        .all(|&b| is_tchar(b));
+    if word.is_some_and(|at| !is_blank(rest[at]) && !matches!(rest[at], b'\r' | b'\n')) {
         return Sniff::NotHttp;
     }
-    let Some(end) = rest.iter().position(|&b| !is_tchar(b)) else {
-        return Sniff::NeedMore; // still inside the method token
-    };
-    match (rest[end], rest.get(end + 1)) {
-        (b'\r', None) => Sniff::NeedMore,
-        (b'\r', Some(&next)) if next != b'\n' => Sniff::Http,
-        (b, _) if is_blank(b) => Sniff::Http,
-        _ => Sniff::NotHttp,
+    if token && !rest.starts_with(b"SSH-") {
+        return match word.map(|at| (rest[at], rest.get(at + 1))) {
+            None | Some((b'\r', None)) => Sniff::NeedMore,
+            Some((b'\r', Some(b'\n')) | (b'\n', _)) => Sniff::NotHttp,
+            Some(_) => Sniff::Http,
+        };
     }
+    match rest.iter().position(|&b| b == b'\n') {
+        None => Sniff::NeedMore,
+        Some(end) if names_http(&rest[..end]) => Sniff::Http,
+        Some(_) => Sniff::NotHttp,
+    }
+}
+
+fn names_http(line: &[u8]) -> bool {
+    line.windows(5).any(|w| w.eq_ignore_ascii_case(b"HTTP/"))
 }
 
 /// Whether `buf` holds the end of an HTTP head (CRLF CRLF, or the bare-LF form
@@ -341,7 +335,7 @@ mod tests {
         if close {
             client.shutdown().await.unwrap();
         }
-        let outcome = gate(&mut server, &auth()).await.unwrap();
+        let outcome = gate(&mut server, &auth(), false).await.unwrap();
         drop(server);
         let mut written = Vec::new();
         let _ = client.read_to_end(&mut written).await;
@@ -504,7 +498,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ssh_banner_split_across_reads_is_forwarded() {
         let (mut client, mut server) = duplex(4096);
-        let task = tokio::spawn(async move { gate(&mut server, &auth()).await.unwrap() });
+        let task = tokio::spawn(async move { gate(&mut server, &auth(), false).await.unwrap() });
         client.write_all(b"SS").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         client.write_all(b"H-2.0-OpenSSH_9.6\r\n").await.unwrap();
@@ -514,7 +508,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn request_line_split_across_reads_is_gated() {
         let (mut client, mut server) = duplex(4096);
-        let task = tokio::spawn(async move { gate(&mut server, &auth()).await.unwrap() });
+        let task = tokio::spawn(async move { gate(&mut server, &auth(), false).await.unwrap() });
         client.write_all(b"PROP").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         client
@@ -537,7 +531,7 @@ mod tests {
     /// framework handler that ignores the method takes any token.
     #[tokio::test(start_paused = true)]
     async fn lenient_request_lines_without_credentials_are_rejected() {
-        let lines: [&[u8]; 8] = [
+        let lines: [&[u8]; 14] = [
             b" GET /x HTTP/1.1",
             b"\tGET /x HTTP/1.1",
             b"\x1cGET /x HTTP/1.1",
@@ -546,6 +540,12 @@ mod tests {
             b"GET\x85/x HTTP/1.1",
             b"GET\r/x HTTP/1.1",
             b"SSH-X /x HTTP/1.1",
+            b"GE(T /x HTTP/1.1",
+            b"(GET /x HTTP/1.1",
+            b"@ /x HTTP/1.1",
+            b"/ /x HTTP/1.1",
+            b"\xc3GET /x HTTP/1.1",
+            b"G{T\t/x http/1.0",
         ];
         for line in lines {
             let mut request = line.to_vec();
@@ -556,6 +556,50 @@ mod tests {
                 "{:?} was forwarded ungated",
                 line.escape_ascii().to_string()
             );
+            assert!(out.starts_with(b"HTTP/1.1 401"));
+        }
+    }
+    /// Text protocols that are not HTTP still get through a TCP tunnel, and the
+    /// decision does not depend on how their first line is cut.
+    #[tokio::test(start_paused = true)]
+    async fn non_http_text_is_still_forwarded() {
+        for line in [
+            &b"{\"id\": 1, \"method\": \"mining.subscribe\"}\n"[..],
+            b"<stream:stream to='x'>\n",
+            b"SSH-2.0-OpenSSH_9.6\r\n",
+            b"PING\r\n",
+            b"*1\r\n$4\r\nPING\r\n",
+            b"\x16\x03\x01\x02\x00\x01http/1.1 ",
+            b"\xff\x00\x00\x00\x00\x00\x00\x00\x01\x7f",
+        ] {
+            let (g, out) = run_gate(line, false).await;
+            assert!(
+                matches!(&g, Gate::Forward(prefix) if prefix == line) && out.is_empty(),
+                "{:?} was not forwarded",
+                line.escape_ascii().to_string()
+            );
+            for cut in 1..line.len() {
+                assert_ne!(sniff(&line[..cut]), Sniff::Http, "cut at {cut}");
+            }
+        }
+    }
+
+    /// On a vhost nothing goes through without credentials, not even what does
+    /// not look like HTTP at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_vhost_refuses_what_is_not_http_too() {
+        for bytes in [
+            &b"G\x01T /x HTTP/1.1\r\n\r\n"[..],
+            b"PING\r\n",
+            b"\x16\x03\x01",
+        ] {
+            let (mut client, mut server) = duplex(64 * 1024);
+            client.write_all(bytes).await.unwrap();
+            let outcome = gate(&mut server, &auth(), true).await.unwrap();
+            assert!(is_reject(&outcome));
+            drop(server);
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
             assert!(out.starts_with(b"HTTP/1.1 401"));
         }
     }

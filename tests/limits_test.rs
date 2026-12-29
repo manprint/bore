@@ -236,3 +236,31 @@ async fn one_address_is_capped_across_public_tunnels() -> Result<()> {
     let second = public_tunnel(CTRL).await?;
     assert_one_at_a_time(first, Some(second)).await
 }
+
+/// A visitor that connects and says nothing takes no `--max-conns` slot: a
+/// handful of silent sockets on the vhost port used to refuse every tunnel, and
+/// a per-address cap could not help because it applies to routed requests.
+#[tokio::test]
+async fn silent_visitors_do_not_take_max_conns() -> Result<()> {
+    const CTRL: u16 = 18354;
+    const HTTP: u16 = 18355;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_max_conns(2);
+    vhost_server(CTRL, HTTP, server).await?;
+
+    let mut silent = Vec::new();
+    for _ in 0..8 {
+        silent.push(TcpStream::connect(("127.0.0.1", HTTP)).await?);
+    }
+    time::sleep(Duration::from_millis(200)).await;
+    let (_one, a) = visit(HTTP, "one").await?;
+    let (_two, b) = visit(HTTP, "two").await?;
+    assert!(a.contains("200") && b.contains("200"), "{a} / {b}");
+    // Routed requests do count, and the refusal is an answer.
+    let (_refused, c) = visit(HTTP, "one").await?;
+    assert!(
+        c.contains("503"),
+        "third connection with --max-conns 2: {c}"
+    );
+    Ok(())
+}

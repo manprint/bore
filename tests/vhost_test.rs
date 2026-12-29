@@ -5229,13 +5229,13 @@ async fn register_with_key(
 }
 
 /// `client_id` is whatever the client says. A reservation with a `key` needs
-/// proof of the key, on top of it.
+/// proof of the key, on top of it, however the file spells the label.
 #[tokio::test]
 async fn vhost_keyed_reservation_requires_the_key() -> Result<()> {
     const CTRL: u16 = 18351;
     const HTTP: u16 = 18352;
     let mut cfg = bore_cli::vhost::parse_config(
-        "base_domain: bore.local\nmode: http\nreservations:\n  - client_id: alice\n    subdomain: app\n    key: the-reservation-key-of-alice\n",
+        "base_domain: bore.local\nmode: http\nreservations:\n  - client_id: alice\n    subdomain: App\n    key: the-reservation-key-of-alice\n",
     )?;
     cfg.http_port = HTTP;
     wait_port(CTRL, false).await;
@@ -5265,6 +5265,66 @@ async fn vhost_keyed_reservation_requires_the_key() -> Result<()> {
     let free = register_with_key(CTRL, "free", "anyone", None).await?;
     drop((owner, free));
     Ok(())
+}
+
+/// The gate that checks the credentials consumes the request head: the
+/// provider's own access log must still show that request.
+#[tokio::test]
+async fn vhost_provider_log_records_authenticated_requests() -> Result<()> {
+    const CTRL: u16 = 18356;
+    const HTTP: u16 = 18357;
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(http_config("bore.local", HTTP))?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+    wait_port(HTTP, true).await;
+
+    let logs = tempfile::tempdir()?;
+    let backend = spawn_capturing_stub(Arc::new(Mutex::new(None)), "OK").await;
+    let client = Client::new_vhost_provider(
+        "127.0.0.1",
+        backend,
+        &format!("localhost:{CTRL}"),
+        "authlog",
+        "client1",
+        None,
+        false,
+        1,
+        ProviderMeta {
+            basic_auth: Some("u:p".to_string()),
+            ..Default::default()
+        },
+        Some(Arc::new(AccessLogger::new(AccessLogConfig {
+            dir: logs.path().to_path_buf(),
+            max_files: 4,
+            max_file_size_bytes: 1 << 20,
+        }))),
+    )
+    .await?;
+    tokio::spawn(client.listen());
+    time::sleep(Duration::from_millis(200)).await;
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor
+        .write_all(
+            b"GET /secret HTTP/1.1\r\nHost: authlog.bore.local\r\nAuthorization: Basic dTpw\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let response = read_to_close(&mut visitor).await?;
+    assert!(String::from_utf8_lossy(&response).contains("200"));
+
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(logs.path().join("authlog.log")).unwrap_or_default();
+        if log.contains("\"GET /secret HTTP/1.1\" 200 ") {
+            return Ok(());
+        }
+        assert!(time::Instant::now() < deadline, "not logged: {log:?}");
+        time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A provider holding the server's own hostname would receive its admin

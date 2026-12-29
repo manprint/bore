@@ -14,11 +14,9 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-/// Largest head held for rewriting; a larger one passes through.
-const MAX_HEAD: usize = 64 * 1024;
-
-/// Largest chunk-size or trailer line.
-const MAX_LINE: usize = 8 * 1024;
+use crate::http_framing::{
+    framing, request_line, status, Framer, Framing, RequestFramer, State, MAX_HEAD, MAX_WAITING,
+};
 
 /// What a request method changes about its response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,207 +29,28 @@ enum Method {
 /// Methods of the requests still waiting for their response, oldest first.
 type Methods = Arc<Mutex<VecDeque<Method>>>;
 
-/// How the bytes after a head are delimited.
-#[derive(Debug, PartialEq, Eq)]
-enum Framing {
-    /// Neither `Content-Length` nor `Transfer-Encoding`.
-    Undeclared,
-    Length(u64),
-    Chunked,
-    /// Contradictory or unreadable.
-    Unclear,
-}
-
-fn framing(head: &[u8]) -> Framing {
-    let mut length = None;
-    let mut encoding = None;
-    let mut start = 0;
-    let lines = memchr::memchr_iter(b'\n', head).map(|end| {
-        let line = &head[start..end];
-        start = end + 1;
-        line
-    });
-    for line in lines.skip(1) {
-        let Some(colon) = memchr::memchr(b':', line) else {
-            continue;
-        };
-        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
-        if name.eq_ignore_ascii_case(b"content-length") {
-            let parsed = std::str::from_utf8(value)
-                .ok()
-                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|v| v.parse::<u64>().ok());
-            match parsed {
-                Some(n) if length.is_none_or(|previous| previous == n) => length = Some(n),
-                _ => return Framing::Unclear,
-            }
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            // The last coding of the last field is the one that frames.
-            encoding = Some(
-                value
-                    .rsplit(|&b| b == b',')
-                    .next()
-                    .is_some_and(|last| last.trim_ascii().eq_ignore_ascii_case(b"chunked")),
-            );
-        }
-    }
-    match (encoding, length) {
-        (Some(true), None) => Framing::Chunked,
-        (Some(_), _) => Framing::Unclear,
-        (None, Some(n)) => Framing::Length(n),
-        (None, None) => Framing::Undeclared,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    /// Expecting the next head.
-    Head,
-    /// Bytes left of a `Content-Length` body.
-    Body(u64),
-    ChunkSize,
-    /// Bytes left of a chunk, its closing CRLF included.
-    ChunkData(u64),
-    Trailer,
-    /// Nothing more is interpreted.
-    Opaque,
-}
-
-/// The message framing of one direction.
-struct Framer {
-    state: State,
-    head: Vec<u8>,
-    line: Vec<u8>,
-}
-
-impl Framer {
-    fn new() -> Self {
-        Framer {
-            state: State::Head,
-            head: Vec::new(),
-            line: Vec::new(),
-        }
-    }
-
-    /// Move `input`, up to and including its next line feed, into the head.
-    /// `true` when that completes the head.
-    fn take_line(&mut self, input: &mut &[u8]) -> bool {
-        let end = memchr::memchr(b'\n', input).map_or(input.len(), |at| at + 1);
-        let (line, rest) = input.split_at(end);
-        self.head.extend_from_slice(line);
-        *input = rest;
-        self.head.ends_with(b"\r\n\r\n")
-    }
-
-    /// How many bytes at the start of `input` belong to the current body. Stops
-    /// at the next head, or where the framing is lost.
-    fn skip(&mut self, input: &[u8]) -> usize {
-        let mut at = 0;
-        while at < input.len() {
-            match self.state {
-                State::Head | State::Opaque => break,
-                State::Body(left) | State::ChunkData(left) => {
-                    let take = left.min((input.len() - at) as u64);
-                    at += take as usize;
-                    let left = left - take;
-                    self.state = match self.state {
-                        State::Body(_) if left == 0 => State::Head,
-                        State::Body(_) => State::Body(left),
-                        _ if left == 0 => State::ChunkSize,
-                        _ => State::ChunkData(left),
-                    };
-                }
-                State::ChunkSize | State::Trailer => {
-                    let byte = input[at];
-                    at += 1;
-                    self.line.push(byte);
-                    if byte == b'\n' {
-                        self.end_line();
-                    } else if self.line.len() > MAX_LINE {
-                        self.state = State::Opaque;
-                    }
-                }
-            }
-        }
-        at
-    }
-
-    fn end_line(&mut self) {
-        let line = self.line.trim_ascii();
-        self.state = if self.state == State::Trailer {
-            if line.is_empty() {
-                State::Head
-            } else {
-                State::Trailer
-            }
-        } else {
-            let digits = line
-                .split(|&b| b == b';')
-                .next()
-                .unwrap_or(&[])
-                .trim_ascii();
-            let size = std::str::from_utf8(digits)
-                .ok()
-                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
-                .and_then(|d| u64::from_str_radix(d, 16).ok());
-            match size {
-                Some(0) => State::Trailer,
-                Some(n) => n.checked_add(2).map_or(State::Opaque, State::ChunkData),
-                None => State::Opaque,
-            }
-        };
-        self.line.clear();
-    }
-}
-
 /// Follows the request direction, which it never changes, to learn which
 /// responses answer a `HEAD` or a `CONNECT`.
 pub(crate) struct RequestTracker {
-    framer: Framer,
+    framer: RequestFramer,
     methods: Methods,
 }
 
 impl RequestTracker {
     /// Record the requests in the next bytes sent towards the origin. Call it
     /// before forwarding them, so no response can overtake its request.
-    pub(crate) fn observe(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            match self.framer.state {
-                State::Opaque => return,
-                State::Head => {
-                    // Empty lines before a request line are ignored.
-                    if self.framer.head.is_empty() && matches!(input[0], b'\r' | b'\n') {
-                        input = &input[1..];
-                        continue;
-                    }
-                    if self.framer.take_line(&mut input) {
-                        self.end_head();
-                    } else if self.framer.head.len() >= MAX_HEAD {
-                        self.framer.state = State::Opaque;
-                    }
-                }
-                _ => {
-                    let used = self.framer.skip(input);
-                    input = &input[used..];
-                }
+    pub(crate) fn observe(&mut self, input: &[u8]) {
+        let methods = &self.methods;
+        self.framer.observe(input, |head| {
+            let mut methods = methods.lock().unwrap();
+            if methods.len() < MAX_WAITING {
+                methods.push_back(match request_line(head).map(|line| line.method) {
+                    Some(b"HEAD") => Method::Head,
+                    Some(b"CONNECT") => Method::Connect,
+                    _ => Method::Other,
+                });
             }
-        }
-    }
-
-    fn end_head(&mut self) {
-        let head = std::mem::take(&mut self.framer.head);
-        let method = match head.split(|b| b.is_ascii_whitespace()).next() {
-            Some(b"HEAD") => Method::Head,
-            Some(b"CONNECT") => Method::Connect,
-            _ => Method::Other,
-        };
-        self.methods.lock().unwrap().push_back(method);
-        self.framer.state = match framing(&head) {
-            Framing::Undeclared | Framing::Length(0) => State::Head,
-            Framing::Length(n) => State::Body(n),
-            Framing::Chunked => State::ChunkSize,
-            Framing::Unclear => State::Opaque,
-        };
+        });
     }
 }
 
@@ -247,7 +66,7 @@ pub(crate) fn injection(inject: &[(String, String)]) -> (RequestTracker, Respons
     let methods = Methods::default();
     (
         RequestTracker {
-            framer: Framer::new(),
+            framer: RequestFramer::new(),
             methods: Arc::clone(&methods),
         },
         ResponseInjector {
@@ -332,13 +151,7 @@ impl ResponseInjector<'_> {
 
     fn end_head(&mut self) -> Vec<u8> {
         let head = std::mem::take(&mut self.framer.head);
-        // `HTTP/1.1 200 ...`
-        let status = head
-            .split(|&b| b == b' ')
-            .nth(1)
-            .and_then(|code| std::str::from_utf8(code.get(..3)?).ok())
-            .and_then(|code| code.parse::<u16>().ok());
-        let Some(status) = status else {
+        let Some(status) = status(&head) else {
             self.framer.state = State::Opaque;
             return head;
         };
@@ -362,7 +175,7 @@ impl ResponseInjector<'_> {
                 Framing::Undeclared | Framing::Unclear => State::Opaque,
             }
         };
-        crate::vhost::rewrite_head(&head, self.inject)
+        crate::vhost::rewrite_response_head(&head, self.inject)
     }
 }
 
@@ -432,6 +245,29 @@ mod tests {
              HTTP/1.1 200 OK\r\nContent-Length: 9\r\nX-T: 1\r\n\r\n\
              HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\nX-T: 1\r\n\r\n",
         );
+    }
+
+    /// Some origins (CGI scripts, small devices) end header lines with a bare
+    /// LF: such a head is a head, and must neither stall nor lose the headers.
+    #[test]
+    fn a_bare_lf_head_is_rewritten_and_never_held() {
+        check(
+            &[GET_REQUEST, GET_REQUEST].concat(),
+            "HTTP/1.1 200 OK\nContent-Length: 2\n\nokHTTP/1.1 200 OK\r\nContent-Length: 2\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\nok\
+             HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: 1\r\n\r\nok",
+        );
+    }
+
+    /// Nobody pops the queue once the responses are opaque.
+    #[test]
+    fn the_queue_of_waiting_requests_is_bounded() {
+        let inject = inject();
+        let (mut tracker, _injector) = injection(&inject);
+        for _ in 0..2 * MAX_WAITING {
+            tracker.observe(GET_REQUEST);
+        }
+        assert_eq!(tracker.methods.lock().unwrap().len(), MAX_WAITING);
     }
 
     /// Framing that cannot be trusted: the first head is still rewritten, the

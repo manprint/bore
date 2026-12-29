@@ -2131,7 +2131,7 @@ impl Client {
         // the request head off the substream; on success that head is replayed to
         // the local service, on failure a 401 was already returned to the visitor.
         let prefix = if let Some(auth) = &self.basic_auth {
-            match basicauth::gate(&mut stream, auth).await? {
+            match basicauth::gate(&mut stream, auth, self.vhost_subdomain.is_some()).await? {
                 Gate::Forward(prefix) => prefix,
                 Gate::Reject => return Ok(()),
             }
@@ -2181,6 +2181,8 @@ impl Client {
                 tx,
                 Arc::clone(&self.access_logger_dropped),
             );
+            // The head the authentication gate consumed is part of the stream.
+            tap.observe_consumed(&prefix);
             if let Some(scope) = &self.scope {
                 tokio::select! {
                     result = tokio::io::copy_bidirectional_with_sizes(&mut local_conn, &mut tap, buf, buf) => { result?; }

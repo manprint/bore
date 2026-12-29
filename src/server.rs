@@ -25,7 +25,7 @@ use crate::admin_http::{self, ServerStatus};
 use crate::auth::Authenticator;
 use crate::edge;
 use crate::holepunch;
-use crate::limits::ConnLimits;
+use crate::limits::{Admission, ConnLimits};
 use crate::mux;
 use crate::pool::{self, Carrier, CarrierPool, PendingCarriers, TokenGuard};
 use crate::preauth;
@@ -505,6 +505,9 @@ pub struct Server {
     /// Path to the control TLS certificate file (retained for cert inspection).
     tls_cert_path: Option<PathBuf>,
 
+    /// The files behind `tls`, when it was given as files.
+    tls_source: Option<Arc<crate::transport::ReloadingCert>>,
+
     /// Public domain advertised for this server (informational).
     bind_domain: Option<String>,
 
@@ -748,6 +751,7 @@ impl Server {
             control_port: CONTROL_PORT,
             tls: None,
             tls_cert_path: None,
+            tls_source: None,
             bind_domain: None,
             secret: secret.map(str::to_string),
             auth: secret.map(Authenticator::new),
@@ -1011,6 +1015,16 @@ impl Server {
     /// ([`Server::set_tls`]): [`Server::listen`] fails otherwise.
     pub fn set_require_tls(&mut self, require_tls: bool) {
         self.require_tls = require_tls;
+    }
+
+    /// Serve TLS on the control port with the certificate and key in these files,
+    /// which are followed: a renewed pair is served without a restart.
+    pub fn set_tls_files(&mut self, cert_file: PathBuf, key_file: PathBuf) -> Result<()> {
+        let source = crate::transport::ReloadingCert::load(cert_file.clone(), key_file)?;
+        self.set_tls(source.acceptor()?);
+        self.set_tls_cert_path(Some(cert_file));
+        self.tls_source = Some(source);
+        Ok(())
     }
 
     /// Set the path to the control TLS certificate file.
@@ -1642,6 +1656,9 @@ impl Server {
             )
         });
         self.pre_auth.set_capacity(capacity);
+        if let Some(source) = self.tls_source.clone() {
+            tokio::spawn(source.watch(Duration::from_secs(2)));
+        }
         let this = Arc::new(self);
         let listener = bind_startup_listener("control", this.bind_addr, this.control_port).await?;
         info!(
@@ -1719,25 +1736,15 @@ impl Server {
                         match http_listener.accept().await {
                             Ok((stream, addr)) => {
                                 tune_tcp(&stream);
-                                let permit = match Arc::clone(&this2.conn_permits)
-                                    .try_acquire_owned()
-                                {
-                                    Ok(p) => p,
-                                    Err(_) => {
-                                        this2
-                                            .conn_rejections
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        debug!("vhost HTTP connection dropped: max-conns reached");
-                                        continue;
-                                    }
-                                };
                                 let this3 = Arc::clone(&this2);
                                 let grx = Arc::clone(&this3.total_rx_bytes);
                                 let gtx = Arc::clone(&this3.total_tx_bytes);
                                 let access_logger = this3.access_logger.clone();
                                 let access_logger_dropped =
                                     Arc::clone(&this3.access_logger_dropped);
-                                tokio::spawn(async move {
+                                let gate = Arc::clone(&this3.pre_auth);
+                                let rejections = Arc::clone(&this3.conn_rejections);
+                                let connection = async move {
                                     if let Err(e) = vhost::handle_http(
                                         stream,
                                         addr,
@@ -1751,11 +1758,16 @@ impl Server {
                                             dropped: access_logger_dropped,
                                         },
                                         this3.fast_link.clone(),
-                                        Some(permit),
+                                        this3.admission(),
                                     )
                                     .await
                                     {
                                         trace!(%e, "vhost http connection closed");
+                                    }
+                                };
+                                tokio::spawn(async move {
+                                    if gate.run(connection).await {
+                                        note_eviction(&rejections);
                                     }
                                 });
                             }
@@ -1779,25 +1791,15 @@ impl Server {
                         match https_listener.accept().await {
                             Ok((stream, addr)) => {
                                 tune_tcp(&stream);
-                                let permit = match Arc::clone(&this2.conn_permits)
-                                    .try_acquire_owned()
-                                {
-                                    Ok(p) => p,
-                                    Err(_) => {
-                                        this2
-                                            .conn_rejections
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        debug!("vhost HTTPS connection dropped: max-conns reached");
-                                        continue;
-                                    }
-                                };
                                 let this3 = Arc::clone(&this2);
                                 let grx = Arc::clone(&this3.total_rx_bytes);
                                 let gtx = Arc::clone(&this3.total_tx_bytes);
                                 let access_logger = this3.access_logger.clone();
                                 let access_logger_dropped =
                                     Arc::clone(&this3.access_logger_dropped);
-                                tokio::spawn(async move {
+                                let gate = Arc::clone(&this3.pre_auth);
+                                let rejections = Arc::clone(&this3.conn_rejections);
+                                let connection = async move {
                                     if let Err(e) = vhost::handle_https(
                                         stream,
                                         addr,
@@ -1811,11 +1813,16 @@ impl Server {
                                             dropped: access_logger_dropped,
                                         },
                                         this3.fast_link.clone(),
-                                        Some(permit),
+                                        this3.admission(),
                                     )
                                     .await
                                     {
                                         trace!(%e, "vhost https connection closed");
+                                    }
+                                };
+                                tokio::spawn(async move {
+                                    if gate.run(connection).await {
+                                        note_eviction(&rejections);
                                     }
                                 });
                             }
@@ -2194,25 +2201,15 @@ impl Server {
                         match ssh_listener.accept().await {
                             Ok((stream, addr)) => {
                                 tune_tcp(&stream);
-                                let permit = match Arc::clone(&this2.conn_permits)
-                                    .try_acquire_owned()
-                                {
-                                    Ok(p) => p,
-                                    Err(_) => {
-                                        this2
-                                            .conn_rejections
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        debug!("ssh gateway connection dropped: max-conns reached");
-                                        continue;
-                                    }
-                                };
                                 let gateway = Arc::clone(&gateway);
                                 let gate = Arc::clone(&this2.pre_auth);
                                 let rejections = Arc::clone(&this2.conn_rejections);
+                                let admission = this2.admission();
                                 tokio::spawn(async move {
-                                    let _permit = permit;
                                     let connection = async move {
-                                        let result = gateway.serve_connection(stream, addr).await;
+                                        let result = gateway
+                                            .serve_connection(stream, addr, Some(admission))
+                                            .await;
                                         log_ssh_gateway_outcome(result, addr);
                                     };
                                     if gate.run(connection).await {
@@ -2247,7 +2244,7 @@ impl Server {
                 if let Some(gateway) = this.ssh_gateway.clone() {
                     match sshgw::demux_pre_tls(stream).await {
                         sshgw::PreTlsRoute::Ssh(ssh_stream) => {
-                            let result = gateway.serve_connection(ssh_stream, addr).await;
+                            let result = gateway.serve_connection(ssh_stream, addr, None).await;
                             log_ssh_gateway_outcome(result, addr);
                             return;
                         }
@@ -2264,43 +2261,45 @@ impl Server {
                                 // ALPN; a stock `openssl s_client` ProxyCommand
                                 // (SSH-over-TLS, D4) offers none and keeps the
                                 // silence-peek path.
-                                Some(acceptor) => match bounded_tls_handshake(
-                                    sshgw::accept_tls_with_alpn(
+                                Some(acceptor) => {
+                                    match bounded_tls_handshake(sshgw::accept_tls_with_alpn(
                                         Arc::clone(acceptor.config()),
                                         prefixed,
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok((tls, sshgw::AlpnRoute::Ssh)) => {
-                                        let result = gateway.serve_connection(tls, addr).await;
-                                        log_ssh_gateway_outcome(result, addr);
-                                        return;
-                                    }
-                                    Ok((tls, sshgw::AlpnRoute::NotSsh)) => {
-                                        this.route_connection_known_http(tls, addr).await
-                                    }
-                                    Ok((tls, sshgw::AlpnRoute::Unknown)) => {
-                                        match sshgw::demux_post_tls(tls).await {
-                                            // SSH-over-TLS (D4): a `ProxyCommand`
-                                            // tunneling ssh through this TLS
-                                            // connection.
-                                            sshgw::PostTlsRoute::Ssh(ssh_tls) => {
-                                                let result =
-                                                    gateway.serve_connection(ssh_tls, addr).await;
-                                                log_ssh_gateway_outcome(result, addr);
-                                                return;
-                                            }
-                                            sshgw::PostTlsRoute::NotSsh(tls2) => {
-                                                this.route_connection(tls2, addr).await
+                                    ))
+                                    .await
+                                    {
+                                        Ok((tls, sshgw::AlpnRoute::Ssh)) => {
+                                            let result =
+                                                gateway.serve_connection(tls, addr, None).await;
+                                            log_ssh_gateway_outcome(result, addr);
+                                            return;
+                                        }
+                                        Ok((tls, sshgw::AlpnRoute::NotSsh)) => {
+                                            this.route_connection_known_http(tls, addr).await
+                                        }
+                                        Ok((tls, sshgw::AlpnRoute::Unknown)) => {
+                                            match sshgw::demux_post_tls(tls).await {
+                                                // SSH-over-TLS (D4): a `ProxyCommand`
+                                                // tunneling ssh through this TLS
+                                                // connection.
+                                                sshgw::PostTlsRoute::Ssh(ssh_tls) => {
+                                                    let result = gateway
+                                                        .serve_connection(ssh_tls, addr, None)
+                                                        .await;
+                                                    log_ssh_gateway_outcome(result, addr);
+                                                    return;
+                                                }
+                                                sshgw::PostTlsRoute::NotSsh(tls2) => {
+                                                    this.route_connection(tls2, addr).await
+                                                }
                                             }
                                         }
+                                        Err(err) => {
+                                            log_tls_handshake_failure(&err);
+                                            return;
+                                        }
                                     }
-                                    Err(err) => {
-                                        log_tls_handshake_failure(&err);
-                                        return;
-                                    }
-                                },
+                                }
                                 // No TLS configured on this port, yet the
                                 // first byte still looked like a
                                 // ClientHello: per the plan, do not invent
@@ -2405,6 +2404,13 @@ impl Server {
             tokio::io::copy(&mut stream, &mut tokio::io::sink()),
         )
         .await;
+    }
+
+    fn admission(&self) -> Admission {
+        Admission::new(
+            Arc::clone(&self.conn_permits),
+            Arc::clone(&self.conn_rejections),
+        )
     }
 
     async fn create_listener(&self, port: u16) -> Result<TcpListener, &'static str> {
@@ -2539,9 +2545,8 @@ impl Server {
                 Ok(Ok(head)) => head,
                 _ => return Ok(()),
             };
-            // A WebSocket room member lives on this connection from here on;
-            // the web-transfer surface has its own capacity limits.
-            preauth::identified();
+            // Not identified yet: `try_serve` says so once the peer joins a room
+            // or a relay, which have their own capacity limits.
             let control_hsts = if self.tls.is_some() {
                 self.control_hsts.as_deref()
             } else {
@@ -2577,25 +2582,19 @@ impl Server {
                     _ => return Ok(()),
                 },
             };
-            // From here the connection is bounded by `--max-conns` (vhost, fast
-            // link) or answered and closed (admin, 404).
-            preauth::identified();
+            // Still a pending connection: `admit` below ends that for a routed
+            // request. An answer the server writes itself (admin, 404) does not:
+            // a peer that never reads it must stay among those that can be
+            // dropped.
             // Fast link transfer (D17) on the unified port: only when enabled,
             // on the head already read, metered against `--max-conns` like the
             // vhost relay below. The permit travels with the stream, so a
             // downloader handed to its uploader's task keeps holding it.
             if let Some(fast) = &self.fast_link {
                 if vhost::extract_host_from_head(&head).is_some_and(|h| fast.matches_host(h)) {
-                    let permit = match Arc::clone(&self.conn_permits).try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            self.conn_rejections
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            debug!(
-                                "fast link connection on control port dropped: max-conns reached"
-                            );
-                            return vhost::send_service_unavailable(stream).await;
-                        }
+                    let Some(permit) = self.admission().admit() else {
+                        debug!("fast link connection on control port refused: max-conns reached");
+                        return vhost::send_service_unavailable(stream).await;
                     };
                     fast.serve(stream, head, Some(peer), S::TLS, Some(permit))
                         .await;
@@ -2612,16 +2611,10 @@ impl Server {
                     // to bypass the semaphore entirely, so the default single-port
                     // topology had no effective connection bound). The permit is held
                     // for the lifetime of the relay and released when it finishes.
-                    let permit = match Arc::clone(&self.conn_permits).try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            self.conn_rejections
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            debug!(%sub, "vhost connection on control port dropped: max-conns reached");
-                            return vhost::send_service_unavailable(stream).await;
-                        }
+                    let Some(_permit) = self.admission().admit() else {
+                        debug!(%sub, "vhost connection on control port refused: max-conns reached");
+                        return vhost::send_service_unavailable(stream).await;
                     };
-                    let _permit = permit;
                     // The real caller, as on the dedicated listeners: it is
                     // what the access log and the address forwarded to the
                     // provider record.

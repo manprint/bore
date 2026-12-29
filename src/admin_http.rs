@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use crate::admin::{AdminRegistry, EntryView};
 use crate::basicauth::constant_time_eq;
-use crate::shared::NETWORK_TIMEOUT;
+use crate::shared::{NETWORK_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
 
 // Include the auto-generated admin assets table from build.rs.
 // Generated code is pub static ADMIN_ASSETS.
@@ -307,7 +307,7 @@ fn authorized(head: &[u8], token: &str) -> bool {
     false
 }
 
-/// Write a complete HTTP/1.1 response with CSP header and close the connection.
+/// Write a complete HTTP/1.1 response with a page's CSP and close the connection.
 async fn respond_with_csp<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u16,
@@ -332,20 +332,28 @@ async fn respond_with_csp<S: AsyncWrite + Unpin>(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Content-Security-Policy: {csp}\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n\
          {hsts}\
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
-    // Shut the stream down cleanly so a TLS peer gets a `close_notify` (and a
-    // plain peer a prompt FIN) instead of an "unexpected EOF".
-    let _ = stream.shutdown().await;
-    Ok(())
+    let write = async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await?;
+        // Shut the stream down cleanly so a TLS peer gets a `close_notify` (and a
+        // plain peer a prompt FIN) instead of an "unexpected EOF".
+        let _ = stream.shutdown().await;
+        Ok(())
+    };
+    // A peer that asks and never reads would hold the connection for ever.
+    timeout(RESPONSE_WRITE_TIMEOUT, write).await?
 }
 
-/// Write a complete HTTP/1.1 response and close the connection.
+/// Write a complete HTTP/1.1 response that loads nothing and close the connection.
 async fn respond<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u16,
@@ -353,32 +361,8 @@ async fn respond<S: AsyncWrite + Unpin>(
     body: &[u8],
     control_hsts: Option<&str>,
 ) -> Result<()> {
-    let reason = match code {
-        200 => "OK",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "OK",
-    };
-    let hsts = control_hsts
-        .map(|value| format!("Strict-Transport-Security: {value}\r\n"))
-        .unwrap_or_default();
-    let header = format!(
-        "HTTP/1.1 {code} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         {hsts}\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
-    // Shut the stream down cleanly so a TLS peer gets a `close_notify` (and a
-    // plain peer a prompt FIN) instead of an "unexpected EOF".
-    let _ = stream.shutdown().await;
-    Ok(())
+    const CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+    respond_with_csp(stream, code, content_type, body, control_hsts, CSP).await
 }
 
 #[cfg(test)]
@@ -412,5 +396,37 @@ mod tests {
             token
         ));
         assert!(!authorized(b"GET /x HTTP/1.1\r\n\r\n", token));
+    }
+
+    /// A peer that asks for a page and never reads it must not hold the
+    /// connection for ever; one that reads gets every security header.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_nobody_reads_is_abandoned() {
+        let (mut server, client) = tokio::io::duplex(64);
+        let started = tokio::time::Instant::now();
+        let result = respond(&mut server, 200, "text/plain", &[b'x'; 4096], None).await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), RESPONSE_WRITE_TIMEOUT);
+        drop(client);
+
+        let (mut server, mut client) = tokio::io::duplex(8192);
+        respond(&mut server, 200, "text/plain", b"body", None)
+            .await
+            .unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).await.unwrap();
+        for header in [
+            "Content-Security-Policy",
+            "Referrer-Policy",
+            "X-Content-Type-Options",
+            "X-Frame-Options",
+            "Permissions-Policy",
+        ] {
+            assert!(
+                text.contains(&format!("\r\n{header}: ")),
+                "{header}: {text}"
+            );
+        }
+        assert!(text.ends_with("\r\n\r\nbody"));
     }
 }

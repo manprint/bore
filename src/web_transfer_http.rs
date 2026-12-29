@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::prefixed::Prefixed;
+use crate::shared::RESPONSE_WRITE_TIMEOUT;
 use crate::web_transfer::{
     authenticate_hello, build_resync, generate_peer_id, peer_session_expired, HelloAuth,
     MemberToken, PeerSession, RoomId, TransferId, WebTransferBaseUrl, WebTransferRegistry,
@@ -443,13 +444,17 @@ async fn write_web_response<S: AsyncWrite + Unpin>(
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let head = response_head(code, content_type, body.len(), control_hsts);
-    stream.write_all(head.as_bytes()).await?;
-    if !head_only {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    let write = async {
+        stream.write_all(head.as_bytes()).await?;
+        if !head_only {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    };
+    // A peer that asks and never reads would hold the connection for ever.
+    timeout(RESPONSE_WRITE_TIMEOUT, write).await?
 }
 
 fn shell_bytes() -> (&'static [u8], &'static str) {
@@ -967,6 +972,8 @@ pub async fn serve_control_websocket<S: AsyncRead + AsyncWrite + Unpin>(
         close_ws(&mut ws, WS_CLOSE_AUTH).await;
         return;
     };
+    // A member of the room, bounded by the peer limits from here on.
+    crate::preauth::identified();
     // Initial messages bypass the queue straight to the socket: the queue has
     // no drainer until the loop below starts, so parking on it here could
     // never complete.
@@ -1178,6 +1185,8 @@ pub async fn serve_relay_websocket<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         Ok(join) => join,
         Err(_) => return,
     };
+    // It holds a relay slot from here on.
+    crate::preauth::identified();
     match join {
         RelayJoin::Park {
             leg,

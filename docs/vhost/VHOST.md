@@ -62,10 +62,12 @@ https_port: 443
 #   X-Real-IP: ""
 
 # Default response headers injected on every routed response (every response of
-# a keep-alive connection). Use this for browser-visible security headers.
+# a keep-alive connection). Use this for browser-visible security headers. A header
+# here replaces the application's; with a leading `?` it is added only if missing.
 # default_response_headers:
 #   Strict-Transport-Security: max-age=31536000; includeSubDomains
-#   X-Frame-Options: SAMEORIGIN
+#   "?X-Frame-Options": SAMEORIGIN
+#   "?Content-Security-Policy": "object-src 'self'; base-uri 'self'; frame-ancestors 'self'"
 
 # Static subdomain reservations. An unlisted subdomain is accepted if free.
 # If a subdomain is listed, only the matching client_id may register it.
@@ -104,6 +106,9 @@ Headers are merged at registration time:
 2. Per-reservation `headers` override `default_headers` (same key → reservation wins).
 3. `default_response_headers` from the config root apply to every routed response head.
 4. Per-reservation `response_headers` override `default_response_headers`.
+   In any of the four maps a name with a leading `?` is a default: it is added only when the
+   message carries no header of that name. Without it, the configured header replaces the
+   message's own. `X-A` and `?X-A` are the same header for the merge.
 5. If no request or response headers are configured for a route, the connection is **pure-spliced**
    (`copy_bidirectional`) with zero overhead — multi-GB file transfers work at full speed.
 
@@ -115,7 +120,8 @@ chunked, the bodiless `HEAD`/`204`/`304`) and the request methods going the othe
 Bodies are not copied or re-framed. Interim `1xx` responses pass through; after a `101` or
 a successful `CONNECT` the connection is opaque. When the framing cannot be told for
 certain (contradictory `Content-Length`/`Transfer-Encoding`, a head over 64 KiB), the rest of
-the connection is spliced untouched, without the headers.
+the connection is spliced untouched, without the headers. A head whose lines end with a bare LF
+(CGI scripts, small devices) is rewritten with CRLF.
 
 ### Request headers: first request only
 
@@ -124,7 +130,8 @@ connection; later keep-alive requests are spliced raw, so an injected request he
 **not** a security control. A route with request headers to inject answers `431` to a first
 request head larger than 16 KiB: it could only be forwarded unrewritten, with the visitor's
 own headers in place of the configured ones. Routes without request headers splice it
-through.
+through. In the rewritten head every spelling of an injected header is dropped (letter case,
+`_` for `-`, as CGI and WSGI read them) and a CR inside a line becomes a space.
 
 ---
 
@@ -233,7 +240,9 @@ mtime change is detected:
 - **Cert/key changed:** a new `TlsAcceptor` is built and atomically swapped. New
   connections see the new certificate; in-flight TLS streams are unaffected. This fires
   both when the file *contents* change (mtime) **and** when the config repoints
-  `cert_file`/`key_file` to a different path.
+  `cert_file`/`key_file` to a different path. The control port follows its own
+  `--cert-file`/`--key-file` in the same way, so a vhost served on it (unified port, or 443
+  redirected to it) gets a renewed certificate without a restart too.
 
 **Restart required for `mode` and ports.** The frontend listener set (which of
 HTTP/HTTPS is bound, and on which ports) is fixed when the server starts. Changing

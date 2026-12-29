@@ -30,9 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
-#[cfg(feature = "udp")]
-use tracing::debug;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::admin::{ActiveGuard, AdminRegistry, NewEntry, Registration, Role, Transport};
 use crate::basicauth::BasicAuth;
@@ -392,9 +390,9 @@ pub struct SshGateway {
     /// traffic too.
     total_rx_bytes: Arc<AtomicU64>,
     total_tx_bytes: Arc<AtomicU64>,
-    /// Global bounded-connection rejection counter shared with `Server`.
     /// Per-tunnel and per-address connection caps.
     limits: Arc<crate::limits::ConnLimits>,
+    /// Global bounded-connection rejection counter shared with `Server`.
     conn_rejections: Arc<AtomicU64>,
     /// Server's TLS acceptor, if `--cert-file`/`--key-file` are configured —
     /// a clone of the `Server`'s own, snapshotted at `set_ssh_gateway` time
@@ -568,6 +566,9 @@ impl SshGateway {
         );
         Arc::new(russh::server::Config {
             keys: vec![self.host_key.clone()],
+            // Offer only what can succeed: the default list invites password
+            // guesses at a gateway that has no passwords.
+            methods: self.auth_methods(),
             inactivity_timeout: Some(SSH_PREAUTH_GRACE),
             keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
             keepalive_max: SSH_KEEPALIVE_MAX_MISSES,
@@ -608,6 +609,17 @@ impl SshGateway {
         })
     }
 
+    fn auth_methods(&self) -> russh::MethodSet {
+        let mut methods = russh::MethodSet::empty();
+        if self.keys.is_some() {
+            methods.push(russh::MethodKind::PublicKey);
+        }
+        if self.passwords.is_some() {
+            methods.push(russh::MethodKind::Password);
+        }
+        methods
+    }
+
     /// A fresh per-connection [`Handler`] bound to this gateway. `peer` is
     /// the client's remote address (from the accepted `TcpStream`), used to
     /// populate `admin::Entry::peer` for every forward this connection ever
@@ -620,19 +632,25 @@ impl SshGateway {
             jump_principal: None,
             state: Arc::new(ConnState::default()),
             pre_auth: crate::preauth::current(),
+            admission: None,
+            session_permit: None,
         }
     }
 
     /// Accept-to-completion for one SSH gateway connection: builds the
     /// `Handler` and drives the russh session (whose own keepalive/reaper
     /// timers are configured by `russh_config`, see its doc for I-3).
+    /// With an `admission`, the session takes a `--max-conns` slot once it has
+    /// authenticated.
     pub async fn serve_connection<S: mux::Transport>(
         self: &Arc<Self>,
         stream: S,
         addr: SocketAddr,
+        admission: Option<crate::limits::Admission>,
     ) -> Result<(), russh::Error> {
         let config = self.russh_config();
-        let handler = self.handler(addr);
+        let mut handler = self.handler(addr);
+        handler.admission = admission;
         // Eviction watch (I-SSH10): this is the only strong `ConnState`
         // reference outside the handler itself, and it lives exactly as long
         // as the session future below — no I-SSH3-style cycle.
@@ -926,6 +944,10 @@ pub struct GatewayHandler {
     state: Arc<ConnState>,
     /// This connection's pre-authentication slot, released on success.
     pre_auth: Option<Arc<crate::preauth::Ticket>>,
+    /// Set on the dedicated `--ssh-port` listener.
+    admission: Option<crate::limits::Admission>,
+    /// The slot of an authenticated session, held as long as the session.
+    session_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Aborts the russh session task when dropped, so that abandoning
@@ -2066,6 +2088,13 @@ impl Handler for GatewayHandler {
     /// `channel_open_direct_tcpip` repeat the (idempotent) call so the column
     /// does not depend on russh invoking this hook.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(admission) = &self.admission {
+            self.session_permit = admission.admit();
+            if self.session_permit.is_none() {
+                debug!("ssh gateway session refused: max-conns reached");
+                return Err(russh::Error::Disconnect);
+            }
+        }
         // Authenticated: no longer a candidate for pre-auth eviction.
         if let Some(ticket) = &self.pre_auth {
             ticket.identified();

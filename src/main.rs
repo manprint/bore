@@ -2991,9 +2991,7 @@ async fn dispatch(command: Command) -> Result<()> {
 
             match (cert_file, key_file) {
                 (Some(cert), Some(key)) => {
-                    let acceptor = bore_cli::transport::load_server_tls(&cert, &key)?;
-                    server.set_tls(acceptor);
-                    server.set_tls_cert_path(Some(std::path::PathBuf::from(cert.clone())));
+                    server.set_tls_files(cert.into(), key.into())?;
                 }
                 (None, None) => {}
                 _ => {

@@ -118,10 +118,15 @@ pub(crate) fn reservation_key<'a>(
     cfg: &'a VhostConfig,
     subdomain: &str,
 ) -> Option<&'a ReservationKey> {
+    reservation(cfg, subdomain).and_then(|r| r.key.as_ref())
+}
+
+/// The reservation of `subdomain`. Labels are case-insensitive, like the host
+/// names they become: every decision about a label MUST go through here.
+fn reservation<'a>(cfg: &'a VhostConfig, subdomain: &str) -> Option<&'a Reservation> {
     cfg.reservations
         .iter()
-        .find(|r| r.subdomain == subdomain)
-        .and_then(|r| r.key.as_ref())
+        .find(|r| r.subdomain.eq_ignore_ascii_case(subdomain))
 }
 
 /// A provider registering the server's own hostname (`--bind-domain`) would
@@ -235,7 +240,10 @@ impl VhostOverrides {
 
 /// Parse a `vhost.yml` string into a [`VhostConfig`].
 pub fn parse_config(yaml: &str) -> Result<VhostConfig> {
-    let cfg: VhostConfig = serde_saphyr::from_str(yaml)?;
+    // No source snippet in the error: it is logged, and the lines around the
+    // mistake can hold a reservation key.
+    let options = serde_saphyr::options! { with_snippet: false };
+    let cfg: VhostConfig = serde_saphyr::from_str_with_options(yaml, options)?;
     for reservation in &cfg.reservations {
         match reservation.key.as_ref().map(|k| k.expose().len()) {
             Some(0) => anyhow::bail!(
@@ -331,12 +339,7 @@ pub enum RouteDecision {
 
 /// Decide whether `(subdomain, client_id)` may register, and compute inject headers.
 pub fn resolve_route(cfg: &VhostConfig, subdomain: &str, client_id: &str) -> RouteDecision {
-    let reservation = cfg
-        .reservations
-        .iter()
-        .find(|r| r.subdomain.to_lowercase() == subdomain.to_lowercase());
-
-    match reservation {
+    match reservation(cfg, subdomain) {
         Some(res) if res.client_id != client_id => RouteDecision::Reject {
             reason: format!("subdomain '{subdomain}' is reserved for a different client"),
         },
@@ -361,7 +364,8 @@ pub fn resolve_route(cfg: &VhostConfig, subdomain: &str, client_id: &str) -> Rou
     }
 }
 
-/// Merge default headers with per-subdomain headers; per-subdomain wins on conflict.
+/// Merge default headers with per-subdomain headers; per-subdomain wins on conflict,
+/// also between a header (`X-A`) and its default-only form (`?X-A`).
 pub fn merge_headers(
     defaults: &BTreeMap<String, String>,
     per_sub: &BTreeMap<String, String>,
@@ -371,6 +375,8 @@ pub fn merge_headers(
         merged.insert(k.clone(), v.clone());
     }
     for (k, v) in per_sub {
+        let name = |k: &str| k.trim_start_matches(ONLY_IF_MISSING).to_ascii_lowercase();
+        merged.retain(|other, _| name(other) != name(k));
         merged.insert(k.clone(), v.clone());
     }
     merged.into_iter().collect()
@@ -1752,7 +1758,7 @@ pub async fn relay_vhost(
                 tx,
                 log_ctx.dropped.clone(),
             );
-            inject_consumed_head(&mut tap, &head);
+            tap.observe_consumed(&head);
             Box::new(tap)
         }
         None => Box::new(counted),
@@ -1774,36 +1780,6 @@ pub async fn relay_vhost(
     }
 
     relay_response_injected(public, provider, &entry.response_headers, &head).await
-}
-
-/// Hand the tap the request head that was consumed before it was attached, so
-/// it can be paired with the response (I-WL2) and its body skipped.
-fn inject_consumed_head<S: AsyncRead + AsyncWrite + Unpin>(
-    tap: &mut crate::weblog::HttpAccessTap<S>,
-    head: &[u8],
-) {
-    // The buffer may carry body bytes past the head, not necessarily UTF-8.
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    if !matches!(req.parse(head), Ok(httparse::Status::Complete(_))) {
-        return;
-    }
-    let method = req.method.unwrap_or("").to_string();
-    let path = req.path.unwrap_or("").to_string();
-    let version = match req.version {
-        Some(0) => "HTTP/1.0".to_string(),
-        Some(1) => "HTTP/1.1".to_string(),
-        _ => "HTTP/?".to_string(),
-    };
-    let header = |name: &str| {
-        req.headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-            .and_then(|h| String::from_utf8(h.value.to_vec()).ok())
-    };
-    let (referer, user_agent) = (header("referer"), header("user-agent"));
-    let body_len = crate::weblog::body_length(req.headers);
-    tap.inject_pending_request(method, path, version, referer, user_agent, body_len);
 }
 
 /// Splice a connection whose responses get `inject` headers. `sent` is what was
@@ -1912,54 +1888,97 @@ where
 pub fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
     // Locate the end of the header block. Everything after it is body bytes that
     // must be forwarded as-is; without a complete terminator, do not rewrite.
-    let Some(sep) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return head.to_vec();
-    };
-    let headers_region = &head[..sep];
-    let rest = &head[sep + 4..];
+    match head.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(sep) => rewrite_lines(&head[..sep], &head[sep + 4..], inject),
+        None => head.to_vec(),
+    }
+}
 
-    let mut out = Vec::with_capacity(head.len() + 256);
+/// [`rewrite_head`] for exactly one complete response head, whose lines may end
+/// with a bare LF.
+pub(crate) fn rewrite_response_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
+    let end = head.iter().rposition(|b| !matches!(b, b'\r' | b'\n'));
+    rewrite_lines(&head[..end.map_or(0, |at| at + 1)], &[], inject)
+}
+
+/// Marks a configured header as a default: added only when the message does not
+/// carry one of that name. Never valid in a header name.
+const ONLY_IF_MISSING: char = '?';
+
+/// Whether a header the visitor sent stands for the configured `name`. CGI and
+/// WSGI backends read `X_Real_User` and `X-Real-User` as the same variable.
+fn overrides(name: &str, sent: &[u8]) -> bool {
+    let dash = |b: u8| {
+        if b == b'_' {
+            b'-'
+        } else {
+            b.to_ascii_lowercase()
+        }
+    };
+    name.len() == sent.len() && name.bytes().map(dash).eq(sent.iter().map(|&b| dash(b)))
+}
+
+fn rewrite_lines(region: &[u8], rest: &[u8], inject: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(region.len() + rest.len() + 256);
+    // A CR inside a line ends it for some backends, which would then see a
+    // header this function did not. RFC 9112 §2.2: replace it with a space.
+    let push_line = |out: &mut Vec<u8>, line: &[u8]| {
+        let start = out.len();
+        out.extend_from_slice(line);
+        if memchr::memchr(b'\r', line).is_some() {
+            for byte in &mut out[start..] {
+                if *byte == b'\r' {
+                    *byte = b' ';
+                }
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+    };
     // Split on LF and strip a trailing CR, so each piece is one header (or the
     // request line) with its line ending removed.
     let mut start = 0;
-    let mut lines = memchr::memchr_iter(b'\n', headers_region)
-        .chain(std::iter::once(headers_region.len()))
+    let mut lines = memchr::memchr_iter(b'\n', region)
+        .chain(std::iter::once(region.len()))
         .map(|end| {
-            let line = &headers_region[start..end];
+            let line = &region[start..end];
             start = end + 1;
             trim_cr(line)
         });
 
     // Keep the request line intact.
     if let Some(request_line) = lines.next() {
-        out.extend_from_slice(request_line);
-        out.extend_from_slice(b"\r\n");
+        push_line(&mut out, request_line);
     }
 
-    // Keep existing headers that are NOT overridden (case-insensitive name match).
+    // Keep existing headers that are NOT overridden, and leave out the defaults
+    // that the message already carries.
+    let mut wanted = vec![true; inject.len()];
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let should_drop = match memchr::memchr(b':', line) {
-            Some(colon) => {
-                let name = trim_ascii(&line[..colon]);
-                inject
-                    .iter()
-                    .any(|(k, _)| k.as_bytes().eq_ignore_ascii_case(name))
+        let mut keep = true;
+        if let Some(colon) = memchr::memchr(b':', line) {
+            let name = trim_ascii(&line[..colon]);
+            for ((configured, _), wanted) in inject.iter().zip(&mut wanted) {
+                match configured.strip_prefix(ONLY_IF_MISSING) {
+                    Some(default) if default.as_bytes().eq_ignore_ascii_case(name) => {
+                        *wanted = false
+                    }
+                    Some(_) => {}
+                    None => keep &= !overrides(configured, name),
+                }
             }
-            None => false,
-        };
-        if !should_drop {
-            out.extend_from_slice(line);
-            out.extend_from_slice(b"\r\n");
+        }
+        if keep {
+            push_line(&mut out, line);
         }
     }
 
     // Append the injected headers, then close the header block and replay any
     // already-read body bytes verbatim.
-    for (name, value) in inject {
-        out.extend_from_slice(name.as_bytes());
+    for ((name, value), _) in inject.iter().zip(wanted).filter(|(_, wanted)| *wanted) {
+        out.extend_from_slice(name.trim_start_matches(ONLY_IF_MISSING).as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -2024,13 +2043,9 @@ pub async fn handle_http(
     gtx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     log_ctx: LogContext,
     fast_link: Option<Arc<crate::fast_link::FastLink>>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: crate::limits::Admission,
 ) -> Result<()> {
     use tokio::time::timeout;
-
-    // Held for the whole connection, exactly as the caller's `let _permit`
-    // used to; the fast link path hands it on with the stream instead.
-    let permit = permit;
 
     let head = timeout(NETWORK_TIMEOUT, edge::read_request_head(&mut stream))
         .await
@@ -2041,7 +2056,11 @@ pub async fn handle_http(
     // Plain HTTP: `serve` answers 308/403 itself (D9, HTTPS only).
     if let (Some(fast), Some(h)) = (fast_link.as_ref(), host) {
         if fast.matches_host(h) {
-            fast.serve(stream, head, Some(addr), false, permit).await;
+            let Some(permit) = admission.admit() else {
+                return send_service_unavailable(stream).await;
+            };
+            fast.serve(stream, head, Some(addr), false, Some(permit))
+                .await;
             return Ok(());
         }
     }
@@ -2084,6 +2103,10 @@ pub async fn handle_http(
         return Ok(());
     }
 
+    let Some(_permit) = admission.admit() else {
+        debug!(%sub, "vhost 503: max-conns reached");
+        return send_service_unavailable(stream).await;
+    };
     relay_vhost(
         stream,
         addr,
@@ -2115,12 +2138,9 @@ pub async fn handle_https(
     gtx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     log_ctx: LogContext,
     fast_link: Option<Arc<crate::fast_link::FastLink>>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: crate::limits::Admission,
 ) -> Result<()> {
     use tokio::time::timeout;
-
-    // Held for the whole connection (see `handle_http`).
-    let permit = permit;
 
     let acceptor = vhost_tls.read().unwrap().clone();
     let acceptor = match acceptor {
@@ -2131,9 +2151,8 @@ pub async fn handle_https(
         }
     };
 
-    // Bounded like the public edge (`edge.rs`): this task holds a `--max-conns`
-    // permit, so a peer that opens the connection and never finishes the
-    // handshake would otherwise pin a slot and a descriptor forever.
+    // Bounded like the public edge (`edge.rs`): a peer that opens the connection
+    // and never finishes the handshake would otherwise pin a descriptor forever.
     let mut tls_stream = timeout(
         crate::shared::TLS_HANDSHAKE_TIMEOUT,
         acceptor.accept(stream),
@@ -2150,7 +2169,11 @@ pub async fn handle_https(
     // Fast link transfer (D17): only when enabled, on the head already read.
     if let (Some(fast), Some(h)) = (fast_link.as_ref(), host) {
         if fast.matches_host(h) {
-            fast.serve(tls_stream, head, Some(addr), true, permit).await;
+            let Some(permit) = admission.admit() else {
+                return send_service_unavailable(tls_stream).await;
+            };
+            fast.serve(tls_stream, head, Some(addr), true, Some(permit))
+                .await;
             return Ok(());
         }
     }
@@ -2173,6 +2196,10 @@ pub async fn handle_https(
         return send_bad_gateway(tls_stream).await;
     };
 
+    let Some(_permit) = admission.admit() else {
+        debug!(%sub, "vhost 503: max-conns reached");
+        return send_service_unavailable(tls_stream).await;
+    };
     relay_vhost(
         tls_stream,
         addr,
@@ -2253,8 +2280,8 @@ async fn send_bad_gateway<S: AsyncWrite + Unpin>(mut stream: S) -> Result<()> {
 }
 
 /// Send a minimal 503 Service Unavailable response and close. Used when the
-/// `--max-conns` bound is hit on the unified control-port vhost path, so the
-/// client gets a clean signal instead of a silent reset.
+/// `--max-conns` bound is hit, so the client gets a clean signal instead of a
+/// silent reset.
 pub(crate) async fn send_service_unavailable<S: AsyncWrite + Unpin>(mut stream: S) -> Result<()> {
     let _ = stream
         .write_all(
@@ -2439,6 +2466,24 @@ mod tests {
             "base_domain: a.b\nreservations:\n  - client_id: c\n    subdomain: s\n    key: \"\"\n";
         let error = parse_config(yaml).unwrap_err();
         assert!(error.to_string().contains("empty key"), "{error}");
+    }
+
+    /// Whoever the label is reserved for and whether it needs a key are the same
+    /// question, so they must agree on the spelling of the label.
+    #[test]
+    fn a_keyed_reservation_is_found_in_any_letter_case() {
+        let cfg = parse_config(
+            "base_domain: a.b\nreservations:\n  - client_id: c\n    subdomain: MyApp\n    key: a-long-enough-test-key\n",
+        )
+        .unwrap();
+        for label in ["myapp", "MyApp", "MYAPP"] {
+            assert!(reservation_key(&cfg, label).is_some(), "{label}");
+            assert!(matches!(
+                resolve_route(&cfg, label, "someone-else"),
+                RouteDecision::Reject { .. }
+            ));
+        }
+        assert!(reservation_key(&cfg, "other").is_none());
     }
 
     #[test]
@@ -2773,6 +2818,82 @@ reservations:
         let full = proxy_buffer_size();
         assert_eq!(seen[0], SPLICE_START_SIZE.min(full));
         assert_eq!(seen[1], full.min(payload.len() - seen[0]));
+    }
+
+    /// Every spelling some backend reads as the injected header is dropped, or
+    /// the visitor's own value would win.
+    #[test]
+    fn rewrite_head_drops_every_spelling_of_an_injected_header() {
+        for sent in [
+            "x-real-user: root",
+            "X_Real_User: root",
+            "X-Real-User : root",
+            " X-Real-User: root",
+        ] {
+            let head = format!("GET / HTTP/1.1\r\nHost: x\r\n{sent}\r\n\r\n");
+            assert_eq!(
+                String::from_utf8(rewrite_head(
+                    head.as_bytes(),
+                    &inject(&[("X-Real-User", "me")])
+                ))
+                .unwrap(),
+                "GET / HTTP/1.1\r\nHost: x\r\nX-Real-User: me\r\n\r\n",
+                "{sent:?}"
+            );
+        }
+        // A lone CR ends the line for some parsers: it must not reach them.
+        let head = b"GET / HTTP/1.1\r\nA: b\rX-Real-User: root\r\n\r\n";
+        assert_eq!(
+            rewrite_head(head, &inject(&[("X-Real-User", "me")])),
+            b"GET / HTTP/1.1\r\nA: b X-Real-User: root\r\nX-Real-User: me\r\n\r\n"
+        );
+    }
+
+    /// `?Name` fills a gap; it never replaces what the application chose.
+    #[test]
+    fn a_default_header_is_added_only_when_missing() {
+        let csp = inject(&[
+            ("?Content-Security-Policy", "object-src 'none'"),
+            ("X-T", "1"),
+        ]);
+        assert_eq!(
+            rewrite_response_head(b"HTTP/1.1 200 OK\r\nX-T: 0\r\n\r\n", &csp),
+            b"HTTP/1.1 200 OK\r\nContent-Security-Policy: object-src 'none'\r\nX-T: 1\r\n\r\n"
+        );
+        let own = b"HTTP/1.1 200 OK\r\ncontent-security-policy: default-src 'none'\r\n\r\n";
+        assert_eq!(
+            rewrite_response_head(own, &csp),
+            b"HTTP/1.1 200 OK\r\ncontent-security-policy: default-src 'none'\r\nX-T: 1\r\n\r\n"
+        );
+    }
+
+    /// One reservation may turn a default into an override, or back.
+    #[test]
+    fn a_default_and_an_override_of_one_header_are_merged() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            inject(pairs).into_iter().collect()
+        };
+        assert_eq!(
+            merge_headers(&map(&[("?X-A", "1"), ("X-B", "1")]), &map(&[("x-a", "2")])),
+            inject(&[("X-B", "1"), ("x-a", "2")])
+        );
+        assert_eq!(
+            merge_headers(&map(&[("X-A", "1")]), &map(&[("?X-A", "2")])),
+            inject(&[("?X-A", "2")])
+        );
+    }
+
+    /// The error is logged on every failed reload, and the lines around the
+    /// mistake can hold a key.
+    #[test]
+    fn a_config_error_does_not_quote_the_file() {
+        let error = parse_config(
+            "base_domain: a.b\nreservations:\n  - client_id: [x]\n    subdomain: s\n    key: top-secret-key-0123\n",
+        )
+        .unwrap_err();
+        let text = format!("{error:?} {error:#}");
+        assert!(!text.contains("top-secret"), "{text}");
+        assert!(text.contains("line 3"), "{text}");
     }
 
     #[test]

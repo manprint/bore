@@ -52,6 +52,8 @@ pub struct HubShared {
     /// (plan 005, D6d): each spoke loop watches it and closes, so a spoke is
     /// never left paired with a hub that no longer exists.
     pub cancel: CancellationToken,
+    /// The hub listener's QUIC certificate fingerprint, for spokes to pin.
+    pub quic_cert: Option<String>,
 }
 
 /// Hub address/peer tracking (protected by std::sync::Mutex, no awaits inside).
@@ -623,6 +625,7 @@ pub async fn serve_vpn_listener(
     nat_udp_preferred_port: u16,
     transport: Option<crate::liveness::TransportReaper>,
     client_version: Option<String>,
+    quic_cert: Option<String>,
 ) -> Result<()> {
     // Plan 005, D6: a listener that declared a heartbeat is heartbeated while
     // it waits, may beat back, and is reaped on transport silence. `None` is
@@ -710,6 +713,7 @@ pub async fn serve_vpn_listener(
             event_tx,
             max_clients: effective_max_clients,
             cancel: CancellationToken::new(),
+            quic_cert: quic_cert.clone(),
         };
         _hub_teardown = Some(hub_shared.cancel.clone().drop_guard());
         hub_opt = Some(hub_shared);
@@ -904,6 +908,7 @@ pub async fn serve_vpn_listener(
                         } => {
                             if control
                                 .send(ServerMessage::UdpPunch {
+                                    peer_cert: None,
                                     nonce: offer.nonce,
                                     peer: offer.peer_candidates,
                                     peer_selected_stun: offer.peer_selected_stun,
@@ -1051,6 +1056,7 @@ pub async fn serve_vpn_listener(
                 profile: None,
                 offer: Default::default(),
                 nonce: pair_msg.nonce,
+                quic_cert: quic_cert.clone(),
                 to_provider: to_provider_tx,
             },
         );
@@ -1084,6 +1090,7 @@ pub async fn serve_vpn_listener(
                     // the connector-side broker (Fase 3 VPN adoption).
                     info!(%id, "forwarding vpn udp punch to listener");
                     if control.send(ServerMessage::UdpPunch {
+                                    peer_cert: None,
                         nonce: offer.nonce,
                         peer: offer.peer_candidates,
                         peer_selected_stun: offer.peer_selected_stun,
@@ -1463,6 +1470,7 @@ pub async fn serve_vpn_connector(
                             // Punch the spoke with hub's candidates.
                             if control
                                 .send(ServerMessage::UdpPunch {
+                                    peer_cert: hub.quic_cert.clone(),
                                     nonce: peer_slot.nonce,
                                     peer: cands.clone(),
                                     peer_selected_stun: stun,
@@ -1848,6 +1856,7 @@ pub async fn serve_vpn_connector(
                         e.v2.clone(),
                         e.profile,
                         e.offer.clone(),
+                        e.quic_cert.clone(),
                     )
                 });
                 match provider {
@@ -1859,6 +1868,7 @@ pub async fn serve_vpn_connector(
                         mut listener_v2,
                         listener_profile,
                         listener_offer,
+                        listener_cert,
                     )) if !cands.is_empty() => {
                         // Both offers known (Fase 3 VPN adoption): attach each
                         // side's adaptive plan when both reported a profile.
@@ -1890,6 +1900,7 @@ pub async fn serve_vpn_connector(
                         // Punch the connector with the listener's candidates...
                         control
                             .send(ServerMessage::UdpPunch {
+                                peer_cert: listener_cert,
                                 nonce,
                                 peer: cands,
                                 peer_selected_stun: stun,
@@ -2097,6 +2108,7 @@ mod tests {
             profile: None,
             offer: Default::default(),
             nonce,
+            quic_cert: None,
             to_provider: tx,
         }
     }

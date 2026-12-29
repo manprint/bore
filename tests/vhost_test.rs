@@ -387,6 +387,7 @@ async fn vhost_reservation_enforced_accepted() -> Result<()> {
     let _guard = SERIAL_GUARD.lock().await;
     let mut cfg = reg_cfg_no_reservations();
     cfg.reservations = vec![Reservation {
+        key: None,
         client_id: "clientA".to_string(),
         subdomain: "reserved".to_string(),
         headers: BTreeMap::new(),
@@ -421,6 +422,7 @@ async fn vhost_reservation_enforced_rejected() -> Result<()> {
     let _guard = SERIAL_GUARD.lock().await;
     let mut cfg = reg_cfg_no_reservations();
     cfg.reservations = vec![Reservation {
+        key: None,
         client_id: "clientA".to_string(),
         subdomain: "reserved2".to_string(),
         headers: BTreeMap::new(),
@@ -722,6 +724,7 @@ async fn vhost_header_injection() -> Result<()> {
         default_headers,
         default_response_headers,
         reservations: vec![Reservation {
+            key: None,
             client_id: "inject-client".to_string(),
             subdomain: "inject".to_string(),
             headers: sub_headers,
@@ -4421,6 +4424,7 @@ async fn vhost_access_log_key_ignores_the_host_header_spelling() -> Result<()> {
         // `loginj` takes the response-header-injection relay, which logs from
         // its own site; `logapp` takes the plain splice.
         reservations: vec![Reservation {
+            key: None,
             client_id: "client1".to_string(),
             subdomain: "loginj".to_string(),
             headers: BTreeMap::new(),
@@ -4546,6 +4550,7 @@ async fn vhost_unified_port_logs_the_real_caller() -> Result<()> {
     let mut cfg = http_config("bore.local", HTTP);
     // `whoinj` takes the response-header-injection relay, `who` the plain one.
     cfg.reservations = vec![Reservation {
+        key: None,
         client_id: "client1".to_string(),
         subdomain: "whoinj".to_string(),
         headers: BTreeMap::new(),
@@ -4666,6 +4671,7 @@ async fn vhost_access_log_records_every_request_of_a_connection() -> Result<()> 
     let logs = tempfile::tempdir()?;
     let mut cfg = http_config("bore.local", HTTP);
     cfg.reservations = vec![Reservation {
+        key: None,
         client_id: "client1".to_string(),
         subdomain: "allinj".to_string(),
         headers: BTreeMap::new(),
@@ -4845,6 +4851,7 @@ async fn start_injecting_vhost(
     cfg.reservations = routes
         .iter()
         .map(|(label, request, response)| Reservation {
+            key: None,
             client_id: "client1".to_string(),
             subdomain: label.to_string(),
             headers: owned(request),
@@ -5039,5 +5046,247 @@ async fn vhost_injected_headers_skip_the_interim_response() -> Result<()> {
             "{path}: missing on the 200: {reply}"
         );
     }
+    Ok(())
+}
+
+// ─── Response headers reach EVERY response (ports 18339-18344) ────────────────
+
+/// A keep-alive backend answering by request path, with its own `X-T` header
+/// so an override is visible. `/upgrade` switches protocols and then echoes.
+async fn framing_backend() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match stream.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    buf.drain(..end + 4);
+                    let mut words = head.split_whitespace();
+                    let method = words.next().unwrap_or("");
+                    let path = words.next().unwrap_or("");
+                    let reply: Vec<u8> = match path {
+                        "/chunked" => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-T: backend\r\n\r\n5\r\nhello\r\n3;x=y\r\nabc\r\n0\r\nX-Sum: 8\r\n\r\n".to_vec(),
+                        "/304" => b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\nX-T: backend\r\n\r\n".to_vec(),
+                        "/empty" => b"HTTP/1.1 204 No Content\r\nX-T: backend\r\n\r\n".to_vec(),
+                        "/big" => {
+                            let mut reply = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+                            reply.extend((0..1_000_000u32).map(|i| (i % 251) as u8));
+                            reply
+                        }
+                        "/upgrade" => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\n\r\n")
+                                .await;
+                            let _ = stream.write_all(&buf).await;
+                            let (mut read, mut write) = stream.split();
+                            let _ = tokio::io::copy(&mut read, &mut write).await;
+                            return;
+                        }
+                        _ if method == "HEAD" => {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nX-T: backend\r\n\r\n".to_vec()
+                        }
+                        _ => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-T: backend\r\n\r\nhello".to_vec(),
+                    };
+                    let last = path == "/last";
+                    if stream.write_all(&reply).await.is_err() || last {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok(port)
+}
+
+async fn read_to_close(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut all = Vec::new();
+    time::timeout(Duration::from_secs(10), stream.read_to_end(&mut all))
+        .await
+        .context("the connection never closed")??;
+    Ok(all)
+}
+
+/// Configured response headers used to apply to the first response of each
+/// connection only. Every response must carry them, and no body byte may change.
+#[tokio::test]
+async fn vhost_injected_headers_reach_every_response() -> Result<()> {
+    const CTRL: u16 = 18339;
+    const HTTP: u16 = 18340;
+    let backend = framing_backend().await?;
+    start_injecting_vhost(CTRL, HTTP, backend, &[("every", &[], &[("X-T", "1")])]).await?;
+
+    let request = |line: &str| format!("{line} HTTP/1.1\r\nHost: every.bore.local\r\n\r\n");
+    let requests: String = [
+        "GET /a",
+        "GET /chunked",
+        "HEAD /h",
+        "GET /304",
+        "GET /empty",
+        "GET /last",
+    ]
+    .map(request)
+    .concat();
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor.write_all(requests.as_bytes()).await?;
+    let got = read_to_close(&mut visitor).await?;
+
+    let expected = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-T: 1\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-T: 1\r\n\r\n",
+        "5\r\nhello\r\n3;x=y\r\nabc\r\n0\r\nX-Sum: 8\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nX-T: 1\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\nX-T: 1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nX-T: 1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-T: 1\r\n\r\nhello",
+    );
+    assert_eq!(String::from_utf8_lossy(&got), expected);
+    Ok(())
+}
+
+/// A large body passes byte for byte and the response after it is still
+/// rewritten; after `101` nothing is touched, even what looks like a response.
+#[tokio::test]
+async fn vhost_injection_keeps_bodies_and_upgrades_intact() -> Result<()> {
+    const CTRL: u16 = 18341;
+    const HTTP: u16 = 18342;
+    let backend = framing_backend().await?;
+    start_injecting_vhost(CTRL, HTTP, backend, &[("body", &[], &[("X-T", "1")])]).await?;
+    let request = |line: &str| format!("{line} HTTP/1.1\r\nHost: body.bore.local\r\n\r\n");
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor.write_all(request("GET /big").as_bytes()).await?;
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nX-T: 1\r\n\r\n";
+    let mut got = vec![0u8; head.len() + 1_000_000];
+    time::timeout(Duration::from_secs(10), visitor.read_exact(&mut got)).await??;
+    assert_eq!(&got[..head.len()], head);
+    assert!(
+        got[head.len()..]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8),
+        "body changed"
+    );
+    visitor.write_all(request("GET /last").as_bytes()).await?;
+    let next = read_to_close(&mut visitor).await?;
+    assert_eq!(
+        String::from_utf8_lossy(&next),
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-T: 1\r\n\r\nhello"
+    );
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", HTTP)).await?;
+    visitor
+        .write_all(
+            b"GET /upgrade HTTP/1.1\r\nHost: body.bore.local\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
+        )
+        .await?;
+    let opening = read_past(&mut visitor, "\r\n\r\n").await?;
+    assert!(
+        opening.contains("101 ") && opening.contains("X-T: 1"),
+        "{opening}"
+    );
+    let lookalike = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    visitor.write_all(lookalike.as_bytes()).await?;
+    let mut echoed = vec![0u8; lookalike.len()];
+    time::timeout(Duration::from_secs(10), visitor.read_exact(&mut echoed)).await??;
+    assert_eq!(String::from_utf8_lossy(&echoed), lookalike);
+    Ok(())
+}
+
+// ─── Keyed reservations and the server's own hostname (ports 18351-18353) ─────
+
+async fn register_with_key(
+    ctrl: u16,
+    label: &str,
+    client_id: &str,
+    key: Option<&str>,
+) -> Result<Client> {
+    Client::new_vhost_provider(
+        "127.0.0.1",
+        1,
+        &format!("localhost:{ctrl}"),
+        label,
+        client_id,
+        None,
+        false,
+        1,
+        ProviderMeta {
+            reservation_key: key.map(str::to_string),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+}
+
+/// `client_id` is whatever the client says. A reservation with a `key` needs
+/// proof of the key, on top of it.
+#[tokio::test]
+async fn vhost_keyed_reservation_requires_the_key() -> Result<()> {
+    const CTRL: u16 = 18351;
+    const HTTP: u16 = 18352;
+    let mut cfg = bore_cli::vhost::parse_config(
+        "base_domain: bore.local\nmode: http\nreservations:\n  - client_id: alice\n    subdomain: app\n    key: the-reservation-key-of-alice\n",
+    )?;
+    cfg.http_port = HTTP;
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_vhost(cfg)?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+    wait_port(HTTP, true).await;
+
+    for (client_id, key, why) in [
+        ("alice", None, "without a key"),
+        ("alice", Some("not-the-key"), "with a wrong key"),
+        (
+            "mallory",
+            Some("the-reservation-key-of-alice"),
+            "under another id",
+        ),
+    ] {
+        let refused = register_with_key(CTRL, "app", client_id, key).await;
+        assert!(refused.is_err(), "registered {why}");
+    }
+    let owner =
+        register_with_key(CTRL, "app", "alice", Some("the-reservation-key-of-alice")).await?;
+    // Labels without a key are unaffected.
+    let free = register_with_key(CTRL, "free", "anyone", None).await?;
+    drop((owner, free));
+    Ok(())
+}
+
+/// A provider holding the server's own hostname would receive its admin
+/// requests, token included.
+#[tokio::test]
+async fn vhost_the_server_hostname_cannot_be_registered() -> Result<()> {
+    const CTRL: u16 = 18353;
+    wait_port(CTRL, false).await;
+    let mut server = Server::new(1024..=65535, None);
+    server.set_control_port(CTRL);
+    server.set_bind_tunnels("127.0.0.1".parse()?);
+    server.set_bind_domain("Control.bore.local".to_string());
+    server.set_vhost(http_config("bore.local", CTRL))?;
+    let handle = tokio::spawn(server.listen());
+    wait_bound(CTRL, handle).await;
+
+    let refused = register_with_key(CTRL, "control", "me", None).await;
+    let message = format!(
+        "{:#}",
+        refused.err().context("registered the server's name")?
+    );
+    assert!(message.contains("own hostname"), "{message}");
+    register_with_key(CTRL, "other", "me", None).await?;
     Ok(())
 }

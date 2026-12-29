@@ -109,6 +109,10 @@ services:
       - BORE_MIN_PORT=9000
       - BORE_MAX_PORT=9100
       - BORE_MAX_CONNS=1024
+      # Cap one vhost/public tunnel, and one visitor address, so neither can take
+      # all of BORE_MAX_CONNS. Unset or 0 = no cap.
+      # - BORE_MAX_CONNS_PER_TUNNEL=256
+      # - BORE_MAX_CONNS_PER_IP=200
       # Caps the TCP relay carrier pools (public / secret / vhost). Does NOT cap
       # the vhost `--udp` QUIC direct pool (provider-driven, 32/subdomain limit).
       - BORE_MAX_CARRIERS=128

@@ -393,6 +393,8 @@ pub struct SshGateway {
     total_rx_bytes: Arc<AtomicU64>,
     total_tx_bytes: Arc<AtomicU64>,
     /// Global bounded-connection rejection counter shared with `Server`.
+    /// Per-tunnel and per-address connection caps.
+    limits: Arc<crate::limits::ConnLimits>,
     conn_rejections: Arc<AtomicU64>,
     /// Server's TLS acceptor, if `--cert-file`/`--key-file` are configured —
     /// a clone of the `Server`'s own, snapshotted at `set_ssh_gateway` time
@@ -413,6 +415,12 @@ pub struct SshGateway {
 }
 
 impl SshGateway {
+    /// Share the server's per-tunnel and per-address caps.
+    pub(crate) fn with_limits(mut self, limits: Arc<crate::limits::ConnLimits>) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Build the gateway: validates `config`, loads/generates the host key,
     /// and wires the credential stores. `providers`/`vhost_registry`/
     /// `vhost_config`/`admin`/`conn_permits`/`port_range`/`bind_tunnels`/
@@ -473,6 +481,7 @@ impl SshGateway {
             total_rx_bytes,
             total_tx_bytes,
             conn_rejections,
+            limits: Default::default(),
             tls,
             bind_domain,
             reserved_vhost_label,
@@ -1273,6 +1282,18 @@ impl GatewayHandler {
             let params = parse_params(exec.as_deref(), &env, &grant);
 
             let live_cfg = cfg.read().unwrap().clone();
+            // The server's own name is never registrable. A reservation needs no
+            // `key` here: `resolve_route` compares its `client_id` with the
+            // identity the SSH login proved.
+            if let Some(reason) = crate::vhost::control_host_reason(
+                &label,
+                &live_cfg.base_domain,
+                gateway.bind_domain.as_deref(),
+            ) {
+                warn!(%reason, "ssh-gateway: vhost registration rejected");
+                state.queue_message(format!("bore ssh-gateway: {reason}"));
+                return;
+            }
             let (request_headers, response_headers) =
                 match resolve_route(&live_cfg, &label, &grant.identity) {
                     RouteDecision::Accept {
@@ -1310,6 +1331,7 @@ impl GatewayHandler {
             );
             let pool = Arc::new(CarrierPool::new(mux::LinkOpener::Ssh(Arc::new(opener))));
             let entry = Arc::new(VhostEntry {
+                limits: Arc::clone(&gateway.limits),
                 pool: Arc::clone(&pool),
                 request_headers,
                 response_headers,
@@ -2587,7 +2609,10 @@ impl Handler for GatewayHandler {
                 connected_address,
                 bound_port,
                 Arc::clone(&gateway.conn_permits),
-                Arc::new(Semaphore::new(effective_max_conns)),
+                Arc::new(Semaphore::new(
+                    gateway.limits.tunnel_cap(effective_max_conns),
+                )),
+                Arc::clone(&gateway.limits),
                 active,
                 relay_rx,
                 relay_tx,
@@ -3394,6 +3419,7 @@ async fn run_public_forward(
     connected_port: u16,
     conn_permits: Arc<Semaphore>,
     tunnel_permits: Arc<Semaphore>,
+    limits: Arc<crate::limits::ConnLimits>,
     active: Arc<AtomicUsize>,
     relay_rx: Arc<AtomicU64>,
     relay_tx: Arc<AtomicU64>,
@@ -3437,6 +3463,14 @@ async fn run_public_forward(
                 );
                 continue;
             }
+        };
+        let Some(ip_slot) = limits.try_ip(addr.ip()) else {
+            limits.refused();
+            debug!(
+                ?addr,
+                "ssh-gateway: address at --max-conns-per-ip, dropping"
+            );
+            continue;
         };
 
         // Terminate TLS / gate basic-auth / redirect at the edge exactly
@@ -3543,6 +3577,7 @@ async fn run_public_forward(
         tokio::spawn(async move {
             let _conn_permit = conn_permit;
             let _tunnel_permit = tunnel_permit;
+            let _ip_slot = ip_slot;
             let _active = ActiveGuard::new(active);
             let mut ssh_stream = ssh_channel.into_stream();
             let mut counted =

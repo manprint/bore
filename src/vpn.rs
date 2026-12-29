@@ -1014,6 +1014,7 @@ async fn run_listen_once(args: VpnListenArgs, progress: LinkProgress) -> Result<
     // Send HelloVpn first (yamux lazy-init invariant). Only the exposed
     // (virtual) CIDRs go on the wire (N3/I-NAT2); real subnets stay local.
     let hello = crate::shared::ClientMessage::HelloVpn {
+        quic_cert: crate::holepunch::local_cert_fingerprint(),
         id: args.id.clone(),
         advertised: routes::advertised_exposed(&args.advertise_entries),
         addr: args.addr_request.clone(),
@@ -1272,6 +1273,8 @@ enum CtrlEvent {
         /// otherwise be sized for it. The box costs one allocation per punch,
         /// which happens once per direct-upgrade attempt.
         v2: Option<Box<crate::shared::UdpPunchV2>>,
+        /// The listener's certificate fingerprint; `None` on the listener side.
+        peer_cert: Option<String>,
     },
     /// The direct path is unavailable; stay on relay.
     Unavailable,
@@ -1491,6 +1494,7 @@ fn spawn_ctrl_actor(
                         tuning,
                         peer_id: _,
                         v2,
+                        peer_cert,
                         // VPN has its own `VpnPathReport`; the secret-tunnel
                         // capability (S-1) does not apply to this role.
                         path_report: _,
@@ -1502,6 +1506,7 @@ fn spawn_ctrl_actor(
                                 peer,
                                 tuning,
                                 v2: v2.map(Box::new),
+                                peer_cert,
                             })
                             .await;
                     }
@@ -1948,13 +1953,14 @@ async fn try_direct_upgrade(
         .await
         .map_err(|_| anyhow!("no punch from server within {DIRECT_PUNCH_WAIT:?}"))?
         .ok_or_else(|| anyhow!("control stream closed"))?;
-    let (nonce, peer, tuning, punch_v2) = match event {
+    let (nonce, peer, tuning, punch_v2, peer_cert) = match event {
         CtrlEvent::Punch {
             nonce,
             peer,
             tuning,
             v2,
-        } => (nonce, peer, tuning, v2),
+            peer_cert,
+        } => (nonce, peer, tuning, v2, peer_cert),
         CtrlEvent::Unavailable => bail!("server reported the direct path unavailable"),
     };
 
@@ -2071,6 +2077,7 @@ async fn try_direct_upgrade(
             conns
         }
         DirectSide::Connector => {
+            let pin = crate::holepunch::decode_cert_pin(peer_cert.as_deref())?;
             let first = match &check_cfg {
                 Some(cfg) => {
                     // Winning-pair cache: the connector (dialer) probes the
@@ -2084,6 +2091,7 @@ async fn try_direct_upgrade(
                         token,
                         tuning,
                         Some(&cache_key),
+                        pin,
                     )
                     .await?;
                     info!(
@@ -2095,7 +2103,7 @@ async fn try_direct_upgrade(
                     );
                     conn
                 }
-                None => crate::holepunch::connect_direct(socket, peer, token, tuning).await?,
+                None => crate::holepunch::connect_direct(socket, peer, token, tuning, pin).await?,
             };
             let mut conns = Vec::with_capacity(n);
             for i in 1..n {
@@ -11541,6 +11549,7 @@ mod tests {
         let peer: std::net::SocketAddr = "203.0.113.9:4444".parse().unwrap();
         server
             .send(ServerMessage::UdpPunch {
+                peer_cert: None,
                 nonce: [9u8; crate::shared::UDP_NONCE_LEN],
                 peer: vec![peer],
                 peer_selected_stun: None,
@@ -12089,6 +12098,7 @@ mod tests {
             peer: vec!["192.0.2.1:4000".parse().unwrap()],
             tuning: UdpDirectTuning::default(),
             v2: None,
+            peer_cert: None,
         }
     }
 

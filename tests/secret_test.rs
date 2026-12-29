@@ -655,6 +655,7 @@ async fn admin_registry_reflects_connections() -> Result<()> {
             https_policy: None,
             backend_tls: false,
             backend_tls_sni: None,
+            ..Default::default()
         },
         None,
     )
@@ -860,6 +861,7 @@ async fn secret_provider_reaped_when_control_wedges() -> Result<()> {
     let (_opener, mut control) = raw_control().await?;
     control
         .send(ClientMessage::HelloSecret {
+            quic_cert: None,
             ctrl_heartbeat_ms: 0,
             client_version: String::new(),
             id: "svc-prov-reap".into(),
@@ -1072,5 +1074,65 @@ async fn secret_consumer_carrier_not_reaped() -> Result<()> {
         beats >= 1,
         "server must keep heartbeating the carrier connection (got {beats} beats)"
     );
+    Ok(())
+}
+
+/// The consumer dials the provider, so the server hands it the certificate
+/// fingerprint the provider registered with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_consumer_is_given_the_providers_certificate() -> Result<()> {
+    let _guard = SERIAL_GUARD.lock().await;
+    wait_for_control_port(false).await;
+    tokio::spawn(Server::new(1024..=65535, None).listen());
+    wait_for_control_port(true).await;
+
+    let offer = |addr: &str| {
+        ClientMessage::UdpCandidateOffer(bore_cli::shared::UdpCandidateOffer {
+            candidates: vec![addr.parse().unwrap()],
+            ..Default::default()
+        })
+    };
+    let (_provider_opener, mut provider) = raw_control().await?;
+    provider
+        .send(ClientMessage::HelloSecret {
+            quic_cert: Some("EF".repeat(32)),
+            ctrl_heartbeat_ms: 0,
+            client_version: String::new(),
+            id: "svc-cert".into(),
+            notes: None,
+            basic_auth: false,
+            carriers: 0,
+            udp: true,
+            auto_reconnect: false,
+            webserver_log: false,
+            nat_udp_preferred_port: 0,
+            nat_udp_release_timeout: 0,
+            stun_server: None,
+            upnp: false,
+            try_port_prediction: false,
+            max_conns: 0,
+            local_host: None,
+            local_port: 0,
+        })
+        .await?;
+    provider.send(offer("203.0.113.1:1000")).await?;
+    time::sleep(Duration::from_millis(100)).await;
+
+    let (_consumer_opener, mut consumer) = raw_control().await?;
+    consumer.send(connect_secret("svc-cert")).await?;
+    consumer.send(offer("203.0.113.2:2000")).await?;
+    let cert = time::timeout(Duration::from_secs(5), async {
+        loop {
+            match consumer.recv::<ServerMessage>().await? {
+                Some(ServerMessage::UdpPunch { peer_cert, .. }) => {
+                    return anyhow::Ok(peer_cert);
+                }
+                Some(_) => continue,
+                None => anyhow::bail!("control closed before UdpPunch"),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(cert, Some("ef".repeat(32)));
     Ok(())
 }

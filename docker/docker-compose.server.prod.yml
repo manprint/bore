@@ -97,6 +97,10 @@ services:
       - BORE_MIN_PORT=9000
       - BORE_MAX_PORT=9100
       - BORE_MAX_CONNS=1024
+      # Cap one vhost/public tunnel, and one visitor address, so neither can take
+      # all of BORE_MAX_CONNS. Unset or 0 = no cap.
+      # - BORE_MAX_CONNS_PER_TUNNEL=256
+      # - BORE_MAX_CONNS_PER_IP=200
       # Public domain advertised to clients (enables http(s):// addressing):
       - BORE_BIND_DOMAIN=brp.0912345.xyz
       - BORE_ADMIN_TOKEN=zzzzzzzzzzzzzzzzzzzzz

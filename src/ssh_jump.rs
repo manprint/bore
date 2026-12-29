@@ -423,6 +423,7 @@ async fn send_udp_offer(
     pending_udp.insert(direct_key(alias), PendingSshJumpNonce::new(entry, nonce));
     control
         .send(ServerMessage::SshJumpUdp {
+            cert: crate::holepunch::local_cert_fingerprint(),
             port,
             nonce,
             tuning,

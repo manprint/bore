@@ -43,6 +43,8 @@ pub mod edge;
 pub mod fast_link;
 pub mod fdlimit;
 pub mod holepunch;
+mod http_inject;
+mod limits;
 pub mod liveness;
 pub mod mux;
 pub mod pool;

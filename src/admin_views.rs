@@ -476,6 +476,8 @@ pub struct VhostReservationView {
     pub headers: BTreeMap<String, String>,
     /// Response headers merged over the defaults for this subdomain.
     pub response_headers: BTreeMap<String, String>,
+    /// Whether registering it also needs a key. The key itself is never sent.
+    pub keyed: bool,
 }
 
 /// Server startup configuration (sanitized, D11).
@@ -493,6 +495,10 @@ pub struct ConfigView {
     pub control_port: u16,
     /// Max concurrent proxied connections per client.
     pub max_conns: u32,
+    /// Server cap on one vhost or public tunnel (`0` = none).
+    pub max_conns_per_tunnel: u32,
+    /// Server cap on one visitor address (`0` = none).
+    pub max_conns_per_ip: u32,
     /// Max parallel carriers per tunnel.
     pub max_carriers: u16,
     /// Bind address for control/tunnels.
@@ -878,6 +884,8 @@ mod tests {
             control_port: 7835,
             stun_alt_port: Some(0),
             max_conns: 100,
+            max_conns_per_tunnel: 0,
+            max_conns_per_ip: 0,
             max_carriers: 4,
             bind_addr: "0.0.0.0".into(),
             bind_tunnels: "0.0.0.0".into(),
@@ -1140,6 +1148,8 @@ mod tests {
             port_range: "5000-6000".into(),
             control_port: 7835,
             max_conns: 100,
+            max_conns_per_tunnel: 0,
+            max_conns_per_ip: 0,
             max_carriers: 4,
             bind_addr: "0.0.0.0".into(),
             bind_tunnels: "0.0.0.0".into(),

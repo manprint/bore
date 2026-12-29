@@ -796,6 +796,25 @@ impl ActiveGuard {
         counter.fetch_add(1, Ordering::Relaxed);
         ActiveGuard(counter)
     }
+
+    /// [`ActiveGuard::new`] unless `counter` already holds `cap` (`0` = none).
+    pub(crate) fn try_new(counter: Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        let mut held = counter.load(Ordering::Relaxed);
+        loop {
+            if cap != 0 && held >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ActiveGuard(counter)),
+                Err(now) => held = now,
+            }
+        }
+    }
 }
 
 impl Drop for ActiveGuard {

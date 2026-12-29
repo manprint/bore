@@ -1,4 +1,4 @@
-# Bugfixing del 28/12/2026 — bore 1.6.0
+# Bugfixing del 28/12/2026 — bore 1.6.0 e 1.6.1
 
 Esito di una revisione di sicurezza di bore 1.5.0, con attenzione al vhost: cosa è stato
 corretto, cosa cambia per chi aggiorna, cosa resta da fare.
@@ -22,7 +22,11 @@ La sigla `Sn` è quella usata nell'analisi.
 | S16 | Il reload di `vhost.yml` perdeva gli override | corretto |
 | —   | Header di risposta iniettati sul `100 Continue` | corretto |
 | —   | Test instabile in `vhost_test` | corretto |
-| S1, S4, S7, S9, S10, S11, S12, S17 | | aperti |
+| S1 | Autenticazione del server/listener sul percorso QUIC diretto | **corretto in 1.6.1** |
+| S4 | `--max-conns` unico per tutto il server | **corretto in 1.6.1**, opt-in |
+| S6 | Header di **risposta** solo sulla prima risposta | **corretto in 1.6.1** (la richiesta resta solo la prima) |
+| S7 | Prenotazioni basate su un `client_id` dichiarato | **corretto in 1.6.1**, opt-in |
+| S9, S10, S11, S12, S17 | | aperti |
 
 ## Correzioni
 
@@ -113,6 +117,71 @@ dominio base viene rifiutato.
 un altro test: falliva 8 volte su 12 eseguendo tutta `vhost_test`. Ora ha una porta sua
 (0 fallimenti su 25).
 
+## 1.6.1
+
+### Header di risposta su ogni risposta
+Gli header configurati (`default_response_headers`, `response_headers`) arrivavano solo
+sulla prima risposta di ogni connessione: con keep-alive il browser riceveva il resto senza
+HSTS, `nosniff`, `X-Frame-Options`. Ora ogni risposta finale è riscritta (nuovo modulo
+`src/http_inject.rs`): si toccano solo le teste, i corpi passano senza copie, e se il
+framing non è certo il resto della connessione passa intatto. Il limite sulla testa di
+risposta è ora 64 KiB.
+
+### S4 — Tetti per tunnel e per indirizzo
+`--max-conns-per-tunnel` e `--max-conns-per-ip` (IPv6 per `/64`), entrambi spenti per
+default. Vhost: `503` / `429` prima di aprire il collegamento al provider; tunnel pubblici
+(nativi e SSH): connessione chiusa.
+
+### S7 — Chiave di prenotazione
+`key:` in `vhost.yml` e `--reservation-key` / `BORE_RESERVATION_KEY` sul client: la label
+si registra solo dimostrando la chiave. Nessun provider può più registrare l'hostname del
+server stesso (`--bind-domain`). Per SSH non serve chiave: l'identità è già provata dal
+login.
+
+### S1 — Certificato fissato sul percorso diretto
+Il lato che chiama riceve sul canale di controllo l'impronta del certificato QUIC di chi
+ascolta e rifiuta ogni altro certificato (vhost, pubblico, SSH jump, segreto, VPN). La
+protezione vale quanto il canale di controllo: serve `--to https://…`. Con un peer più
+vecchio il comportamento è quello di prima.
+
+### Altri difetti corretti
+- `bore transfer link`: il progresso del download non veniva mai scritto nel log mentre i
+  dati scorrevano senza pause.
+- Gate netns in CI: ora blocca davvero (`pipefail`); `transfer_link_netns_test` parte e
+  passa (aveva tre difetti propri), `vpn_netns_test` `T-PINMTU` non è più casuale.
+- `cargo clippy --no-default-features --all-targets` pulito.
+
+### Prestazioni
+Misure in locale (16 core, 1.5.0 / 1.6.0 / 1.6.1 alternate, mediane di più giri).
+
+- Senza header di risposta (vhost HTTP e tunnel pubblici): invariate tra le tre versioni.
+- Configurazione da produzione (HTTPS sulla porta unificata, access log, header), richieste
+  minuscole in keep-alive: 157k / 149k / 139k richieste/s. Il costo è quello delle due
+  funzioni nuove, circa 2 µs di CPU per risposta ciascuna: registrare ogni richiesta
+  (1.6.0) e mettere gli header su ogni risposta (1.6.1).
+- Nuove connessioni TLS: 3400 / 3322 / 3460 al secondo. Download e upload da 32 MiB:
+  invariati.
+- Nuove connessioni con header, senza TLS: CPU del server per connessione da 117 a 64 µs
+  (+16% richieste/s rispetto a 1.6.0), perché i buffer di inoltro partono da 16 KiB e
+  crescono solo sui trasferimenti grandi.
+- La riscrittura degli header costa circa 0,7 µs per richiesta e risposta di dimensioni
+  realistiche (ricerca dei separatori con `memchr`).
+
+### Verifiche
+- `cargo fmt`, `clippy -D warnings` su tutte le combinazioni di feature.
+- 1619 test, 0 falliti.
+- Tutte le suite netns bloccanti della CI, in locale.
+
+### Cosa cambia aggiornando da 1.6.0
+- Protocollo compatibile nei due sensi: solo campi nuovi e facoltativi. Il controllo del
+  certificato richiede server e client 1.6.1.
+- Una label con `key:` accetta solo provider 1.6.1 (o SSH).
+- Le rotte con header di risposta ora li ricevono su tutte le risposte: un
+  `Cache-Control` o un `X-Frame-Options` che prima toccava solo la prima risposta ora vale
+  per tutte.
+- API della libreria: le funzioni di `holepunch` che chiamano un peer ricevono l'impronta
+  attesa (`Option<CertPin>`).
+
 ## Cosa cambia aggiornando da 1.5.0
 
 - Il server porta il limite soft dei file descriptor a `--max-conns + 512` (era `+ 256`).
@@ -142,36 +211,21 @@ un altro test: falliva 8 volte su 12 eseguendo tutta `vhost_test`. Ora ha una po
 
 | ID | Cosa | Direzione | Impegno |
 |----|------|-----------|---------|
-| S1 | Rafforzare l'autenticazione del server sul percorso QUIC diretto (`--udp`) | legare il canale QUIC alla sessione TLS di controllo (TLS exporter); cambia il protocollo | medio-grande |
-| S4 | `--max-conns` è unico per tutto il server | quota per tunnel/vhost, da progettare | medio |
-| S6 | Riscrivere gli header su **ogni** richiesta, non solo la prima; trattare le varianti con `_` | parsing HTTP/1.1 per richiesta, oppure `Connection: close` sulle rotte con iniezione | grande |
-| S7 | Le prenotazioni si basano su un `client_id` dichiarato dal client | credenziale per prenotazione, da progettare | grande |
-| S9 | Instradamento deciso per connessione, non per richiesta | stesso lavoro di S6 | grande |
+| S6/S9 | Header di richiesta e instradamento decisi per connessione, non per richiesta; varianti con `_` | parsing HTTP/1.1 per richiesta, oppure `Connection: close` sulle rotte con iniezione | grande |
 | S10 | Gestione degli `X-Forwarded-*` in ingresso | rimuoverli o riscriverli | medio |
 | S11 | Nessun avviso se il server parte senza `--secret` | `warn!` all'avvio | minimo |
 | S12 | Nessun avviso se il client usa `--to` senza `https://` | `warn!` all'avvio | minimo |
 | S17 | Senza `--ssh-gateway` le preconnessioni dei browser ricevono byte non HTTP | non avviare il mux prima del primo byte del peer | piccolo |
 
-### CI (preesistenti, trovati durante il rilascio)
-
-1. **Il gate netns non blocca.** In `.github/workflows/e2e_netns.yml` lo step
-   `sudo … | tee log` non ha `shell: bash`, quindi manca `pipefail` e il codice di uscita
-   dello script va perso. Nella release 1.5.0 `vpn_netns_test` aveva `FAIL=1` ed è risultata
-   verde. Correzione: aggiungere `shell: bash` allo step; prima sistemare i punti 2 e 3,
-   altrimenti il rilascio si blocca.
-2. **`transfer_link_netns_test` non parte in CI** (`missing prerequisite: cargo`).
-3. **`vpn_netns_test`, caso `T-PINMTU/pinned`**, falliva già sulla 1.5.0.
-4. `cargo clippy --no-default-features --all-targets` fallisce in `holepunch.rs`.
-
-Finché il punto 1 è aperto, l'esito delle suite netns va letto nei riepiloghi dei log.
-
 ### Note minori
 
 - `edge.rs` e `vhost.rs` estraggono `Host` con due parser diversi.
 - Nessun rate limit sul token admin.
+- Il percorso vhost **senza** header alloca due buffer da 256 KiB per ogni connessione:
+  con moltissime connessioni brevi c'è margine di ottimizzazione (comportamento storico).
 - La label vhost registrata non è validata dal server.
 - Tenant sullo stesso dominio base sono "same-site": meglio un dominio registrabile
   separato per i tenant.
-- Una testa di **risposta** oltre 16 KiB viene inoltrata senza gli header iniettati.
+- Una testa di **risposta** oltre 64 KiB viene inoltrata senza gli header iniettati.
 - Con `--ssh-gateway` e senza `--require-tls`, il testo in chiaro resta accettato sulla
   porta TLS.

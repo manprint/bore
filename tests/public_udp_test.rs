@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use bore_cli::shared::ServerMessage;
+use bore_cli::shared::{ClientMessage, Delimited, TunnelOptions};
 use bore_cli::{
     client::Client,
     server::{PublicUdpRegistry, Server},
@@ -785,5 +787,38 @@ async fn an_ended_tunnel_returns_its_direct_budget_slot() -> Result<()> {
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], second_port).into();
     assert_eq!(round_trip(addr, b"slot-returned").await?, b"slot-returned");
     assert!(direct_opens(&reg, second_port) > 0);
+    Ok(())
+}
+
+/// The server's offer names its certificate, so the client can check that the
+/// QUIC endpoint it reaches is the server and not someone on the way.
+#[tokio::test]
+async fn public_udp_offer_carries_the_server_certificate() -> Result<()> {
+    let _guard = SERIAL_GUARD.lock().await;
+    spawn_server_udp().await?;
+    let tcp = TcpStream::connect(("localhost", CONTROL_PORT)).await?;
+    let (opener, _acceptor) = bore_cli::mux::client(tcp);
+    let mut control = Delimited::new(opener.open().await?);
+    control
+        .send(ClientMessage::Hello(
+            0,
+            TunnelOptions {
+                udp: true,
+                ..Default::default()
+            },
+        ))
+        .await?;
+    let cert = time::timeout(Duration::from_secs(5), async {
+        loop {
+            match control.recv::<ServerMessage>().await? {
+                Some(ServerMessage::PublicUdp { cert, .. }) => return anyhow::Ok(cert),
+                Some(_) => continue,
+                None => anyhow::bail!("control closed before PublicUdp"),
+            }
+        }
+    })
+    .await??;
+    assert!(cert.is_some(), "offer without a certificate fingerprint");
+    assert_eq!(cert, bore_cli::holepunch::local_cert_fingerprint());
     Ok(())
 }

@@ -1285,6 +1285,8 @@ Core:
       --max-port <PORT>          Maximum accepted TCP port number [env: BORE_MAX_PORT=] [default: 65535]
   -s, --secret <SECRET>          Optional secret for client authentication [env: BORE_SECRET=]
       --max-conns <N>            Max concurrently proxied connections on this server [env: BORE_MAX_CONNS=] [default: 1024]
+      --max-conns-per-tunnel <N> Cap the concurrent connections of each vhost and public tunnel; 0 = no cap [env: BORE_MAX_CONNS_PER_TUNNEL=] [default: 0]
+      --max-conns-per-ip <N>     Cap the concurrent visitor connections of one source address (IPv6: one /64); 0 = no cap [env: BORE_MAX_CONNS_PER_IP=] [default: 0]
       --max-carriers <N>         Max parallel TCP carriers a public/provider/vhost tunnel may use (1 disables the pool). Does not cap bore proxy's own carriers. [env: BORE_MAX_CARRIERS=] [default: 16]
 
 > **Per-tunnel cap.** The server's `--max-conns` is one budget shared by every tunnel. A
@@ -1292,8 +1294,17 @@ Core:
 > `--max-conns` (default 1024, never above the server's), so a flood on one public port
 > cannot spend the whole budget; a connection refused for that reason is logged as
 > `tunnel at its --max-conns, dropping` and counted in `conn_rejections`. An old client
-> that does not declare the value gets no tunnel cap. Vhost tunnels have no per-tunnel
-> cap.
+> that does not declare the value gets no tunnel cap.
+>
+> **Server-side caps (`--max-conns-per-tunnel`, `--max-conns-per-ip`, both off by default).**
+> `--max-conns-per-tunnel N` holds every vhost and every public tunnel (native and SSH) to `N`
+> concurrent connections, whatever its client asked for: a vhost answers `503`, a public
+> port drops the connection. `--max-conns-per-ip N` holds one source address (an IPv6
+> source counts as its `/64`) to `N` concurrent visitor connections across all of them: a
+> vhost answers `429`, a public port drops. Refusals are counted in `conn_rejections`.
+> Secret and SSH-jump tunnels are not capped: their consumers are authenticated. Behind a
+> NAT or a reverse proxy many visitors share one address, so size the per-address cap for
+> that (browsers open several connections each).
 >
 > **`--max-conns` and the file-descriptor limit.** Each admitted connection
 > costs one descriptor, so the bound can only refuse *gracefully* (one
@@ -2433,6 +2444,16 @@ between the provider and the consumer using UDP hole-punching, with the server a
 rendezvous/signaling and stepping out of the data path (lower latency, no server bandwidth).
 If the direct path can't be established (e.g. a symmetric NAT, UDP blocked), the tunnel
 transparently falls back to the relay.
+
+**Who the direct path talks to.** Every QUIC certificate bore uses is self-signed and
+generated at process start. Its SHA-256 fingerprint travels on the control connection to the
+side that dials, which refuses any other certificate (and any peer without the matching
+private key). This covers vhost, public and SSH-jump `--udp` (the server's certificate),
+secret tunnels and VPN (the provider's / listener's). The protection is as strong as the
+control connection: use an `https://` `--to`, or a network you trust, since a plaintext
+control connection can be rewritten in transit. Peers older than 1.6.1 announce no
+fingerprint, and the direct path then behaves as before (token handshake only); upgrade
+the server and both ends to get the check.
 
 ```shell
 bore local 8080 --to https://bore.tld --secret mysecret --tcp-secret-id svc --udp
@@ -4162,17 +4183,31 @@ default_response_headers:
 reservations:
   - subdomain: myapp
     client_id:  my-client-id
+    key: "a-long-random-secret-for-myapp"  # optional: proof for native providers
     headers:
       X-App-Name: myapp   # merged over default_headers (this key wins)
     response_headers:
       X-Cache: bypass     # merged over default_response_headers
 ```
 
-Headers are set on the first request and the first **final** response of a connection
-(`100 Continue` and other interim responses pass through untouched). Later keep-alive
-exchanges are not rewritten, so do not rely on an injected header as a security control. On
-a route with request headers to inject, a request head larger than 16 KiB cannot be
-rewritten and is answered `431 Request Header Fields Too Large`.
+**Reservation keys.** `client_id` is whatever a native provider says (`--id`), so on its own
+it only prevents accidents between providers that already share `--secret`. Add `key:` to
+make the label require proof: the provider passes it with `--reservation-key` (env
+`BORE_RESERVATION_KEY`, preferred over the command line), and the server challenges it
+before registering the label. The key is never logged or shown by the admin API (which
+reports only `keyed: true`); use at least 16 random characters. SSH providers need no key:
+their `client_id` is already the identity proven by the SSH login. A provider older than
+1.6.1 cannot register a keyed label. The server also refuses to register a label equal to
+its own `--bind-domain` hostname.
+
+**Which messages get the headers.** *Response* headers are set on **every** final response of
+a connection, keep-alive included (interim `1xx` responses other than `101` pass through,
+and everything after a `101` or a `CONNECT` is opaque). If a response cannot be delimited
+with certainty (contradictory framing, a head over 64 KiB), the rest of that connection is
+forwarded untouched rather than guessed at. *Request* headers are set on the **first
+request** of a connection only, so do not rely on an injected request header as a security
+control. On a route with request headers to inject, a first request head larger than 16 KiB
+cannot be rewritten and is answered `431 Request Header Fields Too Large`.
 
 The whole merged result — this file with the `--vhost-*` flags applied over it —
 is readable at `/admin/api/v1/config` as `vhost_default_request_headers`,
@@ -4213,6 +4248,7 @@ listeners.
 | `<TARGET>` | Local `host:port` to forward to (e.g. `127.0.0.1:8080`) |
 | `--subdomain` | Subdomain label to register |
 | `--id` | Client identifier for reservation matching |
+| `--reservation-key KEY` | Secret of a reservation that has a `key:` (env `BORE_RESERVATION_KEY`, preferred) |
 | `--to` | bore server address |
 | `--secret` | Optional server secret |
 | `--insecure` | Skip TLS cert verification on `https://` servers |

@@ -185,7 +185,7 @@ async fn attempt_direct(listener: Peer, dialer: Peer) -> Attempt {
             plan: None,
             spray: None,
         };
-        dialer_checks_then_quic(d_sock, d_peers, &cfg, token, tuning, None).await
+        dialer_checks_then_quic(d_sock, d_peers, &cfg, token, tuning, None, None).await
     };
     let (l, d) = tokio::join!(l_task, d_task);
     let (d, dialer_outcome) = match d {
@@ -224,7 +224,7 @@ async fn attempt_direct_legacy(listener: Peer, dialer: Peer) -> Attempt {
     };
     let d_task = async move {
         sleep(Duration::from_millis(300)).await;
-        connect_direct(d_sock, d_peers, token, tuning).await
+        connect_direct(d_sock, d_peers, token, tuning, None).await
     };
     let (l, d) = tokio::join!(l_task, d_task);
     Attempt {
@@ -579,7 +579,7 @@ async fn same_lan_local_candidates_direct() -> Result<()> {
     };
     let d_task = async move {
         sleep(Duration::from_millis(100)).await;
-        connect_direct(d_sock, vec![l_addr], token, tuning).await
+        connect_direct(d_sock, vec![l_addr], token, tuning, None).await
     };
     let (l, d) = tokio::join!(l_task, d_task);
     prove_bidirectional(l?, d?).await

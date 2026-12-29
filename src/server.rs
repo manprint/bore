@@ -25,6 +25,7 @@ use crate::admin_http::{self, ServerStatus};
 use crate::auth::Authenticator;
 use crate::edge;
 use crate::holepunch;
+use crate::limits::ConnLimits;
 use crate::mux;
 use crate::pool::{self, Carrier, CarrierPool, PendingCarriers, TokenGuard};
 use crate::preauth;
@@ -321,6 +322,7 @@ async fn send_public_udp_offer(
     pending.insert(format!("port:{public_port}"), nonce);
     control
         .send(ServerMessage::PublicUdp {
+            cert: crate::holepunch::local_cert_fingerprint(),
             port: quic_port,
             nonce,
             tuning,
@@ -531,6 +533,9 @@ pub struct Server {
     /// Control connections that have not identified themselves yet.
     pre_auth: Arc<preauth::Gate>,
 
+    /// Per-tunnel and per-address connection caps.
+    limits: Arc<ConnLimits>,
+
     /// Explicit capacity for `pre_auth`; `None` = derived in `listen`.
     max_pending: Option<usize>,
 
@@ -726,6 +731,7 @@ impl Server {
         assert!(!port_range.is_empty(), "must provide at least one port");
         let port_range_str = format!("{}-{}", port_range.start(), port_range.end());
         let udp_defaults = UdpDirectTuning::default();
+        let conn_rejections = Arc::new(AtomicU64::new(0));
         Server {
             port_range,
             conn_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNS)),
@@ -752,6 +758,7 @@ impl Server {
             control_hsts: Some(DEFAULT_CONTROL_HSTS.to_string()),
             require_tls: false,
             pre_auth: preauth::Gate::new(MAX_PENDING_BEFORE_LISTEN),
+            limits: ConnLimits::new(Arc::clone(&conn_rejections)),
             max_pending: None,
             vhost_registry: VhostRegistry::default(),
             ssh_jump_base_domain: None,
@@ -788,7 +795,7 @@ impl Server {
             total_tx_bytes: Arc::new(AtomicU64::new(0)),
             total_rx_bytes: Arc::new(AtomicU64::new(0)),
             auth_failures: Arc::new(AtomicU64::new(0)),
-            conn_rejections: Arc::new(AtomicU64::new(0)),
+            conn_rejections: Arc::clone(&conn_rejections),
             direct_fallbacks: Arc::new(AtomicU64::new(0)),
             udp_direct_permits: None,
             udp_direct_slots_total: None,
@@ -802,6 +809,8 @@ impl Server {
                 port_range: port_range_str,
                 control_port: CONTROL_PORT,
                 max_conns: DEFAULT_MAX_CONNS as u32,
+                max_conns_per_tunnel: 0,
+                max_conns_per_ip: 0,
                 max_carriers: DEFAULT_MAX_CARRIERS,
                 bind_addr: "0.0.0.0".into(),
                 bind_tunnels: "0.0.0.0".into(),
@@ -978,6 +987,18 @@ impl Server {
     /// Enable TLS on the control connection using the given acceptor.
     pub fn set_tls(&mut self, acceptor: TlsAcceptor) {
         self.tls = Some(acceptor);
+    }
+
+    /// Cap the concurrent connections of each vhost and public tunnel (`0` =
+    /// no cap, the default).
+    pub fn set_max_conns_per_tunnel(&mut self, cap: usize) {
+        self.limits.set_per_tunnel(cap);
+    }
+
+    /// Cap the concurrent visitor connections of one source address across
+    /// vhosts and public tunnels (`0` = no cap, the default).
+    pub fn set_max_conns_per_ip(&mut self, cap: usize) {
+        self.limits.set_per_ip(cap);
     }
 
     /// Override how many control connections may be unidentified at once. The
@@ -1594,7 +1615,7 @@ impl Server {
             self.bind_domain.clone(),
             Arc::clone(&self.reserved_vhost_label),
         )?;
-        self.ssh_gateway = Some(Arc::new(gateway));
+        self.ssh_gateway = Some(Arc::new(gateway.with_limits(Arc::clone(&self.limits))));
         let view = Arc::make_mut(&mut self.config_view);
         view.ssh_gateway = true;
         view.ssh_port = view_port;
@@ -2723,6 +2744,7 @@ impl Server {
                 self.serve_carrier(control, opener, token).await
             }
             Some(ClientMessage::HelloSecret {
+                quic_cert,
                 ctrl_heartbeat_ms,
                 client_version,
                 id,
@@ -2773,6 +2795,7 @@ impl Server {
                     },
                     self.secret_ctrl_timeout,
                     reaper(ctrl_heartbeat_ms),
+                    crate::holepunch::sanitize_cert_fingerprint(quic_cert),
                 )
                 .await
             }
@@ -2860,6 +2883,43 @@ impl Server {
                         .await;
                     return Ok(());
                 };
+                // The live config: a reload changes what new registrations need.
+                let (key, control_host) = match &self.vhost_config {
+                    Some(cfg) => {
+                        let cfg = cfg.read().unwrap().clone();
+                        (
+                            vhost::reservation_key(&cfg, &subdomain).cloned(),
+                            vhost::control_host_reason(
+                                &subdomain,
+                                &cfg.base_domain,
+                                self.bind_domain.as_deref(),
+                            ),
+                        )
+                    }
+                    None => (None, None),
+                };
+                if let Some(reason) = control_host {
+                    warn!(%reason, "vhost registration rejected");
+                    let _ = control.send(ServerMessage::Error(reason)).await;
+                    return Ok(());
+                }
+                if let Some(key) = key {
+                    if let Err(err) = Authenticator::new(key.expose())
+                        .server_handshake(&mut control)
+                        .await
+                    {
+                        warn!(%subdomain, %err, "vhost registration rejected: reservation key");
+                        self.auth_failures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = control
+                            .send(ServerMessage::Error(format!(
+                                "subdomain '{subdomain}' is reserved: wrong or missing \
+                                 reservation key"
+                            )))
+                            .await;
+                        return Ok(());
+                    }
+                }
                 if let Some(reason) =
                     vhost::reserved_label_reason(&subdomain, &self.reserved_vhost_label)
                 {
@@ -2901,6 +2961,7 @@ impl Server {
                     auto_carriers,
                     reaper(ctrl_heartbeat_ms),
                     crate::admin::sanitize_client_version(&client_version),
+                    Arc::clone(&self.limits),
                 )
                 .await
             }
@@ -3044,6 +3105,7 @@ impl Server {
                 .await
             }
             Some(ClientMessage::HelloVpn {
+                quic_cert,
                 id,
                 advertised,
                 addr,
@@ -3088,6 +3150,7 @@ impl Server {
                         nat_udp_preferred_port,
                         reaper(ctrl_heartbeat_ms),
                         crate::admin::sanitize_client_version(&client_version),
+                        crate::holepunch::sanitize_cert_fingerprint(quic_cert),
                     )
                     .await;
                 }
@@ -3105,7 +3168,7 @@ impl Server {
                     nat_udp_preferred_port,
                 );
                 #[cfg(not(feature = "vpn"))]
-                let _ = (&advertised, &addr, &notes, &client_version); // Suppress unused warnings when vpn feature is off
+                let _ = (&advertised, &addr, &notes, &client_version, &quic_cert); // Suppress unused warnings when vpn feature is off
                 warn!(%id, "vpn not enabled on this server");
                 let _ = control
                     .send(ServerMessage::VpnError(
@@ -3260,8 +3323,10 @@ impl Server {
         let pool = Arc::new(CarrierPool::new(mux::LinkOpener::Mux(opener)));
         // Per-tunnel connection cap: the client's `--max-conns`, never above the
         // server's. `0` (a client that predates the field) means no tunnel cap.
-        let tunnel_permits = (opts.max_conns != 0)
-            .then(|| Arc::new(Semaphore::new(opts.max_conns.min(self.max_conns.max(1)))));
+        // `--max-conns-per-tunnel` lowers it further.
+        let tunnel_cap = self.limits.tunnel_cap(opts.max_conns);
+        let tunnel_permits = (tunnel_cap != 0)
+            .then(|| Arc::new(Semaphore::new(tunnel_cap.min(self.max_conns.max(1)))));
         let mut carrier_rx = if opts.carriers > 1 {
             let extra = effective - 1;
             let token = Uuid::new_v4().to_string();
@@ -3563,6 +3628,11 @@ impl Server {
                         },
                         None => None,
                     };
+                    let Some(ip_slot) = self.limits.try_ip(addr.ip()) else {
+                        self.limits.refused();
+                        debug!(?addr, ?port, "address at --max-conns-per-ip, dropping");
+                        continue;
+                    };
                     debug!(?addr, ?port, "new connection");
 
                     // The relay carrier is chosen where the relay is used, not
@@ -3594,6 +3664,7 @@ impl Server {
                     tokio::spawn(async move {
                         let _permit = permit;
                         let _tunnel_permit = tunnel_permit;
+                        let _ip_slot = ip_slot;
                         let _active = ActiveGuard::new(active);
                         // Extract webserver_log before opts is moved (Phase 3).
                         let client_wants_logging = opts.webserver_log;

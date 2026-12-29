@@ -1490,6 +1490,10 @@ pub enum ClientMessage {
         /// predates the field reads as empty, i.e. "not reported".
         #[serde(default)]
         client_version: String,
+        /// SHA-256 of this process's QUIC certificate (hex), which the server
+        /// passes to the peer that will dial it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quic_cert: Option<String>,
     },
 
     /// Connect as a consumer of a named secret tunnel; data substreams opened on
@@ -1766,6 +1770,10 @@ pub enum ClientMessage {
         /// predates the field reads as empty, i.e. "not reported".
         #[serde(default)]
         client_version: String,
+        /// SHA-256 of this process's QUIC certificate (hex), which the server
+        /// passes to the peer that will dial it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quic_cert: Option<String>,
     },
 
     /// Connect as the connector for a VPN link id.
@@ -2046,6 +2054,10 @@ pub enum ServerMessage {
         /// shape as `VpnReady.admin_v2`, for the same reason.
         #[serde(default)]
         path_report: bool,
+        /// For the dialing peer: SHA-256 of the listening peer's QUIC certificate
+        /// (hex), to pin. Absent when either side predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_cert: Option<String>,
     },
 
     /// Provider-selected STUN server hint returned to a consumer before it
@@ -2080,6 +2092,10 @@ pub enum ServerMessage {
         /// Direct-UDP transport tuning requested by the server.
         #[serde(default)]
         tuning: UdpDirectTuning,
+        /// SHA-256 of the server's QUIC certificate (hex), for the client to pin.
+        /// Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<String>,
     },
 
     /// Offer the QUIC direct path to a public-tunnel client that requested `--udp`.
@@ -2091,6 +2107,10 @@ pub enum ServerMessage {
         /// Direct-UDP transport tuning requested by the server.
         #[serde(default)]
         tuning: UdpDirectTuning,
+        /// SHA-256 of the server's QUIC certificate (hex), for the client to pin.
+        /// Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<String>,
     },
 
     /// Acknowledge a native SSH jump registration.
@@ -2110,6 +2130,10 @@ pub enum ServerMessage {
         /// Direct-UDP transport tuning requested by the server.
         #[serde(default)]
         tuning: UdpDirectTuning,
+        /// SHA-256 of the server's QUIC certificate (hex), for the client to pin.
+        /// Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<String>,
     },
 
     /// A `bore test-udp` peer is registered and waiting for another peer with the
@@ -2519,6 +2543,7 @@ impl ControlFrameSummary for ServerMessage {
                 peer_id,
                 v2,
                 path_report,
+                peer_cert: _,
             } => {
                 format!(
                     "UdpPunch {{ nonce={}, peer={:?}, peer_selected_stun={}, tuning={{ {} }}, peer_id={}, path_report={path_report}, v2={} }}",
@@ -2556,6 +2581,7 @@ impl ControlFrameSummary for ServerMessage {
                 port,
                 nonce,
                 tuning,
+                cert: _,
             } => {
                 format!(
                     "VhostUdp {{ port={}, nonce={}, tuning={{ {} }} }}",
@@ -2568,6 +2594,7 @@ impl ControlFrameSummary for ServerMessage {
                 port,
                 nonce,
                 tuning,
+                cert: _,
             } => {
                 format!(
                     "PublicUdp {{ port={}, nonce={}, tuning={{ {} }} }}",
@@ -2583,6 +2610,7 @@ impl ControlFrameSummary for ServerMessage {
                 port,
                 nonce: _,
                 tuning,
+                cert: _,
             } => {
                 format!(
                     "SshJumpUdp {{ port={}, nonce=<redacted>, tuning={{ {} }} }}",
@@ -3028,6 +3056,7 @@ mod tests {
         .expect("legacy HelloSecret must still deserialize");
         match msg {
             ClientMessage::HelloSecret {
+                quic_cert: None,
                 id,
                 carriers,
                 udp,
@@ -3482,7 +3511,9 @@ mod tests {
                 ctrl_heartbeat_ms, ..
             }
             | ClientMessage::HelloSecret {
-                ctrl_heartbeat_ms, ..
+                quic_cert: None,
+                ctrl_heartbeat_ms,
+                ..
             }
             | ClientMessage::ConnectSecret {
                 ctrl_heartbeat_ms, ..
@@ -3552,6 +3583,7 @@ mod tests {
         .unwrap();
         match msg {
             ServerMessage::UdpPunch {
+                peer_cert: None,
                 nonce,
                 peer,
                 peer_selected_stun,
@@ -3652,6 +3684,7 @@ mod tests {
             |i: u16| -> SocketAddr { format!("203.111.222.133:{}", 40_000 + i).parse().unwrap() };
         let peers: Vec<SocketAddr> = (0..16).map(addr).collect();
         let msg = ServerMessage::UdpPunch {
+            peer_cert: None,
             nonce: [255; UDP_NONCE_LEN],
             peer: peers.clone(),
             peer_selected_stun: Some("stun.some-long-hostname.example.com:3478".into()),
@@ -3705,6 +3738,7 @@ mod tests {
     #[test]
     fn udp_punch_v2_wire_matrix() {
         let with_v2 = ServerMessage::UdpPunch {
+            peer_cert: None,
             nonce: [1; UDP_NONCE_LEN],
             peer: vec!["198.51.100.1:4000".parse().unwrap()],
             peer_selected_stun: None,
@@ -3736,6 +3770,7 @@ mod tests {
         // Rider WITH an adaptive plan (Fase 3) round-trips, and an old
         // (Fase 1/2) client deserializes it fine — plan is serde(default).
         let with_plan = ServerMessage::UdpPunch {
+            peer_cert: None,
             nonce: [1; UDP_NONCE_LEN],
             peer: vec!["198.51.100.1:4000".parse().unwrap()],
             peer_selected_stun: None,
@@ -3774,6 +3809,7 @@ mod tests {
         }
 
         let legacy = ServerMessage::UdpPunch {
+            peer_cert: None,
             nonce: [1; UDP_NONCE_LEN],
             peer: vec![],
             peer_selected_stun: None,
@@ -3862,6 +3898,7 @@ mod tests {
     #[test]
     fn vhost_udp_round_trips() {
         let msg = ServerMessage::VhostUdp {
+            cert: None,
             port: 443,
             nonce: [7; UDP_NONCE_LEN],
             tuning: UdpDirectTuning::default(),
@@ -3871,6 +3908,7 @@ mod tests {
         let decoded: ServerMessage = serde_json::from_str(&encoded).unwrap();
         match decoded {
             ServerMessage::VhostUdp {
+                cert: None,
                 port,
                 nonce,
                 tuning,
@@ -4026,6 +4064,7 @@ fn vhost_ready_round_trips() {
 #[test]
 fn serde_roundtrip_vpn_messages() {
     let msg = ClientMessage::HelloVpn {
+        quic_cert: None,
         id: "test".into(),
         advertised: vec![Ipv4Net {
             addr: "10.0.0.0".parse().unwrap(),
@@ -4087,6 +4126,7 @@ fn t_vpnwire_old_hello_deserializes_with_defaults() {
     let json = r#"{"HelloVpn":{"id":"test","advertised":[],"addr":"Pool","notes":null,"carriers":1,"max_clients":0}}"#;
     let msg: ClientMessage = serde_json::from_str(json).unwrap();
     if let ClientMessage::HelloVpn {
+        quic_cert: None,
         relay_only,
         pin_mtu,
         mtu,
@@ -4111,6 +4151,7 @@ fn t_vpnwire_old_hello_deserializes_with_defaults() {
 fn t_vpnwire_hello_roundtrip_with_flags() {
     // New client sends HelloVpn with all display flags set; roundtrip preserves them.
     let msg = ClientMessage::HelloVpn {
+        quic_cert: None,
         id: "test".to_string(),
         advertised: vec![],
         addr: VpnAddrRequest::Pool,
@@ -4130,6 +4171,7 @@ fn t_vpnwire_hello_roundtrip_with_flags() {
     let json = serde_json::to_string(&msg).unwrap();
     let back: ClientMessage = serde_json::from_str(&json).unwrap();
     if let ClientMessage::HelloVpn {
+        quic_cert: None,
         relay_only,
         pin_mtu,
         mtu,
@@ -4253,7 +4295,9 @@ fn vpn_liveness_fields_default_and_roundtrip() {
     let legacy_hello = r#"{"HelloVpn":{"id":"l","advertised":[],"addr":"Pool","notes":null}}"#;
     match serde_json::from_str::<ClientMessage>(legacy_hello).unwrap() {
         ClientMessage::HelloVpn {
-            ctrl_heartbeat_ms, ..
+            quic_cert: None,
+            ctrl_heartbeat_ms,
+            ..
         } => assert_eq!(ctrl_heartbeat_ms, 0),
         other => panic!("unexpected {other:?}"),
     }
@@ -4328,6 +4372,7 @@ fn hello_vpn_serde_roundtrip_with_and_without_max_clients() {
 
     // Test roundtrip with max_clients set
     let msg = ClientMessage::HelloVpn {
+        quic_cert: None,
         id: "hub1".to_string(),
         advertised: vec!["192.168.0.0/24".parse().unwrap()],
         addr: VpnAddrRequest::Pool,
@@ -4498,6 +4543,7 @@ fn ssh_jump_wire_roundtrip_bounds_and_redaction() {
     assert!(matches!(back, ServerMessage::SshJumpReady { port: 22, .. }));
 
     let udp = ServerMessage::SshJumpUdp {
+        cert: None,
         port: 443,
         nonce: [0xabu8; UDP_NONCE_LEN],
         tuning: UdpDirectTuning::default(),
@@ -4730,5 +4776,35 @@ fn hello_vhost_serde_omits_default_policy() {
             assert!(https_policy.is_none());
         }
         _ => panic!("unexpected variant"),
+    }
+}
+
+#[cfg(test)]
+mod cert_pin_wire_tests {
+    use super::*;
+
+    /// An older peer omits the field and ignores it: both directions decode.
+    #[test]
+    fn certificate_fingerprints_are_optional_on_the_wire() {
+        let old = r#"{"PublicUdp":{"port":443,"nonce":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#;
+        let Ok(ServerMessage::PublicUdp { cert: None, .. }) = serde_json::from_str(old) else {
+            panic!("an offer without a fingerprint must decode");
+        };
+        let new = ServerMessage::PublicUdp {
+            port: 443,
+            nonce: [0; UDP_NONCE_LEN],
+            tuning: Default::default(),
+            cert: Some("ab".repeat(32)),
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains("\"cert\""), "{json}");
+        let without = serde_json::to_string(&ServerMessage::PublicUdp {
+            port: 443,
+            nonce: [0; UDP_NONCE_LEN],
+            tuning: Default::default(),
+            cert: None,
+        })
+        .unwrap();
+        assert!(!without.contains("cert"), "{without}");
     }
 }

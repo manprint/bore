@@ -95,6 +95,8 @@ sha2 = "0.11.1"
 socket2 = "0.6.4"
 blake3 = "1.5.5"
 httparse = "1.8"
+# SIMD byte search for the response-header rewrite (already in the tree).
+memchr = "2.7"
 hyper = { version = "1.10.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.3"

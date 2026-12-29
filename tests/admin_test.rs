@@ -186,6 +186,7 @@ async fn admin_data_reflects_live_tunnels() -> Result<()> {
             https_policy: None,
             backend_tls: false,
             backend_tls_sni: None,
+            ..Default::default()
         },
         None,
     )
@@ -435,6 +436,8 @@ fn t_views_serialize_stable() {
         port_range: "5000-6000".into(),
         control_port: 7835,
         max_conns: 100,
+        max_conns_per_tunnel: 0,
+        max_conns_per_ip: 0,
         max_carriers: 4,
         bind_addr: "0.0.0.0".into(),
         bind_tunnels: "0.0.0.0".into(),
@@ -1152,6 +1155,7 @@ async fn t_client_version_reported_end_to_end() -> Result<()> {
             https_policy: None,
             backend_tls: false,
             backend_tls_sni: None,
+            ..Default::default()
         },
         None,
     )

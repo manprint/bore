@@ -1149,6 +1149,8 @@ async fn establish_direct(
                 token,
                 tuning,
                 None,
+                // No user data crosses a diagnostic connection: nothing to pin.
+                None,
             )
             .await
             .context("diagnostic dialer check round")?;
@@ -1169,7 +1171,7 @@ async fn establish_direct(
             .context("timed out waiting for direct QUIC peer")??)
         }
         (UdpTestRole::Dialer, None) => {
-            holepunch::connect_direct(socket, peer_candidates, token, tuning).await
+            holepunch::connect_direct(socket, peer_candidates, token, tuning, None).await
         }
     }
 }

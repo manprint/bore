@@ -959,7 +959,7 @@ async fn udp_connect_budget_bounded() {
     let tuning = bore_cli::shared::UdpDirectTuning::default();
 
     let start = std::time::Instant::now();
-    let res = holepunch::connect_direct(socket, peers, token, tuning).await;
+    let res = holepunch::connect_direct(socket, peers, token, tuning, None).await;
     let elapsed = start.elapsed();
 
     assert!(res.is_err(), "dial to dead candidates must fail");

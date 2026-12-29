@@ -203,6 +203,7 @@ async fn secret_provider_basic_auth_rejects_and_allows() -> Result<()> {
             https_policy: None,
             backend_tls: false,
             backend_tls_sni: None,
+            ..Default::default()
         },
         None,
     )
@@ -382,6 +383,7 @@ async fn secret_provider_basic_auth_gates_webdav_and_idle() -> Result<()> {
             https_policy: None,
             backend_tls: false,
             backend_tls_sni: None,
+            ..Default::default()
         },
         None,
     )

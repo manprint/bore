@@ -415,6 +415,15 @@ enum Command {
         #[clap(long, value_name = "ID", env = "BORE_VHOST_ID")]
         id: String,
 
+        /// Key of a subdomain the server reserves with one (`key:` in vhost.yml).
+        #[clap(
+            long,
+            value_name = "KEY",
+            env = "BORE_RESERVATION_KEY",
+            hide_env_values = true
+        )]
+        reservation_key: Option<String>,
+
         /// Address of the remote bore server.
         #[clap(short, long, value_name = "ADDR", env = "BORE_SERVER", default_value = DEFAULT_SERVER)]
         to: String,
@@ -630,6 +639,26 @@ enum Command {
         /// (one budget shared by every tunnel).
         #[clap(long, value_name = "N", default_value_t = bore_cli::server::DEFAULT_MAX_CONNS, env = "BORE_MAX_CONNS")]
         max_conns: usize,
+
+        /// Cap the concurrent connections of each vhost and public tunnel, so
+        /// one of them cannot take all of --max-conns. 0 = no cap.
+        #[clap(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            env = "BORE_MAX_CONNS_PER_TUNNEL"
+        )]
+        max_conns_per_tunnel: usize,
+
+        /// Cap the concurrent visitor connections of one source address (IPv6:
+        /// one /64) across vhosts and public tunnels. 0 = no cap.
+        #[clap(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            env = "BORE_MAX_CONNS_PER_IP"
+        )]
+        max_conns_per_ip: usize,
 
         /// Maximum number of parallel TCP carrier connections the server grants
         /// to one server-managed carrier pool (public tunnels, secret providers,
@@ -2220,6 +2249,7 @@ async fn dispatch(command: Command) -> Result<()> {
                         // never originate TLS to the local backend.
                         backend_tls: false,
                         backend_tls_sni: None,
+                        reservation_key: None,
                     };
                     let gather = bore_cli::holepunch::GatherOptions {
                         port_map: upnp,
@@ -2745,6 +2775,8 @@ async fn dispatch(command: Command) -> Result<()> {
             max_port,
             secret,
             max_conns,
+            max_conns_per_tunnel,
+            max_conns_per_ip,
             max_carriers,
             control_port,
             bind_domain,
@@ -2918,6 +2950,8 @@ async fn dispatch(command: Command) -> Result<()> {
                 web_fds.unwrap_or(0),
             );
             server.set_max_conns(max_conns);
+            server.set_max_conns_per_tunnel(max_conns_per_tunnel);
+            server.set_max_conns_per_ip(max_conns_per_ip);
             server.set_max_carriers(max_carriers);
             let mut udp_tuning = parse_udp_tuning(
                 &udp_stream_receive_window,
@@ -3108,6 +3142,8 @@ async fn dispatch(command: Command) -> Result<()> {
                 port_range: format!("{}-{}", min_port, max_port),
                 control_port,
                 max_conns: max_conns as u32,
+                max_conns_per_tunnel: max_conns_per_tunnel as u32,
+                max_conns_per_ip: max_conns_per_ip as u32,
                 max_carriers,
                 bind_addr: bind_addr.to_string(),
                 bind_tunnels: bind_tunnels.unwrap_or(bind_addr).to_string(),
@@ -3266,6 +3302,7 @@ async fn dispatch(command: Command) -> Result<()> {
             target,
             subdomain,
             id,
+            reservation_key,
             to,
             secret,
             insecure,
@@ -3293,6 +3330,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 // tunnel to a local HTTPS backend, server-side TLS client.
                 backend_tls,
                 backend_tls_sni,
+                reservation_key,
             };
 
             // Build access logger for vhost provider.

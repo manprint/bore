@@ -4464,3 +4464,59 @@ async fn t_ssh_dmx10_pre_auth_eviction_closes_silent_sessions_only() -> Result<(
     ssh_child.kill().await.ok();
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// T-SSH-VH-KEY — a reservation with a `key` needs no key over SSH: its
+// `client_id` is compared with the identity the login proved (the key comment),
+// so the owner gets it and anybody else does not.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ssh_vh_key_reservation_follows_the_proven_identity() -> Result<()> {
+    let _g = SERIAL_GUARD.lock().await;
+    skip_without_ssh_cli!();
+    wait_port(CONTROL_PORT, false).await;
+
+    let dir = tempfile::tempdir()?;
+    let host_key = gen_keypair(dir.path(), "host_key").await?;
+    // `gen_keypair` writes the comment `gwtest`: that is the login's identity.
+    let client_priv = gen_keypair(dir.path(), "client").await?;
+    write_authorized_keys(dir.path(), &client_priv, None)?;
+
+    let http_port = free_port().await?;
+    let mut cfg = bore_cli::vhost::parse_config(
+        "base_domain: bore.sshtest\nmode: http\nreservations:\n  - client_id: gwtest\n    subdomain: mine\n    key: a-long-enough-reservation-key\n  - client_id: someone-else\n    subdomain: theirs\n    key: a-long-enough-reservation-key\n",
+    )?;
+    cfg.http_port = http_port;
+    let gw_port = start_gateway_server_vhost(host_key, dir.path().to_path_buf(), cfg).await?;
+
+    let svc_port = spawn_http_stub("over-ssh").await?;
+    let mut child = Command::new("ssh")
+        .args(ssh_args_raw(
+            gw_port,
+            &client_priv,
+            &[
+                format!("vhost/theirs:0:127.0.0.1:{svc_port}"),
+                format!("vhost/mine:0:127.0.0.1:{svc_port}"),
+            ],
+            Some("id=someone-else"),
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ssh (T-SSH-VH-KEY)")?;
+
+    wait_admin_data_contains("mine").await?;
+    let mine = send_http(http_port, "mine.bore.sshtest", "/").await?;
+    assert!(mine.contains("over-ssh"), "the owner was refused: {mine}");
+    time::sleep(Duration::from_millis(500)).await;
+    let theirs = send_http(http_port, "theirs.bore.sshtest", "/").await?;
+    assert!(
+        theirs.contains("502"),
+        "`id=` claimed someone else's label: {theirs}"
+    );
+    child.kill().await.ok();
+    Ok(())
+}

@@ -90,6 +90,50 @@ pub struct Reservation {
     /// Extra response headers injected for this subdomain.
     #[serde(default)]
     pub response_headers: BTreeMap<String, String>,
+    /// Secret the client must also prove it holds (`--reservation-key`). Without
+    /// it the reservation only checks `client_id`, which the client declares.
+    #[serde(default)]
+    pub key: Option<ReservationKey>,
+}
+
+/// A reservation's secret: never printed, never serialised.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct ReservationKey(String);
+
+impl ReservationKey {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ReservationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReservationKey(***)")
+    }
+}
+
+/// The key `subdomain` is reserved with, if any.
+pub(crate) fn reservation_key<'a>(
+    cfg: &'a VhostConfig,
+    subdomain: &str,
+) -> Option<&'a ReservationKey> {
+    cfg.reservations
+        .iter()
+        .find(|r| r.subdomain == subdomain)
+        .and_then(|r| r.key.as_ref())
+}
+
+/// A provider registering the server's own hostname (`--bind-domain`) would
+/// receive the requests meant for the server, admin token included.
+pub(crate) fn control_host_reason(
+    label: &str,
+    base_domain: &str,
+    control_host: Option<&str>,
+) -> Option<String> {
+    control_host?
+        .eq_ignore_ascii_case(&format!("{label}.{base_domain}"))
+        .then(|| format!("subdomain '{label}' is this server's own hostname (--bind-domain)"))
 }
 
 /// Frontend mode as expressed in `vhost.yml` (or via CLI override).
@@ -192,6 +236,19 @@ impl VhostOverrides {
 /// Parse a `vhost.yml` string into a [`VhostConfig`].
 pub fn parse_config(yaml: &str) -> Result<VhostConfig> {
     let cfg: VhostConfig = serde_saphyr::from_str(yaml)?;
+    for reservation in &cfg.reservations {
+        match reservation.key.as_ref().map(|k| k.expose().len()) {
+            Some(0) => anyhow::bail!(
+                "reservation '{}' has an empty key; remove it or set one",
+                reservation.subdomain
+            ),
+            Some(n) if n < 16 => warn!(
+                subdomain = %reservation.subdomain,
+                "reservation key shorter than 16 characters: use a longer random one"
+            ),
+            _ => {}
+        }
+    }
     Ok(cfg)
 }
 
@@ -467,6 +524,8 @@ pub struct VhostEntry {
     pub last_path: std::sync::atomic::AtomicU8,
     /// Live count of connections currently proxied through this vhost subdomain.
     pub active: Arc<AtomicUsize>,
+    /// Server caps on this vhost and on a visitor address.
+    pub(crate) limits: Arc<crate::limits::ConnLimits>,
     /// The carrier count the server currently WANTS in this provider's pool
     /// (phase 03.3). Equals the operator's resolved `--carriers` for every
     /// non-auto tunnel and never moves; for an auto tunnel it is the live target
@@ -965,6 +1024,7 @@ async fn send_vhost_udp_offer(
     pending_vhost_udp.insert(subdomain.to_string(), nonce);
     control
         .send(ServerMessage::VhostUdp {
+            cert: crate::holepunch::local_cert_fingerprint(),
             port,
             nonce,
             tuning,
@@ -1008,6 +1068,7 @@ pub async fn serve_vhost_provider(
     auto_carriers: bool,
     transport: Option<crate::liveness::TransportReaper>,
     client_version: Option<String>,
+    limits: Arc<crate::limits::ConnLimits>,
 ) -> Result<()> {
     // Validate against live config (resolve_route checks reservations).
     let cfg = vhost_config.read().unwrap().clone();
@@ -1055,6 +1116,7 @@ pub async fn serve_vhost_provider(
         Entry::Vacant(slot) => {
             let pool = Arc::new(CarrierPool::new(mux::LinkOpener::Mux(opener)));
             let entry = Arc::new(VhostEntry {
+                limits,
                 pool: Arc::clone(&pool),
                 request_headers,
                 response_headers,
@@ -1508,6 +1570,19 @@ pub async fn relay_vhost(
         return send_head_too_large(public).await;
     }
 
+    // `--max-conns-per-ip` and `--max-conns-per-tunnel`, before a provider link
+    // is spent on the connection. Both guards live as long as the relay.
+    let Some(_ip_slot) = entry.limits.try_ip(addr.ip()) else {
+        entry.limits.refused();
+        debug!(subdomain, %addr, "vhost 429: address at --max-conns-per-ip");
+        return send_status(public, "429 Too Many Requests").await;
+    };
+    let Some(_guard) = crate::admin::ActiveGuard::try_new(active, entry.limits.per_tunnel()) else {
+        entry.limits.refused();
+        debug!(subdomain, "vhost 503: tunnel at --max-conns-per-tunnel");
+        return send_status(public, "503 Service Unavailable").await;
+    };
+
     // Caller IP forwarding (Phase 3), computed up front so every branch below
     // can announce readiness with it.
     let forward_ip = if entry.webserver_log {
@@ -1648,8 +1723,6 @@ pub async fn relay_vhost(
         .await?;
     drop(rewritten);
 
-    let _guard = crate::admin::ActiveGuard::new(active);
-
     // Count bytes LIVE as they flow (per-subdomain + global), not only on
     // close, so the admin Vhost TX/RX columns update for open connections.
     // Wrapping the public side captures both directions: request bytes are
@@ -1700,7 +1773,7 @@ pub async fn relay_vhost(
         return Ok(());
     }
 
-    relay_response_injected(public, provider, &entry.response_headers).await
+    relay_response_injected(public, provider, &entry.response_headers, &head).await
 }
 
 /// Hand the tap the request head that was consumed before it was attached, so
@@ -1733,65 +1806,92 @@ fn inject_consumed_head<S: AsyncRead + AsyncWrite + Unpin>(
     tap.inject_pending_request(method, path, version, referer, user_agent, body_len);
 }
 
+/// Splice a connection whose responses get `inject` headers. `sent` is what was
+/// already forwarded to the origin: the first request head and whatever came
+/// with it.
 async fn relay_response_injected(
     public: impl AsyncRead + AsyncWrite + Unpin,
     provider: impl AsyncRead + AsyncWrite + Unpin,
     inject: &[(String, String)],
+    sent: &[u8],
 ) -> Result<()> {
     let (mut public_read, mut public_write) = tokio::io::split(public);
     let (mut provider_read, mut provider_write) = tokio::io::split(provider);
+    let (mut requests, mut responses) = crate::http_inject::injection(inject);
+    requests.observe(sent);
 
     let forward_request =
-        async { copy_one_direction_with_shutdown(&mut public_read, &mut provider_write).await };
+        copy_one_direction_with_shutdown(&mut public_read, &mut provider_write, |bytes| {
+            requests.observe(bytes)
+        });
 
     let forward_response = async {
-        let mut response_head = read_head_async(&mut provider_read).await?;
-        // Interim responses pass through untouched: the headers belong to the
-        // final one, which may already be in the same read. Flushed at once,
-        // because the peer may hold its body back until it sees them.
-        while let Some(end) =
-            head_len(&response_head).filter(|_| is_interim_response(&response_head))
-        {
-            public_write.write_all(&response_head[..end]).await?;
+        let mut buf = vec![0u8; SPLICE_START_SIZE.min(proxy_buffer_size())];
+        let mut scratch = Vec::new();
+        let mut answered = false;
+        loop {
+            let read = provider_read.read(&mut buf).await?;
+            if read == 0 {
+                break;
+            }
+            answered = true;
+            public_write
+                .write_all(responses.feed(&buf[..read], &mut scratch))
+                .await?;
+            // Before parking on the next read, always (see the I-VH flush
+            // invariant).
             public_write.flush().await?;
-            response_head.drain(..end);
-            read_head_into(&mut provider_read, &mut response_head).await?;
+            grow_when_filled(&mut buf, read);
         }
-        if response_head.is_empty() {
-            // Phase 05.2, the header-injection path's half of the same failure:
-            // no response head at all means the provider never reached its
-            // origin. Written and FLUSHED through the same writer the injected
-            // head uses, which is the path that flushes before parking (I-VH
-            // flush invariant) — a small unflushed write here would hang the
-            // client instead of telling it what happened.
-            send_origin_unreachable(&mut public_write).await;
+        if answered {
+            public_write.write_all(&responses.finish()).await?;
         } else {
-            let rewritten = rewrite_head(&response_head, inject);
-            public_write.write_all(&rewritten).await?;
-            public_write.flush().await?;
+            // Phase 05.2, the header-injection path's half of the same failure:
+            // no response at all means the provider never reached its origin.
+            send_origin_unreachable(&mut public_write).await;
         }
-
-        copy_one_direction_with_shutdown(&mut provider_read, &mut public_write).await
+        public_write.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
     };
 
-    let (_, _) = tokio::try_join!(forward_request, forward_response)?;
+    tokio::try_join!(forward_request, forward_response)?;
     Ok(())
 }
 
-async fn copy_one_direction_with_shutdown<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
+/// First size of a splice buffer. Most exchanges are a few KiB, and zeroing two
+/// full proxy buffers for each new connection is most of its CPU cost.
+const SPLICE_START_SIZE: usize = 16 * 1024;
+
+/// A read that filled the buffer is a bulk transfer: take the full proxy buffer.
+fn grow_when_filled(buf: &mut Vec<u8>, read: usize) {
+    let full = proxy_buffer_size();
+    if read == buf.len() && read < full {
+        buf.resize(full, 0);
+    }
+}
+
+/// Copy until EOF, showing every chunk to `observe` before it is forwarded,
+/// then half-close.
+async fn copy_one_direction_with_shutdown<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; proxy_buffer_size()];
+    let mut buf = vec![0u8; SPLICE_START_SIZE.min(proxy_buffer_size())];
     loop {
         let read = reader.read(&mut buf).await?;
         if read == 0 {
             writer.shutdown().await?;
             return Ok(());
         }
+        observe(&buf[..read]);
         writer.write_all(&buf[..read]).await?;
         writer.flush().await?;
+        grow_when_filled(&mut buf, read);
     }
 }
 
@@ -1807,8 +1907,8 @@ where
 /// `\r\n\r\n` terminator (e.g. it was truncated at the read cap), no rewrite is
 /// attempted and the bytes are returned unchanged so the stream never desyncs.
 ///
-/// **MVP limitation:** only the first parsed HTTP head on that direction is rewritten.
-/// Subsequent keep-alive heads are spliced raw.
+/// Request heads are rewritten once per connection (the first one); response heads
+/// are rewritten every time, see [`crate::http_inject`].
 pub fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
     // Locate the end of the header block. Everything after it is body bytes that
     // must be forwarded as-is; without a complete terminator, do not rewrite.
@@ -1821,7 +1921,14 @@ pub fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(head.len() + 256);
     // Split on LF and strip a trailing CR, so each piece is one header (or the
     // request line) with its line ending removed.
-    let mut lines = headers_region.split(|&b| b == b'\n').map(trim_cr);
+    let mut start = 0;
+    let mut lines = memchr::memchr_iter(b'\n', headers_region)
+        .chain(std::iter::once(headers_region.len()))
+        .map(|end| {
+            let line = &headers_region[start..end];
+            start = end + 1;
+            trim_cr(line)
+        });
 
     // Keep the request line intact.
     if let Some(request_line) = lines.next() {
@@ -1834,7 +1941,7 @@ pub fn rewrite_head(head: &[u8], inject: &[(String, String)]) -> Vec<u8> {
         if line.is_empty() {
             continue;
         }
-        let should_drop = match line.iter().position(|&b| b == b':') {
+        let should_drop = match memchr::memchr(b':', line) {
             Some(colon) => {
                 let name = trim_ascii(&line[..colon]);
                 inject
@@ -2083,28 +2190,24 @@ pub async fn handle_https(
 
 /// Read up to `\r\n\r\n` from any `AsyncRead + Unpin` stream, capped at 16 KiB.
 pub(crate) async fn read_head_async<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(512);
-    read_head_into(stream, &mut buf).await?;
-    Ok(buf)
-}
-
-/// [`read_head_async`] on top of bytes already read into `buf`.
-async fn read_head_into<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> Result<()> {
     use tokio::io::AsyncReadExt;
     const MAX: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
-    // Scan only the newly-read region (plus 3 bytes of overlap) for the
-    // terminator instead of re-scanning the whole buffer each iteration.
-    let mut scan_from = 0;
-    while head_len(&buf[scan_from..]).is_none() && buf.len() < MAX {
+    loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
-        scan_from = buf.len().saturating_sub(3);
+        // Scan only the newly-read region (plus 3 bytes of overlap) for the
+        // terminator instead of re-scanning the whole buffer each iteration.
+        let scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
+        if head_len(&buf[scan_from..]).is_some() || buf.len() >= MAX {
+            break;
+        }
     }
-    Ok(())
+    Ok(buf)
 }
 
 /// Length of the first head in `buf`, terminator included, if it is complete.
@@ -2112,18 +2215,6 @@ fn head_len(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| at + 4)
-}
-
-/// Whether `head` starts with an interim response (`100 Continue`, `103 Early
-/// Hints`), which the real one follows. `101` ends the HTTP exchange, so it is
-/// not one.
-fn is_interim_response(head: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut response = httparse::Response::new(&mut headers);
-    matches!(response.parse(head), Ok(httparse::Status::Complete(_)))
-        && response
-            .code
-            .is_some_and(|code| (100..200).contains(&code) && code != 101)
 }
 
 /// Answer `431` and close. The peer is usually still sending that head, so
@@ -2140,6 +2231,14 @@ async fn send_head_too_large<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -
         tokio::io::copy(&mut stream, &mut tokio::io::sink()),
     )
     .await;
+    Ok(())
+}
+
+/// Send an empty response with `status` and close.
+async fn send_status<S: AsyncWrite + Unpin>(mut stream: S, status: &str) -> Result<()> {
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
     Ok(())
 }
 
@@ -2333,6 +2432,14 @@ mod tests {
     use super::*;
 
     // ── extract_subdomain ──────────────────────────────────────────────────
+
+    #[test]
+    fn an_empty_reservation_key_is_rejected() {
+        let yaml =
+            "base_domain: a.b\nreservations:\n  - client_id: c\n    subdomain: s\n    key: \"\"\n";
+        let error = parse_config(yaml).unwrap_err();
+        assert!(error.to_string().contains("empty key"), "{error}");
+    }
 
     #[test]
     fn extract_subdomain_basic() {
@@ -2651,6 +2758,23 @@ reservations:
             .collect()
     }
 
+    /// The splice buffer starts small and grows on a bulk transfer: nothing may
+    /// be lost or reordered across the change of size.
+    #[tokio::test]
+    async fn copy_grows_its_buffer_without_losing_bytes() {
+        let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let mut source = payload.as_slice();
+        let mut sink = Vec::new();
+        let mut seen = Vec::new();
+        copy_one_direction_with_shutdown(&mut source, &mut sink, |chunk| seen.push(chunk.len()))
+            .await
+            .unwrap();
+        assert_eq!(sink, payload);
+        let full = proxy_buffer_size();
+        assert_eq!(seen[0], SPLICE_START_SIZE.min(full));
+        assert_eq!(seen[1], full.min(payload.len() - seen[0]));
+    }
+
     #[test]
     fn rewrite_head_preserves_request_body() {
         // The head reader can over-read body bytes that arrived in the same TCP
@@ -2732,6 +2856,7 @@ reservations:
         let (a, _b) = tokio::io::duplex(4096);
         let (opener, _acceptor) = mux::client(a);
         VhostEntry {
+            limits: Default::default(),
             pool: Arc::new(CarrierPool::new(mux::LinkOpener::Mux(opener))),
             request_headers: vec![],
             response_headers: vec![],
@@ -3298,7 +3423,11 @@ reservations:
             chunks: [b"first ".to_vec(), b"second".to_vec()].into(),
             eof_when_empty: false,
         };
-        let mut fut = Box::pin(copy_one_direction_with_shutdown(&mut reader, &mut writer));
+        let mut fut = Box::pin(copy_one_direction_with_shutdown(
+            &mut reader,
+            &mut writer,
+            |_| {},
+        ));
         assert!(
             poll_once(&mut fut).is_pending(),
             "keep-alive copy must park on read, not complete"
@@ -3323,7 +3452,11 @@ reservations:
             chunks: [b"payload".to_vec()].into(),
             eof_when_empty: true,
         };
-        let mut fut = Box::pin(copy_one_direction_with_shutdown(&mut reader, &mut writer));
+        let mut fut = Box::pin(copy_one_direction_with_shutdown(
+            &mut reader,
+            &mut writer,
+            |_| {},
+        ));
         match poll_once(&mut fut) {
             Poll::Ready(res) => res.expect("EOF path must complete cleanly"),
             Poll::Pending => panic!("EOF must complete the copy, not park"),
@@ -3361,7 +3494,7 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject));
+        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, b""));
         assert!(
             poll_once(&mut fut).is_pending(),
             "keep-alive relay must park, not complete"
@@ -3463,7 +3596,7 @@ reservations:
             write: FlushGatedWriter(provider_state),
         };
         let inject = vec![("X-Injected".to_string(), "yes".to_string())];
-        let mut fut = Box::pin(relay_response_injected(public, provider, &inject));
+        let mut fut = Box::pin(relay_response_injected(public, provider, &inject, b""));
         // The public side is a keep-alive park, so the request half never
         // finishes; polling until the response half has done its work is enough.
         let _ = poll_once(&mut fut);

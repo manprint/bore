@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "udp")]
+use sha2::Digest;
 use sha2::Sha256;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -3462,6 +3464,41 @@ impl AsyncWrite for QuicTransport {
     }
 }
 
+/// SHA-256 of a QUIC certificate, carried on the authenticated control channel
+/// so a dialer knows it reached that peer and nobody in between.
+pub type CertPin = [u8; 32];
+
+/// The fingerprint of this process's certificate, as announced to peers.
+/// `None` in a build without the direct path.
+pub fn local_cert_fingerprint() -> Option<String> {
+    #[cfg(feature = "udp")]
+    return IDENTITY
+        .as_ref()
+        .ok()
+        .map(|identity| hex::encode(identity.pin));
+    #[cfg(not(feature = "udp"))]
+    None
+}
+
+/// Decode a fingerprint received on the control channel. Absent (an older peer)
+/// is `None`; a malformed one is an error, never "no pin".
+pub fn decode_cert_pin(fingerprint: Option<&str>) -> Result<Option<CertPin>> {
+    fingerprint
+        .map(|text| {
+            let mut pin = [0u8; 32];
+            hex::decode_to_slice(text, &mut pin).context("malformed certificate fingerprint")?;
+            Ok(pin)
+        })
+        .transpose()
+}
+
+/// A fingerprint a peer sent, as the server will forward it: canonical, or
+/// dropped.
+pub fn sanitize_cert_fingerprint(fingerprint: Option<String>) -> Option<String> {
+    let pin = decode_cert_pin(fingerprint.as_deref()).ok()??;
+    Some(hex::encode(pin))
+}
+
 /// Consumer side: punch toward `peers`, connect a QUIC client over `socket`, and
 /// authenticate the connection with `token` on a dedicated stream. Returns the
 /// authenticated [`DirectConn`]; proxied connections then ride native QUIC streams
@@ -3472,8 +3509,9 @@ pub async fn connect_direct(
     peers: Vec<SocketAddr>,
     token: [u8; TOKEN_LEN],
     tuning: UdpDirectTuning,
+    pin: Option<CertPin>,
 ) -> Result<DirectConn> {
-    connect_direct_inner(socket, peers, None, token, tuning, true).await
+    connect_direct_inner(socket, peers, None, token, tuning, true, pin).await
 }
 
 /// Delay before the non-nominated candidates are dialed when a
@@ -3492,10 +3530,11 @@ pub async fn connect_direct_nominated(
     nominated: SocketAddr,
     token: [u8; TOKEN_LEN],
     tuning: UdpDirectTuning,
+    pin: Option<CertPin>,
 ) -> Result<DirectConn> {
     // The check round already opened the mappings; the blind punch is
     // redundant (QUIC Initials are outbound datagrams themselves).
-    connect_direct_inner(socket, peers, Some(nominated), token, tuning, false).await
+    connect_direct_inner(socket, peers, Some(nominated), token, tuning, false, pin).await
 }
 
 #[cfg(feature = "udp")]
@@ -3506,6 +3545,7 @@ async fn connect_direct_inner(
     token: [u8; TOKEN_LEN],
     tuning: UdpDirectTuning,
     punch_first: bool,
+    pin: Option<CertPin>,
 ) -> Result<DirectConn> {
     // Defense in depth: the broker already sanitizes peer-controlled lists, but
     // this is the last gate before per-candidate task fan-out (I-11).
@@ -3533,7 +3573,7 @@ async fn connect_direct_inner(
     if punch_first {
         punch(&socket, &peers).await;
     }
-    let endpoint = client_endpoint(socket, &tuning)?;
+    let endpoint = client_endpoint(socket, &tuning, pin)?;
 
     // Try all candidates concurrently under a single total budget (not a full
     // timeout *per* candidate): with N candidates the serial worst case was
@@ -3745,6 +3785,7 @@ pub async fn dialer_checks_then_quic(
     token: [u8; TOKEN_LEN],
     tuning: UdpDirectTuning,
     cache_key: Option<&str>,
+    pin: Option<CertPin>,
 ) -> Result<(DirectConn, CheckOutcome)> {
     let mut cfg = cfg.clone();
     if let Some(key) = cache_key {
@@ -3775,6 +3816,7 @@ pub async fn dialer_checks_then_quic(
         token,
         tuning,
         false,
+        pin,
     )
     .await;
     if let Some(key) = cache_key {
@@ -3876,6 +3918,7 @@ pub async fn vhost_connect(
     subdomain: &str,
     token: [u8; TOKEN_LEN],
     tuning: UdpDirectTuning,
+    pin: Option<CertPin>,
 ) -> Result<DirectConn> {
     if subdomain.len() > MAX_SERVER_DIRECT_KEY_LEN {
         bail!("server-direct key exceeds {MAX_SERVER_DIRECT_KEY_LEN} bytes");
@@ -3884,7 +3927,7 @@ pub async fn vhost_connect(
         .len()
         .try_into()
         .context("vhost subdomain too long for QUIC auth frame")?;
-    let endpoint = client_endpoint(socket, &tuning)?;
+    let endpoint = client_endpoint(socket, &tuning, pin)?;
     let conn = timeout(
         NETWORK_TIMEOUT,
         endpoint
@@ -4117,7 +4160,11 @@ pub async fn vhost_server_handshake(
 /// a throughput defect that nothing reports, and the only way to make it
 /// unrepeatable is to make the constructor the single place that can grant one.
 #[cfg(feature = "udp")]
-fn client_endpoint(socket: UdpSocket, tuning: &UdpDirectTuning) -> Result<Endpoint> {
+fn client_endpoint(
+    socket: UdpSocket,
+    tuning: &UdpDirectTuning,
+    pin: Option<CertPin>,
+) -> Result<Endpoint> {
     let socket = into_std(socket)?;
     configure_udp_socket_buffers(&socket, tuning);
     let mut endpoint = Endpoint::new(
@@ -4127,7 +4174,7 @@ fn client_endpoint(socket: UdpSocket, tuning: &UdpDirectTuning) -> Result<Endpoi
         Arc::new(TokioRuntime),
     )
     .context("failed to create QUIC client endpoint")?;
-    endpoint.set_default_client_config(client_config(tuning)?);
+    endpoint.set_default_client_config(client_config(tuning, pin)?);
     Ok(endpoint)
 }
 
@@ -4167,7 +4214,8 @@ fn server_endpoint(socket: UdpSocket, tuning: &UdpDirectTuning) -> Result<Endpoi
         Arc::new(TokioRuntime),
     )
     .context("failed to create QUIC server endpoint")?;
-    endpoint.set_default_client_config(client_config(tuning)?);
+    // Outbound packets from a listener only open its NAT: nothing to pin.
+    endpoint.set_default_client_config(client_config(tuning, None)?);
     Ok(endpoint)
 }
 
@@ -4276,16 +4324,21 @@ fn transport_config(tuning: &UdpDirectTuning) -> quinn::TransportConfig {
     cfg
 }
 
-/// QUIC client config: accept any server certificate (the token handshake, not
-/// the certificate, authenticates the peer).
+/// QUIC client config. With a `pin` the server must hold the private key of the
+/// certificate with that fingerprint; without one (the peer announced none) any
+/// certificate is accepted and only the token handshake is left.
 #[cfg(feature = "udp")]
-fn client_config(tuning: &UdpDirectTuning) -> Result<ClientConfig> {
+fn client_config(tuning: &UdpDirectTuning, pin: Option<CertPin>) -> Result<ClientConfig> {
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match pin {
+        Some(pin) => Arc::new(PinnedCert(pin)),
+        None => Arc::new(SkipVerify),
+    };
     let mut tls =
         rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .context("failed to configure QUIC TLS")?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerify))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
@@ -4296,13 +4349,35 @@ fn client_config(tuning: &UdpDirectTuning) -> Result<ClientConfig> {
     Ok(config)
 }
 
-/// QUIC server config with a self-signed certificate.
+/// This process's QUIC server certificate.
+#[cfg(feature = "udp")]
+struct Identity {
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: Vec<u8>,
+    pin: CertPin,
+}
+
+#[cfg(feature = "udp")]
+static IDENTITY: std::sync::LazyLock<std::result::Result<Identity, String>> =
+    std::sync::LazyLock::new(|| {
+        let generated = rcgen::generate_simple_self_signed(vec!["bore".to_string()])
+            .map_err(|err| err.to_string())?;
+        let cert = generated.cert.der().clone();
+        Ok(Identity {
+            pin: Sha256::digest(&cert).into(),
+            key: generated.signing_key.serialize_der(),
+            cert,
+        })
+    });
+
+/// QUIC server config with the process's self-signed certificate.
 #[cfg(feature = "udp")]
 fn server_config(tuning: &UdpDirectTuning) -> Result<ServerConfig> {
-    let cert = rcgen::generate_simple_self_signed(vec!["bore".to_string()])
-        .context("failed to generate self-signed certificate")?;
-    let cert_der = cert.cert.der().clone();
-    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let identity = IDENTITY
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("failed to generate self-signed certificate: {err}"))?;
+    let cert_der = identity.cert.clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key.clone());
 
     let mut tls =
         rustls::ServerConfig::builder_with_provider(Arc::new(crate::transport::ring_provider()))
@@ -4323,8 +4398,60 @@ fn server_config(tuning: &UdpDirectTuning) -> Result<ServerConfig> {
     Ok(config)
 }
 
-/// A certificate verifier that accepts any server certificate. Safe here because
-/// the peer is authenticated by the shared token, not by its certificate.
+/// Accepts exactly the certificate with this fingerprint, and checks that the
+/// server signed the handshake with its key: the certificate alone is no secret.
+#[cfg(feature = "udp")]
+#[derive(Debug)]
+struct PinnedCert(CertPin);
+
+#[cfg(feature = "udp")]
+impl rustls::client::danger::ServerCertVerifier for PinnedCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if CertPin::from(Sha256::digest(end_entity)) == self.0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "certificate differs from the fingerprint announced on the control channel".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algorithms = crate::transport::ring_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algorithms = crate::transport::ring_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        crate::transport::ring_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A certificate verifier that accepts any server certificate, for a peer too
+/// old to announce a fingerprint (and for diagnostics that carry no data).
 #[cfg(feature = "udp")]
 #[derive(Debug)]
 struct SkipVerify;
@@ -5666,7 +5793,7 @@ pub(crate) async fn test_loopback_direct_pair() -> (DirectConn, DirectConn) {
     let srv_addr = srv_sock.local_addr().unwrap();
     let srv_ep = server_endpoint(srv_sock, &tuning).unwrap();
     let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let cli_ep = client_endpoint(cli_sock, &tuning).unwrap();
+    let cli_ep = client_endpoint(cli_sock, &tuning, None).unwrap();
     let connecting = cli_ep.connect(srv_addr, "bore").unwrap();
     let (cli, srv) = tokio::join!(connecting, async {
         srv_ep.accept().await.unwrap().await.unwrap()
@@ -6134,6 +6261,7 @@ mod tests {
         assert!(check::parse(&key, &bad).is_none());
     }
 
+    #[cfg(feature = "udp")]
     /// Fase 2 security gate: forged/foreign probes get NO response, ever; a
     /// genuine authenticated request gets exactly one response of the same
     /// size as the request.
@@ -6245,6 +6373,7 @@ mod tests {
         assert_eq!(outcome.nominated, Some(prober.local_addr().unwrap()));
     }
 
+    #[cfg(feature = "udp")]
     /// S-5 gate, the listener handoff. A listener whose own probes are never
     /// answered must still END its round the moment the dialer proves it can
     /// reach us — because everything after that answer is the dialer's move,
@@ -6325,6 +6454,7 @@ mod tests {
 
     /// S-7: an unset override yields exactly the shipped constant, and any
     /// override is clamped into a band that can still be called informed.
+    #[cfg(feature = "udp")]
     #[test]
     fn udp_socket_send_buffer_unset_is_the_configured_value() {
         // Unset must be EXACTLY the profile's own value: this resolver sits in
@@ -6449,6 +6579,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "udp")]
     #[test]
     fn direct_initial_rtt_unset_is_the_shipped_constant() {
         assert_eq!(resolve_direct_initial_rtt(None), DIRECT_INITIAL_RTT);
@@ -6516,6 +6647,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "udp")]
     /// Fase 2 happy path on loopback: both roles run a round; each side
     /// nominates the other (bidirectional proof) with matching observed
     /// mapped addresses.
@@ -6856,6 +6988,7 @@ mod tests {
         assert_eq!(profile.mapping, UdpNatMapping::Unknown);
     }
 
+    #[cfg(feature = "udp")]
     /// S-5 corollary, and the one exit that used to break it: a LISTENER may
     /// not leave the round on its OWN validation.
     ///
@@ -6965,6 +7098,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "udp")]
     /// Fase 3 gate: a planned round with a decoy head group (dead predicted
     /// candidate first) still validates the real pair — group stagger orders
     /// probing, it never excludes candidates or blocks nomination.
@@ -7373,6 +7507,7 @@ mod tests {
             "myapp",
             wrong,
             tuning,
+            None,
         )
         .await;
         assert!(
@@ -7387,6 +7522,120 @@ mod tests {
         assert!(
             server.is_err(),
             "server must reject the wrong vhost direct token"
+        );
+    }
+
+    /// Dial `endpoint`, which accepts one vhost connection with the right
+    /// token, pinning `pin`.
+    #[cfg(feature = "udp")]
+    async fn dial_pinned(endpoint: Endpoint, pin: CertPin) -> Result<DirectConn> {
+        let addr = endpoint.local_addr().unwrap();
+        let token = derive_token(Some("shared-secret"), &[7u8; UDP_NONCE_LEN]);
+        let server = endpoint.clone();
+        tokio::spawn(async move {
+            if let Some(incoming) = server.accept().await {
+                if let Ok(conn) = incoming.await {
+                    // Held until the dialer is done with it.
+                    let session = vhost_server_handshake(conn, server, |_| Some(token)).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(session);
+                }
+            }
+        });
+        vhost_connect(
+            bind_socket(0).await.unwrap(),
+            addr,
+            "myapp",
+            token,
+            UdpDirectTuning::default(),
+            Some(pin),
+        )
+        .await
+    }
+
+    #[cfg(feature = "udp")]
+    async fn real_endpoint() -> Endpoint {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        vhost_server_endpoint(socket, &UdpDirectTuning::default()).unwrap()
+    }
+
+    #[cfg(feature = "udp")]
+    fn announced_pin() -> CertPin {
+        decode_cert_pin(local_cert_fingerprint().as_deref())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn a_pinned_dial_accepts_only_the_announced_certificate() {
+        dial_pinned(real_endpoint().await, announced_pin())
+            .await
+            .expect("the announced certificate must be accepted");
+        let mut other = announced_pin();
+        other[0] ^= 1;
+        let refused = dial_pinned(real_endpoint().await, other).await;
+        assert!(refused.is_err(), "another certificate was accepted");
+    }
+
+    /// The certificate is public to anyone who connects once: a server that
+    /// shows it without holding its key must fail the handshake.
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn the_announced_certificate_without_its_key_is_refused() {
+        #[derive(Debug)]
+        struct Stolen(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Stolen {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let identity = IDENTITY.as_ref().unwrap();
+        let provider = Arc::new(crate::transport::ring_provider());
+        let other_key = rcgen::generate_simple_self_signed(vec!["bore".to_string()])
+            .unwrap()
+            .signing_key
+            .serialize_der();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(rustls::pki_types::PrivatePkcs8KeyDer::from(other_key).into())
+            .unwrap();
+        let stolen = Stolen(Arc::new(rustls::sign::CertifiedKey::new(
+            vec![identity.cert.clone()],
+            signing_key,
+        )));
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(stolen));
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let endpoint = Endpoint::server(
+            ServerConfig::with_crypto(Arc::new(quic)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let refused = dial_pinned(endpoint, identity.pin).await;
+        assert!(
+            refused.is_err(),
+            "a certificate without its key was accepted"
+        );
+    }
+
+    #[test]
+    fn a_malformed_fingerprint_is_an_error_not_an_absence() {
+        assert_eq!(decode_cert_pin(None).unwrap(), None);
+        assert!(decode_cert_pin(Some("abcd")).is_err());
+        assert!(decode_cert_pin(Some(&"g".repeat(64))).is_err());
+        assert_eq!(sanitize_cert_fingerprint(Some("x".repeat(100))), None);
+        let upper = "AB".repeat(32);
+        assert_eq!(
+            sanitize_cert_fingerprint(Some(upper)),
+            Some("ab".repeat(32))
         );
     }
 
@@ -7411,6 +7660,7 @@ mod tests {
             &"x".repeat(MAX_SERVER_DIRECT_KEY_LEN + 1),
             [0; TOKEN_LEN],
             UdpDirectTuning::default(),
+            None,
         )
         .await
         .err()
@@ -7491,7 +7741,7 @@ mod tests {
         });
 
         let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cli_ep = client_endpoint(cli_sock, &tuning).unwrap();
+        let cli_ep = client_endpoint(cli_sock, &tuning, None).unwrap();
         let conn = cli_ep.connect(srv_addr, "bore").unwrap().await.unwrap();
         let cli_dc = DirectConn {
             conn,
@@ -7538,7 +7788,7 @@ mod tests {
         });
 
         let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cli_ep = client_endpoint(cli_sock, &tuning).unwrap();
+        let cli_ep = client_endpoint(cli_sock, &tuning, None).unwrap();
         let conn = cli_ep.connect(srv_addr, "bore").unwrap().await.unwrap();
         let cli_dc = DirectConn {
             conn,
@@ -7583,7 +7833,7 @@ mod tests {
         });
 
         let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cli_ep = client_endpoint(cli_sock, &tuning).unwrap();
+        let cli_ep = client_endpoint(cli_sock, &tuning, None).unwrap();
         let conn = cli_ep.connect(srv_addr, "bore").unwrap().await.unwrap();
         let dc = DirectConn {
             conn,
@@ -7656,7 +7906,7 @@ mod tests {
         });
 
         let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cli_ep = client_endpoint(cli_sock, &tuning).unwrap();
+        let cli_ep = client_endpoint(cli_sock, &tuning, None).unwrap();
         let conn = cli_ep.connect(srv_addr, "bore").unwrap().await.unwrap();
         let dc = DirectConn {
             conn,
@@ -7940,6 +8190,7 @@ mod tests {
     ///
     /// Each of the three zeroes is asserted ALONE, because an `&&` chain that
     /// lost one term still passes any test that zeroes all three at once.
+    #[cfg(feature = "udp")]
     #[test]
     fn the_sprayed_escape_is_off_when_any_of_its_three_budgets_is_zero() {
         let d = spray::SprayTuning::default();
@@ -7978,6 +8229,7 @@ mod tests {
     /// a mechanism that succeeds 63% of the time and one that succeeds 95% of
     /// the time are different products, and the difference must not be a side
     /// effect of an unrelated edit.
+    #[cfg(feature = "udp")]
     #[test]
     fn the_collision_probability_is_the_one_the_documentation_quotes() {
         let one_pass = spray::SprayTuning {
@@ -8019,6 +8271,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "udp")]
     /// The sprayed set must be distinct and inside the allocatable range:
     /// a duplicate is a wasted packet and a privileged port is one no NAT
     /// hands out, so both would quietly lower the real probability below the
@@ -8038,6 +8291,7 @@ mod tests {
     /// An unrecognised role is `None`, not a panic and not a default: a newer
     /// broker must be able to name a role this binary predates, exactly as it
     /// may name an unknown `reason_code`.
+    #[cfg(feature = "udp")]
     #[test]
     fn an_unknown_spray_role_is_no_role() {
         assert_eq!(
@@ -8075,6 +8329,7 @@ mod tests {
     /// all, so a green run here says nothing about that path and the
     /// `windows-latest` job is the thing to read. Same standing rule as the
     /// macOS backend: iterate through CI, not locally.
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn the_sprayed_escape_rendezvous_finds_a_pair() {
         let key = [7u8; 32];
@@ -8149,6 +8404,7 @@ mod tests {
     /// eventually spray its own port, so this is not a hypothetical: without
     /// the guard a single host would nominate itself and hand Quinn a pair
     /// that goes nowhere.
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn the_escape_never_nominates_a_peer_that_claims_its_own_role() {
         let key = [3u8; 32];
@@ -8190,6 +8446,7 @@ mod tests {
     /// The escape must not fire outside the cell it was built for, and must
     /// not fire at all on a nominated round: a pair the ordinary mechanism
     /// already solved would otherwise pay the escape's whole window.
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn the_escape_is_skipped_without_a_role_and_on_a_nominated_round() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

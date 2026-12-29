@@ -61,8 +61,8 @@ https_port: 443
 #   X-Forwarded-Proto: https
 #   X-Real-IP: ""
 
-# Default response headers injected on every routed response (first response
-# head only). Use this for browser-visible security headers.
+# Default response headers injected on every routed response (every response of
+# a keep-alive connection). Use this for browser-visible security headers.
 # default_response_headers:
 #   Strict-Transport-Security: max-age=31536000; includeSubDomains
 #   X-Frame-Options: SAMEORIGIN
@@ -72,6 +72,7 @@ https_port: 443
 reservations:
   - subdomain: myapp          # DNS label, e.g. myapp.bore.mydomain.com
     client_id: my-client-id  # must match --id on the bore vhost command
+    # key: "a-long-random-secret"  # optional: native providers must prove it
     headers:                  # per-subdomain request headers override default_headers
       X-App-Name: myapp
     response_headers:         # per-subdomain response headers override default_response_headers
@@ -101,21 +102,29 @@ Headers are merged at registration time:
 
 1. `default_headers` from the config root apply to the first routed request head.
 2. Per-reservation `headers` override `default_headers` (same key → reservation wins).
-3. `default_response_headers` from the config root apply to the first routed response head.
+3. `default_response_headers` from the config root apply to every routed response head.
 4. Per-reservation `response_headers` override `default_response_headers`.
 5. If no request or response headers are configured for a route, the connection is **pure-spliced**
    (`copy_bidirectional`) with zero overhead — multi-GB file transfers work at full speed.
 
-**MVP limitation:** headers are injected on the **first request head** and the
-**first final response head** of each TCP connection (interim `1xx` responses other
-than `101` pass through untouched). Subsequent keep-alive exchanges are spliced raw
-(headers not re-injected), so an injected header is **not** a security control. Full
-per-request / per-response rewriting is future work.
+### Response headers: every response
 
-A route with request headers to inject answers `431` to a request head larger than
-16 KiB: it could only be forwarded unrewritten, with the visitor's own headers in place
-of the configured ones. Routes without request headers splice it through. A response
-head larger than 16 KiB is forwarded unrewritten.
+Every **final** response head of a connection is rewritten, keep-alive included (`src/http_inject.rs`).
+To find the next head the server follows the framing of each response (`Content-Length`,
+chunked, the bodiless `HEAD`/`204`/`304`) and the request methods going the other way.
+Bodies are not copied or re-framed. Interim `1xx` responses pass through; after a `101` or
+a successful `CONNECT` the connection is opaque. When the framing cannot be told for
+certain (contradictory `Content-Length`/`Transfer-Encoding`, a head over 64 KiB), the rest of
+the connection is spliced untouched, without the headers.
+
+### Request headers: first request only
+
+**MVP limitation:** request headers are injected on the **first request head** of each TCP
+connection; later keep-alive requests are spliced raw, so an injected request header is
+**not** a security control. A route with request headers to inject answers `431` to a first
+request head larger than 16 KiB: it could only be forwarded unrewritten, with the visitor's
+own headers in place of the configured ones. Routes without request headers splice it
+through.
 
 ---
 
@@ -143,8 +152,8 @@ Important caveats:
 
 - The browser-facing side stays **HTTP/TLS to the server** even when `--udp` is enabled.
   Only the server->provider hop switches to QUIC.
-- Header injection still applies only to the **first request head** on the connection.
-  That is fine for a normal WebSocket upgrade, which happens on the first request.
+- Request-header injection applies only to the **first request head** on the connection,
+  which is where a normal WebSocket upgrade happens. After the `101` nothing is rewritten.
 - bore does **not** claim support for WebSocket over HTTP/2 extended CONNECT
   (`RFC 8441`). The supported path is the classic HTTP/1.1 `Upgrade: websocket` flow.
 - If the vhost UDP direct path drops while a WebSocket is already open, that in-flight
@@ -469,6 +478,13 @@ connections** (a parallel client) so the multi-carrier QUIC pool (`--carriers N
 | Subdomain reserved for a different `client_id` | Rejected: `"subdomain 'x' is reserved"` |
 | Subdomain not in `reservations` | Accepted if currently free |
 | Subdomain already live (another connected client) | Rejected: `"subdomain 'x' in use"` |
+| Reservation with `key:`, native provider without it or with a wrong one | Rejected, counted in `auth_failures` |
+| Label equal to the server's `--bind-domain` hostname | Rejected, reserved or not |
+
+`client_id` is declared by a native provider, so only `key:` proves it. The SSH gateway
+compares `client_id` with the identity of the SSH login, which is already proven, and needs
+no key. A key added by a hot reload applies to the next registration; it does not evict a
+provider already holding the label.
 
 A subdomain is freed within milliseconds when the client connection drops (RAII drop
 guard removes the registry entry synchronously).

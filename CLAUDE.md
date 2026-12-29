@@ -46,6 +46,7 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - **S-2:** the consumer's `SecretPathReport` is the only truth for secret `current_path`; re-sent on relay→direct upgrade (`reason: None`), capability learned from any `UdpPunch`, upgrade write `timeout`-bounded.
 
 ### Direct QUIC / UDP budget
+- **Cert pin (1.6.1):** dialer pins the listener's QUIC cert, fingerprint carried on the control conn (`cert` / `quic_cert` → `peer_cert`); absent = old peer = accept any, malformed = error. New direct-path offer ⇒ must carry it (tests per path).
 - **P-13:** `configure_udp_socket_buffers` is called ONLY inside `client_endpoint`/`server_endpoint`. TCP side deliberately sets no `SO_*BUF` (kills autotuning).
 - **P-14:** direct-carrier close monitor holds a `Weak` of the entry it INSTALLED into; never re-resolve the registry key at close (ssh-jump is the precedent).
 - **P-15:** public/vhost deregistration `Drop` calls `entry.direct.close_all()`, removes the key only if `Arc::ptr_eq`; "arrived after deregistered" branches call `direct.close()`.
@@ -88,7 +89,9 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 
 ### Vhost
 - Injected-response path: `flush()` after every write before parking on read; no `tokio::io::copy`; split + `try_join!` in ONE task. Gates are FlushGatedWriter mocks (loopback TLS false-passes).
-- Injection needs a whole head: unterminated request head + request headers ⇒ `431` (never forward); injected response headers skip interim `1xx` (`101` is final).
+- Injection needs a whole head: unterminated request head + request headers ⇒ `431` (never forward). Request headers = first request only. Response headers = EVERY final response (`src/http_inject.rs`): heads only, bodies never copied, uncertain framing ⇒ splice untouched, never hold non-head bytes.
+- Caps (`src/limits.rs`, off by default): `--max-conns-per-tunnel` (min with client's) and `--max-conns-per-ip` (IPv6 /64), refuse before opening a provider stream (vhost 503/429, public drop).
+- Reservations: `client_id` is self-declared, `key:` is the proof (native only; SSH identity is already proven); key never logged/serialized; never register the `--bind-domain` hostname.
 - Backend TLS: server-side rustls client, ALPN `http/1.1` only, 10 s handshake bound, rebinds the same `provider` var; `false` path byte-identical.
 - Phase 03: bulk classified by BYTES (`BulkTicket`, 512 KiB); `choose_carrier` reduces to round-robin with no bulk; `--carriers 0` = auto (ceiling `min(4, --max-carriers)`), `SetCarrierTarget` only to `auto_carriers` clients; lowering the target never closes a carrier. QUIC `BulkSendState` demotes priority, never touches windows.
 - Phase 05: 502 synthesized in `OriginFailureResponder::poll_shutdown` (not earlier, not later); `DIRECT_OPEN_TIMEOUT` 3 s covers open + STREAM_READY; `direct_stream_opens` counts successes; `last_path` published.

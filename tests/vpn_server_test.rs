@@ -82,6 +82,7 @@ async fn vpn_ctrl_connect() -> Delimited<bore_cli::mux::Stream> {
 
 fn pool_hello_vpn(id: &str) -> ClientMessage {
     ClientMessage::HelloVpn {
+        quic_cert: None,
         max_clients: 0,
         id: id.to_string(),
         advertised: vec![],
@@ -555,6 +556,7 @@ async fn vpn_server_overlap_rejected() {
     let listener_task = tokio::spawn(async move {
         let mut ctrl = vpn_ctrl_connect().await;
         ctrl.send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 0,
             id: "ov".into(),
             advertised: vec![cidr],
@@ -664,6 +666,7 @@ async fn vpn_server_static_inconsistent_pair_rejected() {
     let _listener = tokio::spawn(async {
         let mut ctrl = vpn_ctrl_connect().await;
         ctrl.send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 0,
             id: "si".into(),
             advertised: vec![],
@@ -1021,6 +1024,7 @@ async fn vpn_hub_broker_timeout_honours_the_configured_punch_timeout() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 4,
             id: "hubto".into(),
             advertised: vec![],
@@ -1509,6 +1513,7 @@ async fn vpn_carriers_negotiation() {
     let mut l_ctrl = vpn_ctrl_connect().await;
     l_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 0,
             id: "neg1".into(),
             advertised: vec![],
@@ -1707,6 +1712,7 @@ async fn vpn_server_hub_pairs_multiple_connectors() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 4,
             id: "hub1".into(),
             advertised: vec!["192.168.1.0/24".parse().unwrap()],
@@ -1826,6 +1832,7 @@ async fn vpn_server_hub_rejects_connector_advertise() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 2,
             id: "hub_no_advertise".into(),
             advertised: vec![],
@@ -1884,6 +1891,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 2,
             id: "hub_cap".into(),
             advertised: vec![],
@@ -1981,6 +1989,7 @@ async fn vpn_relay_hub_injects_peer_id_header() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 2,
             id: "hub_relay".into(),
             advertised: vec![],
@@ -2037,6 +2046,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
     let mut l_ctrl = vpn_ctrl_connect().await;
     l_ctrl
         .send(ClientMessage::HelloVpn {
+            quic_cert: None,
             max_clients: 1, // or 0 = default
             id: "1to1_consume".into(),
             advertised: vec![],
@@ -2111,5 +2121,80 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
             assert!(msg.contains("not found"));
         }
         other => panic!("expected VpnError 'not found', got {other:?}"),
+    }
+}
+
+// ─── Direct path: the listener's certificate reaches the dialer ──────────────
+
+/// The next punch's `peer_cert`, past heartbeats and hub membership messages.
+async fn recv_punch_cert(ctrl: &mut Delimited<bore_cli::mux::Stream>) -> Option<String> {
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = time::timeout_at(deadline, ctrl.recv::<ServerMessage>())
+            .await
+            .expect("timed out waiting for UdpPunch")
+            .unwrap();
+        match msg {
+            Some(ServerMessage::UdpPunch { peer_cert, .. }) => return peer_cert,
+            Some(_) => continue,
+            None => panic!("control closed before UdpPunch"),
+        }
+    }
+}
+
+/// The connector dials, so it alone receives a fingerprint, in canonical form;
+/// a malformed one is dropped, never forwarded.
+#[tokio::test]
+async fn vpn_broker_hands_the_listener_certificate_to_the_connector() {
+    let _guard = SERIAL_GUARD.lock().await;
+    spawn_vpn_server_with_pool("10.99.0.0/16").await;
+
+    let cases = [
+        ("cert1", 0u16, "AB".repeat(32), Some("ab".repeat(32))),
+        ("cert2", 4, "cd".repeat(32), Some("cd".repeat(32))),
+        ("cert3", 0, "not-a-fingerprint".to_string(), None),
+    ];
+    for (id, max_clients, sent, forwarded) in cases {
+        let mut hello = pool_hello_vpn(id);
+        if let ClientMessage::HelloVpn {
+            quic_cert,
+            max_clients: clients,
+            ..
+        } = &mut hello
+        {
+            *quic_cert = Some(sent);
+            *clients = max_clients;
+        }
+        let mut l_ctrl = vpn_ctrl_connect().await;
+        l_ctrl.send(hello).await.unwrap();
+        time::sleep(Duration::from_millis(80)).await;
+        let mut c_ctrl = vpn_ctrl_connect().await;
+        c_ctrl.send(pool_connect_vpn(id)).await.unwrap();
+        let _ = c_ctrl.recv::<ServerMessage>().await.unwrap(); // VpnReady
+                                                               // 1:1: `VpnReady`. Hub: its `VpnReady`, then the spoke's `VpnPeerJoin`,
+                                                               // whose `peer_id` the hub's offer towards that spoke must name.
+        let mut listener_offer = offer("203.0.113.1:1000");
+        let first = l_ctrl.recv::<ServerMessage>().await.unwrap();
+        if max_clients > 0 {
+            assert!(matches!(first, Some(ServerMessage::VpnReady { .. })));
+            let peer_id = loop {
+                match l_ctrl.recv::<ServerMessage>().await.unwrap() {
+                    Some(ServerMessage::VpnPeerJoin { peer_id, .. }) => break peer_id,
+                    Some(ServerMessage::Heartbeat) => continue,
+                    other => panic!("expected VpnPeerJoin, got {other:?}"),
+                }
+            };
+            if let ClientMessage::UdpCandidateOffer(offer) = &mut listener_offer {
+                offer.peer_id = peer_id;
+            }
+        }
+        l_ctrl.send(listener_offer).await.unwrap();
+        time::sleep(Duration::from_millis(80)).await;
+        c_ctrl.send(offer("203.0.113.2:2000")).await.unwrap();
+
+        assert_eq!(recv_punch_cert(&mut c_ctrl).await, forwarded, "{id}");
+        if max_clients == 0 {
+            assert_eq!(recv_punch_cert(&mut l_ctrl).await, None, "{id}: listener");
+        }
     }
 }

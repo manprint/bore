@@ -57,6 +57,9 @@ pub struct ProviderMeta {
     /// SNI/hostname sent to the TLS backend (`--backend-tls-sni`). `None` =
     /// `localhost`. Only meaningful with `backend_tls`.
     pub backend_tls_sni: Option<String>,
+    /// Key of the reserved vhost subdomain (`--reservation-key`), proven to the
+    /// server when it asks. Only meaningful for vhost providers.
+    pub reservation_key: Option<String>,
 }
 
 /// URLs announced by the server for a vhost registration.
@@ -640,6 +643,7 @@ impl Client {
         // credentials themselves never leave this provider.
         control
             .send(ClientMessage::HelloSecret {
+                quic_cert: crate::holepunch::local_cert_fingerprint(),
                 id: tcp_secret_id.to_string(),
                 notes: meta.notes.clone(),
                 basic_auth: meta.basic_auth.is_some(),
@@ -998,7 +1002,16 @@ impl Client {
                 .await?;
         }
 
-        let vhost_urls = match control.recv_timeout().await? {
+        // A subdomain reserved with a key is challenged a second time.
+        let mut reply = control.recv_timeout().await?;
+        if let (Some(ServerMessage::Challenge(challenge)), Some(key)) =
+            (&reply, meta.reservation_key.as_deref())
+        {
+            let tag = Authenticator::new(key).answer(challenge);
+            control.send(ClientMessage::Authenticate(tag)).await?;
+            reply = control.recv_timeout().await?;
+        }
+        let vhost_urls = match reply {
             Some(ServerMessage::VhostReady {
                 http_url,
                 https_url,
@@ -1026,8 +1039,12 @@ impl Client {
                     .context("unexpected warning during vhost registration"));
             }
             Some(ServerMessage::Challenge(_)) => {
-                return Err(anyhow::Error::new(VhostAttemptError::Authentication)
-                    .context("server requires authentication, but no client secret was provided"));
+                return Err(
+                    anyhow::Error::new(VhostAttemptError::Authentication).context(
+                        "server requires authentication: pass --secret, or --reservation-key \
+                         if this subdomain is reserved with a key",
+                    ),
+                );
             }
             Some(_) => {
                 return Err(anyhow::Error::new(VhostAttemptError::Protocol)
@@ -1621,6 +1638,8 @@ impl Client {
                             // Provider role: the consumer reports the pair's
                             // path (S-1), so this side ignores the capability.
                             path_report: _,
+                            // The listener has no certificate to check.
+                            peer_cert: _,
                         }) => {
                             #[cfg(feature = "udp")]
                             {
@@ -1685,7 +1704,7 @@ impl Client {
                         Some(ServerMessage::TestUdpWaiting) => warn!("unexpected udp diagnostic wait"),
                         Some(ServerMessage::TestUdpStart { .. }) => warn!("unexpected udp diagnostic start"),
                         Some(ServerMessage::VhostReady { .. }) => warn!("unexpected vhost ready"),
-                        Some(ServerMessage::VhostUdp { port, nonce, tuning }) => {
+                        Some(ServerMessage::VhostUdp { port, nonce, tuning, cert }) => {
                             #[cfg(feature = "udp")]
                             if vhost_udp {
                                 let Some(endpoint) = direct_endpoint.as_ref() else {
@@ -1706,6 +1725,13 @@ impl Client {
                                     }
                                 };
                                 let token = crate::holepunch::derive_token(secret.as_deref(), &nonce);
+                                let pin = match crate::holepunch::decode_cert_pin(cert.as_deref()) {
+                                    Ok(pin) => pin,
+                                    Err(err) => {
+                                        warn!(%err, "invalid direct udp offer; using TCP relay");
+                                        continue;
+                                    }
+                                };
 
                                 let current = direct_live.load(Ordering::Relaxed);
                                 let need = direct_udp_target.saturating_sub(current);
@@ -1721,6 +1747,7 @@ impl Client {
                                         key.to_string(),
                                         token,
                                         tuning,
+                                        pin,
                                         Arc::clone(&direct_live),
                                         direct_renew_tx.clone(),
                                         direct_up_tx.clone(),
@@ -1731,11 +1758,11 @@ impl Client {
                             }
                             #[cfg(not(feature = "udp"))]
                             {
-                                let _ = (port, nonce, tuning);
+                                let _ = (port, nonce, tuning, cert);
                                 warn!("unexpected vhost udp offer");
                             }
                         }
-                        Some(ServerMessage::PublicUdp { port, nonce, tuning }) => {
+                        Some(ServerMessage::PublicUdp { port, nonce, tuning, cert }) => {
                             #[cfg(feature = "udp")]
                             if let Some(key) = direct_key.as_deref() {
                                 let Some(endpoint) = direct_endpoint.as_ref() else {
@@ -1752,6 +1779,13 @@ impl Client {
                                     }
                                 };
                                 let token = crate::holepunch::derive_token(secret.as_deref(), &nonce);
+                                let pin = match crate::holepunch::decode_cert_pin(cert.as_deref()) {
+                                    Ok(pin) => pin,
+                                    Err(err) => {
+                                        warn!(%err, "invalid direct udp offer; using TCP relay");
+                                        continue;
+                                    }
+                                };
 
                                 let current = direct_live.load(Ordering::Relaxed);
                                 let need = direct_udp_target.saturating_sub(current);
@@ -1767,6 +1801,7 @@ impl Client {
                                         key.to_string(),
                                         token,
                                         tuning,
+                                        pin,
                                         Arc::clone(&direct_live),
                                         direct_renew_tx.clone(),
                                         direct_up_tx.clone(),
@@ -1777,14 +1812,14 @@ impl Client {
                             }
                             #[cfg(not(feature = "udp"))]
                             {
-                                let _ = (port, nonce, tuning);
+                                let _ = (port, nonce, tuning, cert);
                                 warn!("unexpected public udp offer");
                             }
                         }
                         Some(ServerMessage::SshJumpReady { .. }) => {
                             warn!("unexpected ssh jump ready")
                         }
-                        Some(ServerMessage::SshJumpUdp { port, nonce, tuning }) => {
+                        Some(ServerMessage::SshJumpUdp { port, nonce, tuning, cert }) => {
                             #[cfg(feature = "udp")]
                             if ssh_jump_udp {
                                 let Some(endpoint) = direct_endpoint.as_ref() else {
@@ -1804,6 +1839,13 @@ impl Client {
                                     }
                                 };
                                 let token = crate::holepunch::derive_token(secret.as_deref(), &nonce);
+                                let pin = match crate::holepunch::decode_cert_pin(cert.as_deref()) {
+                                    Ok(pin) => pin,
+                                    Err(err) => {
+                                        warn!(%err, "invalid direct udp offer; using TCP relay");
+                                        continue;
+                                    }
+                                };
                                 let current = direct_live.load(Ordering::Relaxed);
                                 let need = direct_udp_target.saturating_sub(current);
                                 if need == 0 {
@@ -1819,6 +1861,7 @@ impl Client {
                                         key.to_string(),
                                         token,
                                         tuning,
+                                        pin,
                                         Arc::clone(&direct_live),
                                         direct_renew_tx.clone(),
                                         direct_up_tx.clone(),
@@ -1829,7 +1872,7 @@ impl Client {
                             }
                             #[cfg(not(feature = "udp"))]
                             {
-                                let _ = (port, nonce, tuning);
+                                let _ = (port, nonce, tuning, cert);
                                 warn!("unexpected SSH jump udp offer");
                             }
                         }
@@ -2256,6 +2299,7 @@ fn spawn_direct(
     key: String,
     token: [u8; crate::holepunch::TOKEN_LEN],
     tuning: crate::shared::UdpDirectTuning,
+    pin: Option<crate::holepunch::CertPin>,
     live: Arc<AtomicUsize>,
     renew_tx: mpsc::UnboundedSender<()>,
     up_tx: mpsc::UnboundedSender<()>,
@@ -2288,7 +2332,9 @@ fn spawn_direct(
             }
         };
         let direct =
-            match crate::holepunch::vhost_connect(socket, server_addr, &key, token, tuning).await {
+            match crate::holepunch::vhost_connect(socket, server_addr, &key, token, tuning, pin)
+                .await
+            {
                 Ok(direct) => direct,
                 Err(err) => {
                     if scoped_vhost {

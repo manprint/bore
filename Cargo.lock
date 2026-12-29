@@ -428,6 +428,7 @@ dependencies = [
  "hyper-util",
  "igd-next",
  "lazy_static",
+ "memchr",
  "nix 0.32.0",
  "procfs",
  "quinn",

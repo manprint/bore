@@ -716,6 +716,7 @@ fn overlay_vhost_config(view: &mut ConfigView, server: &Server) {
             subdomain: res.subdomain.clone(),
             headers: res.headers.clone(),
             response_headers: res.response_headers.clone(),
+            keyed: res.key.is_some(),
         })
         .collect();
 }
@@ -1281,6 +1282,7 @@ reservations:
       x-tenant: a
     response_headers:
       x-cache: bypass
+    key: never-shown-by-the-admin-api
 ";
         let cfg = crate::vhost::parse_config(yaml).expect("parse vhost config");
         let mut server = Server::new(20500..=20600, None);
@@ -1317,6 +1319,13 @@ reservations:
         assert_eq!(view.vhost_reservations.len(), live.reservations.len());
         let res = &view.vhost_reservations[0];
         assert_eq!(res.client_id, "team-a");
+        assert!(res.keyed);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("never-shown"), "reservation key exposed");
+        assert!(
+            !format!("{live:?}").contains("never-shown"),
+            "reservation key printable"
+        );
         assert_eq!(res.subdomain, "app");
         assert_eq!(res.headers.get("x-tenant").map(String::as_str), Some("a"));
         assert_eq!(
@@ -1750,6 +1759,8 @@ reservations:
             port_range: "1000-2000".into(),
             control_port: 7835,
             max_conns: 1024,
+            max_conns_per_tunnel: 0,
+            max_conns_per_ip: 0,
             max_carriers: 16,
             bind_addr: "0.0.0.0".into(),
             bind_tunnels: "0.0.0.0".into(),
@@ -1862,6 +1873,8 @@ reservations:
             port_range: "1000-2000".into(),
             control_port: 7835,
             max_conns: 1024,
+            max_conns_per_tunnel: 0,
+            max_conns_per_ip: 0,
             max_carriers: 16,
             bind_addr: "0.0.0.0".into(),
             bind_tunnels: "0.0.0.0".into(),

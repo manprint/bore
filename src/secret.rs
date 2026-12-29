@@ -151,6 +151,8 @@ pub struct UdpReg {
     /// QUIC token from it, so the provider's persistent QUIC listener can
     /// authenticate any of them (and reconnecting consumers).
     pub nonce: [u8; UDP_NONCE_LEN],
+    /// The provider's QUIC certificate fingerprint, for the consumer to pin.
+    pub quic_cert: Option<String>,
     /// Delivers a consumer offer to the provider's control task.
     pub to_provider: mpsc::Sender<UdpOffer>,
 }
@@ -240,6 +242,7 @@ fn register_provider_udp_offer(
     admin_reg: &Registration,
     offers: &mut Option<mpsc::Receiver<UdpOffer>>,
     mut offer: UdpCandidateOffer,
+    quic_cert: Option<&str>,
 ) {
     // Peer-controlled list: validate/dedup/cap before storing (I-11).
     crate::holepunch::sanitize_offer(&mut offer, "secret-provider-offer");
@@ -276,6 +279,7 @@ fn register_provider_udp_offer(
             profile: offer.profile,
             offer,
             nonce,
+            quic_cert: quic_cert.map(str::to_string),
             to_provider,
         },
     );
@@ -395,6 +399,7 @@ pub async fn serve_provider(
     display: SecretDisplay,
     ctrl_timeout: Duration,
     transport: Option<crate::liveness::TransportReaper>,
+    quic_cert: Option<String>,
 ) -> Result<()> {
     // Register atomically, rejecting a duplicate id rather than hijacking it. The
     // registration is a carrier pool seeded with this connection's opener; extra
@@ -520,6 +525,7 @@ pub async fn serve_provider(
                             &admin_reg,
                             &mut offers,
                             udp_offer_from_legacy(candidates),
+                            quic_cert.as_deref(),
                         );
                     }
                     Some(ClientMessage::UdpCandidateOffer(offer)) => {
@@ -529,6 +535,7 @@ pub async fn serve_provider(
                             &admin_reg,
                             &mut offers,
                             offer,
+                            quic_cert.as_deref(),
                         );
                     }
                     Some(ClientMessage::UdpStunHintRequest) => {
@@ -546,6 +553,7 @@ pub async fn serve_provider(
                     tuning: udp_tuning,
                     peer_id: 0,
                     v2: offer.v2,
+                    peer_cert: None,
                     // The PROVIDER is the QUIC server and does not decide the
                     // fallback; the consumer does, and reports for the pair.
                     // Asking both would double-count every fallback.
@@ -822,6 +830,7 @@ async fn broker_udp(
             e.v2.clone(),
             e.profile,
             e.offer.clone(),
+            e.quic_cert.clone(),
         )
     });
     let Some((
@@ -832,6 +841,7 @@ async fn broker_udp(
         mut provider_v2,
         provider_profile,
         provider_offer,
+        provider_cert,
     )) = provider
     else {
         info!(%id, "no udp-capable provider; consumer will use relay");
@@ -933,6 +943,7 @@ async fn broker_udp(
             tuning,
             peer_id: 0,
             v2: provider_v2,
+            peer_cert: provider_cert,
             // S-1: this server records what the consumer reports back. The
             // direct path runs consumer↔provider and never reaches the
             // server, so this flag is the only way the admin API can answer
@@ -1871,7 +1882,7 @@ impl Proxy {
                         }
                         // Deliver the brokered candidates to the in-flight upgrade
                         // task (which then punches + dials QUIC); else it is stray.
-                        Some(ServerMessage::UdpPunch { nonce, peer, peer_selected_stun, tuning, peer_id: _, v2, path_report: accepts_report }) => match nego_punch_tx.take() {
+                        Some(ServerMessage::UdpPunch { nonce, peer, peer_selected_stun, tuning, peer_id: _, v2, path_report: accepts_report, peer_cert }) => match nego_punch_tx.take() {
                             Some(tx) => {
                                 // S-1: the capability rides on `UdpPunch` and on
                                 // nothing else, so a consumer whose FIRST
@@ -1905,6 +1916,7 @@ impl Proxy {
                                     peer_selected_stun,
                                     tuning,
                                     v2,
+                                    peer_cert,
                                 )));
                             }
                             None => warn!("unexpected udp punch"),
@@ -2467,6 +2479,7 @@ async fn request_provider_stun_hint(
 /// Punch toward the brokered peer candidates and bring up the direct QUIC mux (no
 /// control channel needed). Shared by the initial negotiation and the upgrade task.
 #[cfg(feature = "udp")]
+#[allow(clippy::too_many_arguments)]
 async fn finish_direct_consumer(
     socket: tokio::net::UdpSocket,
     secret: Option<&str>,
@@ -2475,9 +2488,11 @@ async fn finish_direct_consumer(
     tuning: UdpDirectTuning,
     v2: Option<crate::shared::UdpPunchV2>,
     cache_key: Option<&str>,
+    peer_cert: Option<String>,
 ) -> Result<crate::holepunch::DirectConn> {
     use crate::holepunch;
     let token = holepunch::derive_token(secret, &nonce);
+    let pin = holepunch::decode_cert_pin(peer_cert.as_deref())?;
     let check_generation = v2.as_ref().and_then(|v| v.check_generation());
     match check_generation {
         // Fase 2: both peers support authenticated connectivity checks — the
@@ -2542,9 +2557,10 @@ async fn finish_direct_consumer(
                     plan_wire.and_then(|p| p.spray_role.as_deref()),
                 ),
             };
-            let (conn, outcome) =
-                holepunch::dialer_checks_then_quic(socket, peer, &cfg, token, tuning, cache_key)
-                    .await?;
+            let (conn, outcome) = holepunch::dialer_checks_then_quic(
+                socket, peer, &cfg, token, tuning, cache_key, pin,
+            )
+            .await?;
             info!(
                 nominated = ?outcome.nominated,
                 learned_prflx = outcome.learned_prflx,
@@ -2556,7 +2572,7 @@ async fn finish_direct_consumer(
         // Legacy peer: blind punch + dial-all, byte-identical to before.
         None => {
             info!(peer_candidates = ?peer, "consumer received peer candidates, punching + connecting QUIC");
-            holepunch::connect_direct(socket, peer, token, tuning).await
+            holepunch::connect_direct(socket, peer, token, tuning, pin).await
         }
     }
 }
@@ -2612,6 +2628,7 @@ async fn negotiate_direct_consumer(
                     peer_id: _,
                     v2,
                     path_report,
+                    peer_cert,
                 }) => {
                     if let Some(v2) = &v2 {
                         debug!(
@@ -2628,6 +2645,7 @@ async fn negotiate_direct_consumer(
                         tuning,
                         v2,
                         path_report,
+                        peer_cert,
                     )));
                 }
                 Some(ServerMessage::UdpUnavailable) => return Ok(None),
@@ -2639,7 +2657,7 @@ async fn negotiate_direct_consumer(
         }
     })
     .await;
-    let (nonce, peer, peer_selected_stun, tuning, v2, path_report) = match outcome {
+    let (nonce, peer, peer_selected_stun, tuning, v2, path_report, peer_cert) = match outcome {
         Ok(Ok(Some(value))) => value,
         Ok(Ok(None)) => return Ok(None),
         Ok(Err(err)) => return Err(err),
@@ -2663,7 +2681,17 @@ async fn negotiate_direct_consumer(
     );
     let cache_key = format!("secret:{tcp_secret_id}");
     Ok(Some(
-        finish_direct_consumer(socket, secret, nonce, peer, tuning, v2, Some(&cache_key)).await?,
+        finish_direct_consumer(
+            socket,
+            secret,
+            nonce,
+            peer,
+            tuning,
+            v2,
+            Some(&cache_key),
+            peer_cert,
+        )
+        .await?,
     ))
 }
 
@@ -2685,6 +2713,7 @@ type UdpPunchResult = Option<(
     Option<String>,
     UdpDirectTuning,
     Option<crate::shared::UdpPunchV2>,
+    Option<String>,
 )>;
 
 #[cfg(not(feature = "udp"))]
@@ -2694,6 +2723,7 @@ type UdpPunchResult = Option<(
     Option<String>,
     UdpDirectTuning,
     Option<crate::shared::UdpPunchV2>,
+    Option<String>,
 )>;
 
 #[cfg(feature = "udp")]
@@ -2775,7 +2805,7 @@ async fn upgrade_task(
     if cand_tx.send(candidates).is_err() {
         return; // loop gone
     }
-    let (nonce, peer, peer_selected_stun, tuning, v2) = match punch_rx.await {
+    let (nonce, peer, peer_selected_stun, tuning, v2, peer_cert) = match punch_rx.await {
         Ok(Some(v)) => v,
         _ => return, // unavailable / loop dropped the sender
     };
@@ -2792,6 +2822,7 @@ async fn upgrade_task(
         tuning,
         v2,
         Some(&cache_key),
+        peer_cert,
     )
     .await
     {
@@ -2858,6 +2889,7 @@ mod tests {
                 profile: None,
                 offer: Default::default(),
                 nonce: [1u8; UDP_NONCE_LEN],
+                quic_cert: None,
                 to_provider,
             },
         );

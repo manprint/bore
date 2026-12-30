@@ -147,6 +147,17 @@ anno di totali giornalieri, senza indirizzi) a mezzanotte UTC. Niente database: 
 solo per ricerche libere su mesi di eventi, e porterebbe codice C in ogni piattaforma. I giorni si
 ricavano dalle ore già ricordate, quindi non costano nulla per richiesta.
 
+**2.1.0, pubblicata e in produzione il 2026-12-30** (tag su `2806244`, testo in `RELEASE_2.1.0.md`).
+
+- La prima prova generale è fallita: a parità di conteggio le righe della dashboard uscivano nell'ordine
+  di una `HashMap`. In locale il test passava per caso; corretto in `2806244`.
+- L'aggiornamento della produzione ha fermato il server per circa 1 minuto e 40 secondi. La causa non
+  era la versione: aggiungendo il container `bore-firewall-update` in fondo al `compose.yml`, l'ultima
+  riga di `volumes` di `bore-server` (la chiave SSH) era finita sotto il nuovo servizio. Il server già
+  avviato non se ne accorge: si vede solo quando il container viene ricreato, e anche il ritorno alla
+  2.0.0 falliva. Dopo ogni modifica a un `compose.yml` confrontare `docker compose config` con i
+  mount del container in funzione, e provare la configurazione della produzione, non solo l'immagine.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

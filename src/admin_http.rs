@@ -48,13 +48,14 @@ pub fn is_http_first_byte(b: u8) -> bool {
 }
 
 /// Serve a single admin HTTP request on `stream`, then let the caller close it.
-pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     registry: &AdminRegistry,
     token: &str,
     server_status: ServerStatus,
     control_hsts: Option<&str>,
     server: Option<&crate::server::Server>,
+    visit: Option<&crate::firewall::Visit>,
 ) -> Result<()> {
     let head = match read_head(&mut stream).await? {
         Some(h) => h,
@@ -81,6 +82,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     // New API endpoints (D1, D10).
     if path_only.starts_with("/admin/api/v1/") {
         if !authorized(&head, token) {
+            // The page asks without a token until it is given one.
+            if let Some(visit) = visit.filter(|_| has_credentials(&head)) {
+                visit.failed_login();
+            }
             return respond_with_csp(
                 &mut stream,
                 401,
@@ -215,6 +220,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     // Legacy /admin/status/data endpoint (D2: must stay byte-identical)
     if path_only == "/admin/status/data" {
         if !authorized(&head, token) {
+            // The page asks without a token until it is given one.
+            if let Some(visit) = visit.filter(|_| has_credentials(&head)) {
+                visit.failed_login();
+            }
             return respond_with_csp(
                 &mut stream,
                 401,
@@ -328,6 +337,14 @@ fn authorized(head: &[u8], token: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a request comes with a token, right or wrong.
+fn has_credentials(head: &[u8]) -> bool {
+    let is_token = |name: &[u8]| {
+        name.eq_ignore_ascii_case(b"authorization") || name.eq_ignore_ascii_case(b"x-admin-token")
+    };
+    crate::http_requests::header_lines(head).any(|(name, _)| is_token(name.trim_ascii()))
 }
 
 /// Write a complete HTTP/1.1 response with a page's CSP and close the connection.

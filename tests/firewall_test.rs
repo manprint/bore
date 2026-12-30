@@ -580,6 +580,448 @@ async fn a_port_with_its_own_file_is_given_only_to_who_asks_for_it() -> Result<(
     Ok(())
 }
 
+const PATHS: &str = "allow: [country:IT]
+paths:
+  - { path: /admin, allow: [country:US], status: 404 }
+  - { path: /webhook, allow: [any] }";
+
+/// With `paths` a port takes HTTP only, and every request is judged.
+#[tokio::test]
+async fn a_port_with_paths_is_judged_request_by_request() -> Result<()> {
+    let port = free_port().await?;
+    let file = format!("ports/{port}.yml");
+    let bench = Bench::start(&[(&file, PATHS)]).await?;
+    let seen = bench.site_on(port).await?;
+    // Whatever the host: a port has no name.
+    let request = |path: &str| get("203.0.113.7:3500", path);
+    for (from, path, status) in [
+        (ITALY, "/", 200),
+        (ITALY, "/admin", 404),
+        (ITALY, "/x/../%61dmin/users", 404),
+        (AMERICA, "/admin", 200),
+        (AMERICA, "/", 403),
+        (FRANCE, "/webhook/1", 200),
+        (FRANCE, "/", 403),
+        (ITALY, "http://elsewhere.example/admin", 404),
+        (ITALY, "http://elsewhere.example/", 200),
+    ] {
+        let mut stream = connect(from, port).await?;
+        let answer = ask(&mut stream, &request(path)).await?;
+        assert_eq!(answer.status, status, "{from} {path}");
+        if status != 200 {
+            assert!(closes(&mut stream).await, "{from} {path}");
+        }
+    }
+    taken(&seen);
+
+    // On an open connection, one after the other or all together.
+    let mut stream = connect(ITALY, port).await?;
+    for _ in 0..3 {
+        assert_eq!(ask(&mut stream, &request("/")).await?.status, 200);
+    }
+    let body = "x".repeat(300_000);
+    let post = format!(
+        "POST /form HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = ask(&mut stream, &post).await?;
+    assert!(answer.head.contains(&got(body.as_bytes())), "{answer:?}");
+    let two = request("/last") + &request("/admin");
+    assert_eq!(ask(&mut stream, &two).await?.status, 200);
+    assert_eq!(answer_of(&mut stream).await?, 404);
+    assert!(closes(&mut stream).await);
+    let paths = ["/", "/", "/", "/form", "/last"];
+    let reached: Vec<_> = taken(&seen);
+    let reached: Vec<_> = reached.iter().filter_map(|l| l.split(' ').nth(1)).collect();
+    assert_eq!(reached, paths);
+
+    // A WebSocket is a request, and then anything.
+    let mut stream = connect(ITALY, port).await?;
+    assert_eq!(ask(&mut stream, &upgrade("a", "/ws")).await?.status, 101);
+    assert!(echoes(&mut stream).await);
+    let mut other = connect(ITALY, port).await?;
+    assert_eq!(ask(&mut other, &upgrade("a", "/admin")).await?.status, 404);
+
+    // What is not HTTP has no path to be judged by.
+    for said in [
+        &b"\x16\x03\x01\x02\0\x01\0"[..],
+        b"\0\0\0\x08",
+        b"EHLO there\r\n",
+    ] {
+        let mut stream = connect(ITALY, port).await?;
+        stream.write_all(said).await?;
+        assert!(closes(&mut stream).await, "{said:?}");
+    }
+    let rows = bench.events("text=HTTP+requests+only").await?;
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["count"], 3);
+    assert_eq!(rows[0]["request"], "not HTTP");
+    let event = bench.event(&format!("text={FRANCE}")).await?;
+    assert_eq!(event["request"], "GET /");
+    assert_eq!(event["rule"], "not in allow");
+
+    // The WebSocket goes on for as long as its address may ask for `/ws`.
+    bench.edit(&file, &PATHS.replace("IT", "FR")).await?;
+    assert!(closes(&mut stream).await);
+    Ok(())
+}
+
+async fn answer_of(stream: &mut (impl Wire + ?Sized)) -> Result<u16> {
+    Ok(answer(stream).await?.status)
+}
+
+/// The same when bore undoes the TLS of the port: what it then finds is HTTP.
+#[tokio::test]
+async fn a_port_with_tls_is_judged_by_what_is_inside() -> Result<()> {
+    let port = free_port().await?;
+    let bench = Bench::start_with(&[(&format!("ports/{port}.yml"), PATHS)], |setup| {
+        let vhost = setup.vhost.as_ref().expect("a vhost server");
+        let files = (vhost.cert_file.clone(), vhost.key_file.clone());
+        setup.server = Box::new(|server| {
+            let (certificate, key) = (files.0.unwrap(), files.1.unwrap());
+            server.set_tls_files(certificate, key).unwrap();
+        });
+    })
+    .await?;
+    let (service, seen) = site().await?;
+    let server = format!("https://{HOME}:{}", bench.control);
+    let options = bore_cli::shared::TunnelOptions {
+        https: true,
+        ..Default::default()
+    };
+    let client = Client::new(HOME, service, &server, port, None, true, options, None).await?;
+    tokio::spawn(client.listen());
+    web::wait_port(port, true).await;
+    for (path, status) in [("/", 200), ("/admin", 404)] {
+        let mut stream = bench.tls(connect(ITALY, port).await?, SHOP).await?;
+        let answer = ask(&mut stream, &get(SHOP, path)).await?;
+        assert_eq!(answer.status, status, "{path}");
+    }
+    assert_eq!(taken(&seen).len(), 1);
+    Ok(())
+}
+
+/// `mode: monitor` breaks nothing, not even what is not HTTP.
+#[tokio::test]
+async fn a_port_that_is_only_watched_carries_anything() -> Result<()> {
+    let (web, raw) = (free_port().await?, free_port().await?);
+    let rules = format!("mode: monitor\n{PATHS}");
+    let files = [web, raw].map(|port| format!("ports/{port}.yml"));
+    let bench = Bench::start(&[(&files[0], &rules), (&files[1], &rules)]).await?;
+    let seen = bench.site_on(web).await?;
+    let echo = echo_service().await?;
+    tokio::spawn(bench.client(echo, raw).await?.listen());
+    web::wait_port(raw, true).await;
+
+    let mut stream = connect(FRANCE, web).await?;
+    for path in ["/", "/admin"] {
+        assert_eq!(ask(&mut stream, &get("a", path)).await?.status, 200);
+    }
+    // Two lengths: refused where it matters which one is right.
+    let odd = "GET /odd HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(ask(&mut stream, odd).await?.status, 200);
+    assert_eq!(taken(&seen).len(), 3);
+    for rule in ["not in allow", "/admin"] {
+        let query = format!("outcome=would-block&kind=port&name={web}");
+        let rows = bench.events(&query).await?;
+        let found = rows
+            .iter()
+            .any(|row| row["rule"].as_str().unwrap_or("").contains(rule));
+        assert!(found, "{rule}: {rows:#?}");
+    }
+
+    let mut stream = connect(ITALY, raw).await?;
+    stream.write_all(b"\x16\x03\x01 not HTTP").await?;
+    let mut back = [0; 12];
+    stream.read_exact(&mut back).await?;
+    assert_eq!(&back, b"\x16\x03\x01 not HTTP");
+    assert!(echoes(&mut stream).await);
+    let rows = bench.events(&format!("name={raw}")).await?;
+    assert_eq!(rows[0]["outcome"], "would-block", "{rows:#?}");
+
+    // Once the rules are for real, it has to go.
+    bench.edit(&files[1], PATHS).await?;
+    assert!(closes(&mut stream).await);
+    Ok(())
+}
+
+/// A connection that nobody can say what it asks for does not outlive the day
+/// when that matters.
+#[tokio::test]
+async fn a_port_that_gets_paths_closes_what_it_cannot_judge() -> Result<()> {
+    let port = free_port().await?;
+    let file = format!("ports/{port}.yml");
+    let bench = Bench::start(&[(&file, "allow: [country:IT]")]).await?;
+    let service = echo_service().await?;
+    tokio::spawn(bench.client(service, port).await?.listen());
+    web::wait_port(port, true).await;
+    let mut stream = connect(ITALY, port).await?;
+    assert!(echoes(&mut stream).await);
+    bench.edit(&file, PATHS).await?;
+    assert!(closes(&mut stream).await);
+    Ok(())
+}
+
+/// The direct path of `--udp` is one more way to the same provider.
+#[cfg(feature = "udp")]
+#[tokio::test]
+async fn a_port_with_paths_is_judged_on_the_direct_path_too() -> Result<()> {
+    let (port, quic) = (free_port().await?, free_port().await?);
+    let bench = Bench::start_with(&[(&format!("ports/{port}.yml"), PATHS)], |setup| {
+        setup.server = Box::new(move |server| {
+            server.set_udp(true);
+            server.set_vhost_quic_port(quic);
+        });
+    })
+    .await?;
+    let (service, seen) = site().await?;
+    let server = format!("{HOME}:{}", bench.control);
+    let options = bore_cli::shared::TunnelOptions {
+        udp: true,
+        ..Default::default()
+    };
+    let client = Client::new(HOME, service, &server, port, None, false, options, None).await?;
+    tokio::spawn(client.listen());
+    let direct = || async {
+        let mut stream = connect(ITALY, port).await?;
+        assert_eq!(ask(&mut stream, &get("a", "/")).await?.status, 200);
+        assert_eq!(ask(&mut stream, &get("a", "/admin")).await?.status, 404);
+        let tunnels = bench.api("tunnels").await?;
+        let row = tunnels.as_array().and_then(|rows| rows.first());
+        Ok(row.context("a tunnel")?["current_path"] == "direct")
+    };
+    web::wait_port(port, true).await;
+    bench.wait_for(direct).await?;
+    assert!(taken(&seen).iter().all(|line| line == "GET / HTTP/1.1"));
+    Ok(())
+}
+
+// ─── Limits and bans ─────────────────────────────────────────────────────────
+
+/// Past the limit the answer is `429`, with how long to wait.
+#[tokio::test]
+async fn a_vhost_takes_as_many_requests_as_its_file_says() -> Result<()> {
+    let rules = "rate-limit: { requests: 5, per: 1h, except: [country:US] }
+paths:
+  - { path: /login, rate-limit: { requests: 2, per: 1h } }";
+    let bench = Bench::start(&[("vhosts/shop.yml", rules)]).await?;
+    let seen = bench.vhost("shop").await?;
+    let mut stream = bench.knock(ITALY, Door::Https, SHOP).await?;
+    for (path, status) in [("/login", 200), ("/login", 200), ("/", 200)] {
+        assert_eq!(ask(&mut stream, &get(SHOP, path)).await?.status, status);
+    }
+    let refused = ask(&mut stream, &get(SHOP, "/login")).await?;
+    assert_eq!(refused.status, 429);
+    assert!(
+        refused.head.contains("\r\nRetry-After: 1800\r\n"),
+        "{refused:?}"
+    );
+    assert!(closes(&mut stream).await);
+    // Refused requests are not counted; every door counts for the same limit.
+    for (from, door, path, status) in [
+        (ITALY, Door::Http, "/", 200),
+        (ITALY, Door::Control, "/", 200),
+        (ITALY, Door::Https, "/", 429),
+        (ITALY, Door::Http, "/login", 429),
+        (FRANCE, Door::Http, "/login", 200),
+        (AMERICA, Door::Http, "/login", 200),
+        (AMERICA, Door::Http, "/login", 200),
+        (AMERICA, Door::Http, "/login", 429),
+    ] {
+        let got = bench.status(from, door, "shop", path).await?;
+        assert_eq!(got, status, "{from} {door:?} {path}");
+    }
+    for _ in 0..10 {
+        assert_eq!(bench.status(AMERICA, Door::Http, "shop", "/").await?, 200);
+    }
+    assert_eq!(taken(&seen).len(), 18);
+    let event = bench.event(&format!("text={AMERICA}")).await?;
+    assert_eq!(event["rule"], "/login rate-limit 2 per 1h", "{event}");
+
+    // A file that is read again counts from the beginning.
+    bench
+        .edit("vhosts/shop.yml", &format!("{rules}\n# again"))
+        .await?;
+    assert_eq!(
+        bench.status(ITALY, Door::Http, "shop", "/login").await?,
+        200
+    );
+    Ok(())
+}
+
+/// Where there are no requests, connections are counted.
+#[tokio::test]
+async fn a_port_takes_as_many_connections_as_its_file_says() -> Result<()> {
+    let port = free_port().await?;
+    let rules = "rate-limit: { requests: 2, per: 1h }\nban: { after: 3, within: 1m, for: 1h }";
+    let bench = Bench::start(&[(&format!("ports/{port}.yml"), rules)]).await?;
+    let service = echo_service().await?;
+    tokio::spawn(bench.client(service, port).await?.listen());
+    web::wait_port(port, true).await;
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut stream = connect(ITALY, port).await?;
+        assert!(echoes(&mut stream).await);
+        open.push(stream);
+    }
+    for _ in 0..4 {
+        assert!(closes(&mut connect(ITALY, port).await?).await);
+    }
+    // Who is in stays in.
+    assert!(echoes(&mut open[0]).await);
+    assert!(echoes(&mut connect(FRANCE, port).await?).await);
+    let rows = bench.events(&format!("text={ITALY}")).await?;
+    let mut rules: Vec<_> = rows.iter().filter_map(|row| row["rule"].as_str()).collect();
+    rules.sort();
+    assert_eq!(rules, ["ban for 1h after 3 in 1m", "rate-limit 2 per 1h"]);
+    Ok(())
+}
+
+/// Who is refused too often is out, whatever it asks for then.
+#[tokio::test]
+async fn an_attacker_is_banned() -> Result<()> {
+    let rules = "status: 404
+waf: { core: { action: block, rules: { NoUserAgent_HEADER: disabled } } }
+paths: [{ path: /private, deny: [any] }]
+ban: { after: 3, within: 1m, for: 1h, except: [country:US] }";
+    let bench = Bench::start(&[("vhosts/shop.yml", rules)]).await?;
+    let seen = bench.vhost("shop").await?;
+    let attacks = ["/?q=<script>", "/private", "/?f=../../etc/passwd"];
+    for from in [ITALY, AMERICA] {
+        for path in attacks {
+            assert_eq!(bench.status(from, Door::Http, "shop", path).await?, 404);
+        }
+    }
+    taken(&seen);
+    for door in DOORS {
+        assert_eq!(bench.status(ITALY, door, "shop", "/").await?, 404);
+        assert_eq!(bench.status(AMERICA, door, "shop", "/").await?, 200);
+        assert_eq!(bench.status(FRANCE, door, "shop", "/").await?, 200);
+    }
+    assert_eq!(taken(&seen).len(), 6);
+    let event = bench.event("text=ban&name=shop").await?;
+    assert_eq!(event["ip"], ITALY);
+    assert_eq!(event["rule"], "ban for 1h after 3 in 1m");
+
+    let summary = bench.api("firewall/summary").await?;
+    let bans = summary["bans"].as_array().context("bans")?;
+    assert_eq!(bans.len(), 1, "{summary}");
+    assert_eq!(bans[0]["source"], ITALY);
+    assert_eq!(bans[0]["country"], "IT");
+    assert_eq!(bans[0]["target"]["name"], "shop");
+    assert!((3500..=3600).contains(&bans[0]["left"].as_u64().unwrap_or(0)));
+    let check = format!("firewall/check?kind=vhost&name=shop&ip={ITALY}&path=/");
+    let check = bench.api(&check).await?;
+    assert_eq!(check["verdict"], "refused");
+    assert_eq!(check["rule"], "ban for 1h after 3 in 1m");
+
+    // It is let back in with an edit, or by time.
+    bench
+        .edit("vhosts/shop.yml", &rules.replace("1h", "1s"))
+        .await?;
+    assert_eq!(bench.status(ITALY, Door::Http, "shop", "/").await?, 200);
+    for path in attacks {
+        assert_eq!(bench.status(ITALY, Door::Http, "shop", path).await?, 404);
+    }
+    let out = bench.status(ITALY, Door::Http, "shop", "/").await?;
+    assert!(out == 404 || out == 200, "a second may have passed: {out}");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(bench.status(ITALY, Door::Http, "shop", "/").await?, 200);
+    Ok(())
+}
+
+/// `mode: monitor` counts as it would, and refuses nobody.
+#[tokio::test]
+async fn limits_and_bans_can_be_tried_first() -> Result<()> {
+    let rules = "mode: monitor
+rate-limit: { requests: 1, per: 1h }
+ban: { after: 2, within: 1m, for: 1h }";
+    let bench = Bench::start(&[("vhosts/shop.yml", rules)]).await?;
+    bench.vhost("shop").await?;
+    for _ in 0..5 {
+        assert_eq!(bench.status(ITALY, Door::Http, "shop", "/").await?, 200);
+    }
+    for (rule, count) in [("rate-limit 1 per 1h", 2), ("ban for 1h after 2 in 1m", 2)] {
+        let rows = bench.events("outcome=would-block").await?;
+        let row = rows.iter().find(|row| row["rule"] == rule);
+        assert_eq!(
+            row.with_context(|| format!("{rows:#?}"))?["count"],
+            count,
+            "{rule}"
+        );
+    }
+    let summary = bench.api("firewall/summary").await?;
+    assert_eq!(summary["bans"][0]["monitoring"], true, "{summary}");
+    Ok(())
+}
+
+/// A password that is not the right one is one more reason for a ban.
+#[tokio::test]
+async fn guessing_passwords_leads_to_a_ban() -> Result<()> {
+    let ban = "ban: { after: 3, within: 1m, for: 1h, except: [127.0.0.1] }";
+    let files = [
+        ("admin.yml", ban),
+        ("control.yml", "ban: { after: 2, within: 1m, for: 1h }"),
+    ];
+    let bench = Bench::start_with(&files, |setup| {
+        setup.secret = Some("right");
+    })
+    .await?;
+    let login = |token: &'static str| {
+        let bench = &bench;
+        async move {
+            let mut stream = connect(ITALY, bench.control).await?;
+            let request = format!(
+                "GET /admin/api/v1/summary HTTP/1.1\r\nHost: a\r\n{token}Connection: close\r\n\r\n"
+            );
+            anyhow::Ok(ask(&mut stream, &request).await?.status)
+        }
+    };
+    let right = "Authorization: Bearer firewall-test-token\r\n";
+    // The page asks before it has a token.
+    for _ in 0..5 {
+        assert_eq!(login("").await?, 401);
+    }
+    assert_eq!(login("Authorization: Bearer wrong\r\n").await?, 401);
+    assert_eq!(login("X-Admin-Token: wrong\r\n").await?, 401);
+    assert_eq!(login(right).await?, 200);
+    assert_eq!(login("Authorization: Bearer wrong\r\n").await?, 401);
+    assert_eq!(login(right).await?, 403, "it is out");
+    let event = bench.event("kind=admin&outcome=counted").await?;
+    assert_eq!(
+        (&event["rule"], &event["count"]),
+        (&"failed login".into(), &3.into())
+    );
+
+    // bore clients, which all come from here.
+    let service = echo_service().await?;
+    let server = format!("{HOME}:{}", bench.control);
+    let expose = |secret: &'static str| {
+        let (server, options) = (server.clone(), Default::default());
+        async move {
+            Client::new(
+                HOME,
+                service,
+                &server,
+                0,
+                Some(secret),
+                false,
+                options,
+                None,
+            )
+            .await
+        }
+    };
+    failure(expose("wrong").await)?;
+    drop(expose("right").await?);
+    failure(expose("wrong").await)?;
+    failure(expose("right").await)?;
+    let event = bench.event("kind=control&outcome=counted").await?;
+    assert_eq!(event["request"], "bore client", "{event}");
+    assert_eq!(event["count"], 2);
+    Ok(())
+}
+
 // ─── bore clients ────────────────────────────────────────────────────────────
 
 /// `control.yml` is about who uses bore, not about who visits a site that is

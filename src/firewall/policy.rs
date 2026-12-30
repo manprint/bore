@@ -2,16 +2,21 @@
 //!
 //! Decisions are pure, without clock or I/O: the server, `bore firewall check`
 //! and the test in the dashboard ask the same functions, so what a test says is
-//! what happens.
+//! what happens. Limits and bans, which depend on what came before, are asked
+//! about apart.
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::config::{
-    unknown_list, BanConfig, ConfigError, Entry, FileConfig, Lists, Mode, PathConfig, RateConfig,
-    Status, WafConfig, Who,
+    human, unknown_list, BanConfig, ConfigError, Entry, FileConfig, Lists, Mode, PathConfig,
+    RateConfig, Status, WafConfig, Who,
 };
 use super::geo::{Code, Place};
+use super::limiter::{Caller, Counters};
 use super::net::{Network, NetworkSet, PRIVATE};
 use super::path::{covers, readings, Unreadable};
 use super::waf::catalog::{Action, Actions, Family, RuleSet};
@@ -31,6 +36,18 @@ pub(crate) struct Refusal {
     pub(crate) rule: Arc<str>,
     /// Of the HTTP answer, where there is one.
     pub(crate) status: u16,
+    /// For how long, when it is not for good.
+    pub(crate) wait: Option<Duration>,
+}
+
+impl Refusal {
+    pub(crate) fn new(rule: Arc<str>, status: u16) -> Self {
+        Refusal {
+            rule,
+            status,
+            wait: None,
+        }
+    }
 }
 
 /// What the files refer to without holding it.
@@ -49,10 +66,17 @@ pub(crate) const REPUTATION: [&str; 3] = ["attackers.txt", "scanners.txt", "ddos
 #[derive(Debug)]
 pub(crate) struct Policy {
     pub(crate) mode: Mode,
-    #[allow(dead_code)] // F5
-    pub(crate) ban: Option<(BanConfig, Matcher)>,
+    ban: Option<Ban>,
     /// Longest path first; the last one is the rest of the component.
     zones: Vec<Zone>,
+    counters: Counters,
+}
+
+#[derive(Debug)]
+struct Ban {
+    config: BanConfig,
+    except: Matcher,
+    rule: Arc<str>,
 }
 
 /// Everything that applies to one path and to what is under it.
@@ -75,14 +99,12 @@ pub(crate) struct Zone {
 
 /// A limit, counted on its own.
 #[derive(Debug)]
-#[allow(dead_code)] // F5
 pub(crate) struct Rate {
     /// Which one it is in the file.
     pub(crate) id: usize,
     pub(crate) config: RateConfig,
     pub(crate) except: Matcher,
     pub(crate) rule: Arc<str>,
-    pub(crate) status: Status,
 }
 
 impl Policy {
@@ -123,12 +145,25 @@ impl Policy {
         let ban = config
             .ban
             .as_ref()
-            .map(|ban| Ok((ban.clone(), Matcher::new(&ban.except, "", data)?)))
+            .map(|ban| {
+                Ok(Ban {
+                    except: Matcher::new(&ban.except, "", data)?,
+                    rule: format!(
+                        "ban for {} after {} in {}",
+                        human(ban.lasts),
+                        ban.after,
+                        human(ban.within)
+                    )
+                    .into(),
+                    config: ban.clone(),
+                })
+            })
             .transpose()?;
         Ok(Policy {
             mode: config.mode,
             ban,
             zones,
+            counters: Counters::default(),
         })
     }
 
@@ -156,6 +191,7 @@ impl Policy {
                 deny,
                 ..Zone::default()
             }],
+            counters: Counters::default(),
         }
     }
 
@@ -194,14 +230,10 @@ impl Policy {
             // Who gets nowhere is told so.
             let refusal = self.refuses_everywhere(source);
             refusal.unwrap_or_else(|| match why {
-                Unreadable::TooLong => Refusal {
-                    rule: "the path is too long".into(),
-                    status: 414,
-                },
-                Unreadable::Ambiguous => Refusal {
-                    rule: "the path can be read in too many ways".into(),
-                    status: 400,
-                },
+                Unreadable::TooLong => Refusal::new("the path is too long".into(), 414),
+                Unreadable::Ambiguous => {
+                    Refusal::new("the path can be read in too many ways".into(), 400)
+                }
             })
         })?;
         let refusal = applying.zones().find_map(|zone| zone.refuses(source));
@@ -229,6 +261,16 @@ impl Policy {
         found
     }
 
+    /// Why `source` may not connect, where what it asks for is not known.
+    pub(crate) fn refuses_connection(&self, source: &Source) -> Option<Refusal> {
+        let refusal = self.general().refuses(source);
+        refusal.or_else(|| {
+            let rule = "paths: this port takes HTTP requests only";
+            let only = Refusal::new(rule.into(), self.general().status.code());
+            self.has_paths().then_some(only)
+        })
+    }
+
     /// Why `source` cannot reach any path, if it cannot.
     pub(crate) fn refuses_everywhere(&self, source: &Source) -> Option<Refusal> {
         let mut refusals = self.zones.iter().map(|zone| zone.refuses(source));
@@ -239,6 +281,70 @@ impl Policy {
         }
         Some(last)
     }
+
+    /// Why `source` is kept out of `name` whatever it asks for, when it has been
+    /// refused too often.
+    pub(crate) fn banned(&self, name: &Arc<str>, source: &Source, now: Instant) -> Option<Refusal> {
+        let ban = self.ban.as_ref()?;
+        let until = self.counters.banned(&caller(name, source), now)?;
+        Some(Refusal {
+            wait: Some(until - now),
+            ..Refusal::new(ban.rule.clone(), self.general().status.code())
+        })
+    }
+
+    /// Count something that `source` may do, unless that is more than it may do.
+    pub(crate) fn take(
+        &self,
+        name: &Arc<str>,
+        source: &Source,
+        applying: &Applying<'_>,
+        now: Instant,
+    ) -> Result<(), Refusal> {
+        let mut rates: Vec<&Rate> = Vec::new();
+        for rate in applying.zones().flat_map(|zone| &zone.rates) {
+            let is_known = rates.iter().any(|known| known.id == rate.id);
+            if !is_known && rate.except.find(source).is_none() {
+                rates.push(rate);
+            }
+        }
+        if rates.is_empty() {
+            return Ok(());
+        }
+        let taken = self.counters.take(&caller(name, source), &rates, now);
+        taken.map_err(|(rate, wait)| Refusal {
+            wait: Some(wait),
+            ..Refusal::new(rate.rule.clone(), 429)
+        })
+    }
+
+    /// Whether refusing `source` leads anywhere.
+    pub(crate) fn may_ban(&self, source: &Source) -> bool {
+        let ban = self.ban.as_ref();
+        ban.is_some_and(|ban| ban.except.find(source).is_none())
+    }
+
+    /// `source` was refused. When that was once too many, the ban that begins.
+    pub(crate) fn offend(&self, name: &Arc<str>, source: &Source, now: Instant) -> Option<&str> {
+        let ban = self.ban.as_ref().filter(|_| self.may_ban(source))?;
+        let begins = self
+            .counters
+            .offend(&caller(name, source), &ban.config, now);
+        begins.then_some(&*ban.rule)
+    }
+
+    /// Who is banned, from which of the components of this file, and for how
+    /// long still.
+    pub(crate) fn bans(&self, now: Instant) -> Vec<(Caller, Duration)> {
+        let bans = self.counters.bans(now).into_iter();
+        bans.map(|(who, until)| (who, until - now)).collect()
+    }
+}
+
+/// Limits and bans are for an address or, with IPv6, for a `/64`: a single host
+/// usually has a whole one.
+fn caller(name: &Arc<str>, source: &Source) -> Caller {
+    (name.clone(), crate::limits::source(source.ip))
 }
 
 /// What applies to one request: nearly always the rules of one path, of more when
@@ -287,10 +393,7 @@ impl Zone {
                 _ => return None,
             },
         };
-        Some(Refusal {
-            rule: rule.clone(),
-            status: self.status.code(),
-        })
+        Some(Refusal::new(rule.clone(), self.status.code()))
     }
 }
 
@@ -433,7 +536,6 @@ impl Compiled<'_> {
                 config: config.clone(),
                 except: except.clone(),
                 rule: rule.clone(),
-                status: zone.status,
             }));
         }
     }
@@ -589,6 +691,145 @@ tutti: [list:miei, list:rete]
             .into_iter()
             .find_map(|zone| zone.refuses(&source))
             .map_or(String::new(), |refusal| refusal.rule.to_string())
+    }
+
+    /// The limits of a path add up to the general one; what is refused is told
+    /// which one, and what is left out is not counted.
+    #[test]
+    fn limits_count_where_they_are_written() {
+        let policy = compiled(
+            "rate-limit: {requests: 4, per: 1h, except: [private]}\n\
+             paths:\n\
+             - {path: /login, rate-limit: {requests: 2, per: 1h, except: [9.9.9.9]}}\n\
+             - {path: /login/help, deny: [8.8.8.8]}",
+        );
+        let (name, now) = (Arc::from("avic"), Instant::now());
+        let ask = |who: &str, path: &str| {
+            let source = source(who);
+            let applying = policy.judge(&source, path.as_bytes()).unwrap();
+            let taken = policy.take(&name, &source, &applying, now);
+            taken.map_or_else(|refusal| refusal.rule.to_string(), |()| String::new())
+        };
+        let (login, general) = ("/login rate-limit 2 per 1h", "rate-limit 4 per 1h");
+        for (who, path, rule) in [
+            ("1.1.1.1", "/login", ""),
+            ("1.1.1.1", "/login/help", ""),
+            ("1.1.1.1", "/login", login),
+            // What was refused has used up nothing of the general one.
+            ("1.1.1.1", "/", ""),
+            ("1.1.1.1", "/other", ""),
+            ("1.1.1.1", "/", general),
+            // Everyone has their own; a /64 is one.
+            ("1.1.1.2", "/login", ""),
+            ("2001:db8::1", "/login", ""),
+            ("2001:db8::2", "/login", ""),
+            ("2001:db8::3", "/login", login),
+            ("2001:db8:0:1::3", "/login", ""),
+        ] {
+            assert_eq!(ask(who, path), rule, "{who} {path}");
+        }
+        for _ in 0..9 {
+            assert_eq!(ask("10.0.0.1", "/"), "", "private is left out");
+        }
+        // Of one only: the other still counts.
+        for rule in ["", "", "", "", general] {
+            assert_eq!(ask("9.9.9.9", "/login"), rule);
+        }
+        for rule in ["", "", login] {
+            assert_eq!(ask("10.0.0.2", "/login"), rule);
+        }
+    }
+
+    /// A path that can be read in two ways counts in both, and once where both
+    /// have the same limit.
+    #[test]
+    fn a_doubtful_path_counts_in_every_reading() {
+        let policy = compiled(
+            "rate-limit: {requests: 5, per: 1h}\n\
+             paths:\n\
+             - {path: /a, rate-limit: {requests: 3, per: 1h}}\n\
+             - {path: /b, rate-limit: {requests: 2, per: 1h}}",
+        );
+        let (name, now) = (Arc::from("avic"), Instant::now());
+        let ask = |path: &str| {
+            let source = source("1.1.1.1");
+            let applying = policy.judge(&source, path.as_bytes()).unwrap();
+            let taken = policy.take(&name, &source, &applying, now);
+            taken.map_or_else(|refusal| refusal.rule.to_string(), |()| String::new())
+        };
+        let both = "/a/%2e%2e%2fb";
+        assert_eq!(ask(both), "");
+        assert_eq!(ask(both), "");
+        assert_eq!(ask(both), "/b rate-limit 2 per 1h");
+        assert_eq!(ask("/a"), "", "one of three is left");
+        assert_eq!(ask("/a"), "/a rate-limit 3 per 1h");
+        assert_eq!(ask("/"), "");
+        assert_eq!(ask("/"), "");
+        assert_eq!(ask("/"), "rate-limit 5 per 1h");
+    }
+
+    #[test]
+    fn who_is_refused_too_often_is_banned_from_everything() {
+        let policy = compiled(
+            "status: 404\nban: {after: 3, within: 1m, for: 1h, except: [private]}\n\
+             paths: [{path: /x, deny: [any], status: 403}]",
+        );
+        let (avic, other): (Arc<str>, Arc<str>) = ("avic".into(), "other".into());
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let bad = source("6.6.6.6");
+        assert!(policy.may_ban(&bad));
+        assert_eq!(policy.offend(&avic, &bad, start), None);
+        assert_eq!(policy.offend(&avic, &bad, after(1)), None);
+        assert!(policy.banned(&avic, &bad, after(1)).is_none());
+        // Refusals elsewhere are not added to these.
+        assert_eq!(policy.offend(&other, &bad, after(1)), None);
+        let rule = "ban for 1h after 3 in 1m";
+        assert_eq!(policy.offend(&avic, &bad, after(2)), Some(rule));
+
+        let refusal = policy.banned(&avic, &bad, after(2)).unwrap();
+        assert_eq!((&*refusal.rule, refusal.status), (rule, 404));
+        assert_eq!(refusal.wait, Some(Duration::from_secs(3600)));
+        assert!(policy.banned(&other, &bad, after(2)).is_none());
+        assert!(policy.banned(&avic, &source("6.6.6.7"), after(2)).is_none());
+        let bans = policy.bans(after(602));
+        assert_eq!(bans.len(), 1);
+        assert_eq!((&*bans[0].0 .0, bans[0].0 .1), ("avic", bad.ip));
+        assert_eq!(bans[0].1, Duration::from_secs(3000));
+        assert!(policy.banned(&avic, &bad, after(3601)).is_some());
+        assert!(policy.banned(&avic, &bad, after(3603)).is_none());
+        assert!(policy.bans(after(3603)).is_empty());
+
+        let friend = source("10.0.0.1");
+        assert!(!policy.may_ban(&friend));
+        for _ in 0..9 {
+            assert_eq!(policy.offend(&avic, &friend, start), None);
+        }
+        assert!(policy.banned(&avic, &friend, start).is_none());
+        // Without a ban nobody is counted.
+        let policy = compiled("deny: [any]");
+        assert!(!policy.may_ban(&bad));
+        assert_eq!(policy.offend(&avic, &bad, start), None);
+    }
+
+    /// A connection that asks for no path is only good for a port that has none.
+    #[test]
+    fn a_connection_is_not_a_request() {
+        let http_only = "paths: this port takes HTTP requests only";
+        for (yaml, who, rule) in [
+            ("deny: [1.2.3.4]", "1.2.3.4", "deny 1.2.3.4"),
+            ("deny: [1.2.3.4]", "1.2.3.5", ""),
+            ("paths: [{path: /x, deny: [any]}]", "1.2.3.5", http_only),
+            (
+                "deny: [1.2.3.4]\npaths: [{path: /x, deny: [any]}]",
+                "1.2.3.4",
+                "deny 1.2.3.4",
+            ),
+        ] {
+            let refusal = compiled(yaml).refuses_connection(&source(who));
+            let found = refusal.map_or(String::new(), |refusal| refusal.rule.to_string());
+            assert_eq!(found, rule, "{yaml}");
+        }
     }
 
     #[test]

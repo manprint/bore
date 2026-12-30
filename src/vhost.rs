@@ -1738,6 +1738,19 @@ pub(crate) async fn relay_vhost(
     relay_exchange(public, provider, &rules, &entry.response_headers, head).await
 }
 
+/// Relay a visitor of a public port whose rules tell one path from another.
+/// Requests pass as they are, whatever host they name; `strict`: what cannot be
+/// told apart does not.
+pub(crate) async fn relay_port(
+    visitor: impl AsyncRead + AsyncWrite + Unpin,
+    provider: impl AsyncRead + AsyncWrite + Unpin,
+    visit: Arc<Visit>,
+    strict: bool,
+) -> Result<()> {
+    let rules = RequestRules::of_port(visit, strict);
+    relay_exchange(visitor, provider, &rules, &[], Vec::new()).await
+}
+
 /// How long the visitor may keep the connection waiting: without taking the
 /// response it asked for, or without sending what comes next when nothing else
 /// is due. A backend's silence is never timed, nor a WebSocket's.

@@ -211,17 +211,22 @@ fn slips_are_errors_with_their_line() {
             2,
             "at most 30d",
         ),
+        (
+            "deny: [any]\nban: {after: 10001, within: 1m, for: 1h}\n",
+            2,
+            "`after` must be at most 10000",
+        ),
+        (
+            "rate-limit: {requests: 1000001, per: 1m}\n",
+            1,
+            "`requests` must be at most 1000000",
+        ),
         // Files that do nothing.
         ("", 0, "the file is empty"),
         ("\n  \n", 0, "the file is empty"),
         ("# allow: [any]\n", 0, "the file is empty"),
         ("---\n", 0, "the file is empty"),
         ("mode: enforce\n", 0, "restricts nothing"),
-        (
-            "ban: {after: 5, within: 1m, for: 1h}\n",
-            0,
-            "nothing in this file refuses",
-        ),
     ] {
         for kind in KINDS {
             let (at, text) = refused(kind, yaml);
@@ -231,6 +236,23 @@ fn slips_are_errors_with_their_line() {
             );
             assert_eq!(at, line, "{kind:?} {yaml:?}: {text}");
             assert!(!text.contains(" at line "), "said twice: {text}");
+        }
+    }
+}
+
+/// A ban alone has something to count only where there are passwords.
+#[test]
+fn a_ban_needs_refusals() {
+    let yaml = "ban: {after: 5, within: 1m, for: 1h}\n";
+    for kind in KINDS {
+        if matches!(kind, Kind::Admin | Kind::Control) {
+            assert!(ok(kind, yaml).ban.is_some());
+        } else {
+            let (_, text) = refused(kind, yaml);
+            assert!(
+                text.contains("nothing in this file refuses"),
+                "{kind:?}: {text}"
+            );
         }
     }
 }

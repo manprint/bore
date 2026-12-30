@@ -14,9 +14,11 @@ mod events;
 mod geo;
 mod guard;
 mod http;
+mod limiter;
 mod net;
 mod path;
 mod policy;
+mod port;
 mod store;
 mod view;
 pub mod waf;
@@ -28,18 +30,21 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
 pub(crate) use config::Kind;
 pub(crate) use events::Target;
 pub(crate) use guard::during;
 pub(crate) use http::{admit, BodyCheck, Visit};
+pub(crate) use port::carry;
+#[cfg(feature = "ssh-gateway")]
+pub(crate) use port::PortVisit;
 pub(crate) use view::{Active, Filter, Question, Shielded};
 
 use config::Mode;
 use events::{Attempt, Events, Log, Outcome};
-use policy::{Refusal, Source};
+use policy::{Applying, Policy, Refusal, Source};
 use store::{Change, Ruleset, Store};
 
 /// How often the directory is looked at. A change counts after two looks.
@@ -112,14 +117,71 @@ impl Firewall {
             target,
             ip,
         };
-        let (refusal, enforced) = match pass.refused_by(&self.rules()) {
-            Some((refusal, mode)) => (Some(refusal), mode == Mode::Enforce),
-            None => (None, false),
-        };
+        let rules = self.rules();
+        let policy = rules.of(pass.target.kind, &pass.target.name);
+        let refusal = policy.and_then(|policy| {
+            let source = rules.source(ip);
+            self.judge(policy, &pass.target, &source, None).err()
+        });
         Asked {
             pass,
             refusal,
-            enforced,
+            enforced: policy.is_some_and(|policy| policy.mode == Mode::Enforce),
+        }
+    }
+
+    /// What the rules say of one more connection, or request with its target,
+    /// which counts for the limits and, if it is refused, for a ban.
+    fn judge<'p>(
+        &self,
+        policy: &'p Policy,
+        target: &Target,
+        source: &Source,
+        request: Option<&[u8]>,
+    ) -> Result<Applying<'p>, Refusal> {
+        let now = Instant::now();
+        if let Some(refusal) = policy.banned(&target.name, source, now) {
+            return Err(refusal);
+        }
+        let judged = match request {
+            Some(request) => policy.judge(source, request),
+            None => match policy.refuses_connection(source) {
+                Some(refusal) => Err(refusal),
+                None => Ok(policy.whole()),
+            },
+        };
+        let judged = judged.and_then(|applying| {
+            policy.take(&target.name, source, &applying, now)?;
+            Ok(applying)
+        });
+        if judged.is_err() {
+            self.offended(policy, target, source);
+        }
+        judged
+    }
+
+    /// `source` was refused, which may be once too many.
+    fn offended(&self, policy: &Policy, target: &Target, source: &Source) {
+        if let Some(ban) = policy.offend(&target.name, source, Instant::now()) {
+            let (kind, name, ip) = (target.kind, &target.name, source.ip);
+            let only = match policy.mode {
+                Mode::Enforce => "",
+                Mode::Monitor => " (not applied: monitor)",
+            };
+            info!(%ip, ?kind, %name, "firewall: {ban}{only}");
+        }
+    }
+
+    /// Someone from `ip` did not know the password: that counts for a ban, where
+    /// there is one. `what` tells what was asked for.
+    pub(crate) fn failed_login(&self, target: &Target, ip: IpAddr, what: &str) {
+        let rules = self.rules();
+        let source = rules.source(ip);
+        let policy = rules.of(target.kind, &target.name);
+        if let Some(policy) = policy.filter(|policy| policy.may_ban(&source)) {
+            let rule = "failed login".into();
+            self.record(target, &source, what, rule, Outcome::Counted);
+            self.offended(policy, target, &source);
         }
     }
 
@@ -188,7 +250,7 @@ pub(crate) struct Pass {
 impl Pass {
     fn refused_by(&self, rules: &Ruleset) -> Option<(Refusal, Mode)> {
         let policy = rules.of(self.target.kind, &self.target.name)?;
-        let refusal = policy.general().refuses(&rules.source(self.ip))?;
+        let refusal = policy.refuses_connection(&rules.source(self.ip))?;
         Some((refusal, policy.mode))
     }
 

@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::config::{Kind, Mode};
 use super::events::{printable, Outcome, Target};
@@ -100,7 +101,8 @@ pub(crate) fn admit(
     let Some(firewall) = firewall else {
         return Ok(None);
     };
-    let is_vhost = target.kind == Kind::Vhost;
+    // Its gate reads the whole of this head, and sees this request again.
+    let has_gate = matches!(target.kind, Kind::Vhost | Kind::Port);
     let visit = Visit {
         firewall: firewall.clone(),
         target,
@@ -110,11 +112,10 @@ pub(crate) fn admit(
     };
     if head_len(head).is_some() {
         let admitted = visit.request(head)?;
-        // The gate of a vhost sees this request again.
-        visit.state().ahead = is_vhost.then_some(admitted);
-    } else if !is_vhost && visit.has_rules() {
+        visit.state().ahead = has_gate.then_some(admitted);
+    } else if !has_gate && visit.has_rules() {
         // The part that is missing may say who the visitor is.
-        return Err(status_line(431));
+        return Err(status_line(431, None));
     }
     Ok(Some(Arc::new(visit)))
 }
@@ -160,12 +161,16 @@ impl Visit {
         head: &[u8],
     ) -> Result<Admitted, &'static str> {
         let source = rules.source(asked.ip);
-        let applying = match policy.judge(&source, &asked.target) {
+        let judged = self
+            .firewall
+            .judge(policy, &self.target, &source, Some(&asked.target));
+        let applying = match judged {
             Ok(applying) => applying,
             Err(refusal) => {
+                let answer = status_line(refusal.status, refusal.wait);
                 let rule = refusal.rule;
                 let (outcome, verdict) = match policy.mode {
-                    Mode::Enforce => (Outcome::Blocked, Err(status_line(refusal.status))),
+                    Mode::Enforce => (Outcome::Blocked, Err(answer)),
                     Mode::Monitor => (Outcome::WouldBlock, Ok(None)),
                 };
                 tracing::debug!(
@@ -186,8 +191,8 @@ impl Visit {
             policy.mode == Mode::Monitor,
         );
         let status = applying.status();
-        if self.is_refused_for(&met.rules, policy.mode, &source, asked) {
-            return Err(status_line(status));
+        if self.is_refused_for(&met.rules, policy, policy.mode, &source, asked) {
+            return Err(status_line(status, None));
         }
         Ok(met.body.map(|of| BodyCheck {
             may_refuse: policy.mode == Mode::Enforce && waf.may_block(&of),
@@ -216,8 +221,8 @@ impl Visit {
         };
         let every = mode == Mode::Monitor;
         let found = check.waf.body(&check.of, &check.text, check.more, every);
-        if self.is_refused_for(&found, mode, &rules.source(asked.ip), asked) {
-            return Err(status_line(check.status));
+        if self.is_refused_for(&found, policy, mode, &rules.source(asked.ip), asked) {
+            return Err(status_line(check.status, None));
         }
         Ok(())
     }
@@ -227,6 +232,7 @@ impl Visit {
     fn is_refused_for(
         &self,
         found: &[Finding],
+        policy: &Policy,
         mode: Mode,
         source: &Source,
         asked: &Asked,
@@ -251,7 +257,18 @@ impl Visit {
             self.firewall
                 .record(&self.target, source, &asked.shown(), rule, outcome);
         }
+        if found.iter().any(|one| one.action == Action::Block) {
+            self.firewall.offended(policy, &self.target, source);
+        }
         refused
+    }
+
+    /// The last request came with a password that is not the right one.
+    pub(crate) fn failed_login(&self) {
+        if let Some(asked) = &self.state().last {
+            let what = asked.shown();
+            self.firewall.failed_login(&self.target, asked.ip, &what);
+        }
     }
 
     /// The stream of this visitor, for whoever takes it over.
@@ -306,12 +323,25 @@ impl Visit {
     }
 }
 
-/// The status line of an answer.
-fn status_line(code: u16) -> &'static str {
+/// The status line of an answer. Who asked too much is told, in the header that
+/// follows, how long to `wait`.
+fn status_line(code: u16, wait: Option<Duration>) -> &'static str {
+    /// Rounded up to one of these, so that the text needs no memory.
+    macro_rules! too_many {
+        ($wait:expr, $last:literal, $($seconds:literal)*) => {
+            match $wait {
+                $(Some(wait) if wait <= Duration::from_secs($seconds) => {
+                    concat!("429 Too Many Requests\r\nRetry-After: ", $seconds)
+                })*
+                _ => concat!("429 Too Many Requests\r\nRetry-After: ", $last),
+            }
+        };
+    }
     match code {
         400 => "400 Bad Request",
         404 => "404 Not Found",
         414 => "414 URI Too Long",
+        429 => too_many!(wait, 86400, 1 2 3 5 10 15 20 30 45 60 120 300 600 1800 3600 21600),
         431 => "431 Request Header Fields Too Large",
         _ => "403 Forbidden",
     }
@@ -375,6 +405,25 @@ mod tests {
 
     fn post(headers: &str) -> Vec<u8> {
         format!("POST /x HTTP/1.1\r\nHost: app\r\nUser-Agent: x\r\n{headers}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn who_has_to_wait_is_told_for_how_long() {
+        let answer = |millis: u64| status_line(429, Some(Duration::from_millis(millis)));
+        for (millis, seconds) in [
+            (0, 1),
+            (1000, 1),
+            (1001, 2),
+            (6000, 10),
+            (60_000, 60),
+            (60_001, 120),
+            (3_600_001, 21_600),
+            (86_400_000, 86_400),
+        ] {
+            let expected = format!("429 Too Many Requests\r\nRetry-After: {seconds}");
+            assert_eq!(answer(millis), expected, "{millis}");
+        }
+        assert_eq!(status_line(403, Some(Duration::ZERO)), "403 Forbidden");
     }
 
     #[test]

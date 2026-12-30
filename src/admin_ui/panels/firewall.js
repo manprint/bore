@@ -384,6 +384,23 @@ function topList(title, entries, name) {
     return list;
 }
 
+/** Who is out for a while, because of a `ban`. */
+function bansTable(bans) {
+    if (!bans?.length) return [];
+    const rows = bans.map((ban) => ({
+        'Address': node('code', '', ban.source),
+        'Country': text(country(ban.country)),
+        'From': text(target(ban.target.kind, ban.target.name)),
+        'Still For': text(fmtDuration(ban.left)),
+        '': ban.monitoring ? stateBadge('monitoring') : text(''),
+    }));
+    return [
+        node('h2', '', 'Banned now'),
+        table(['Address', 'Country', 'From', 'Still For', ''], rows),
+        node('p', 'fw-hint', 'To let someone back in, edit the file or add an exception to it.'),
+    ];
+}
+
 function summaryTab(view) {
     const cards = node('div', 'card-grid');
     for (const [key, label] of [
@@ -400,6 +417,7 @@ function summaryTab(view) {
     return [
         cards,
         chart(view),
+        ...bansTable(view.bans),
         node('div', 'fw-tops',
             topList('Addresses', view.ips, address),
             topList('Countries', view.countries, (entry) => country(entry.what)),

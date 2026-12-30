@@ -21,6 +21,7 @@ use support::*;
 
 /// Where the names of the jump hosts are.
 const JUMP: &str = "ssh.test";
+const PASSWORD: &str = "a right password";
 
 /// A server with the gateway on, and the key it accepts from `tester`.
 struct Gateway {
@@ -54,12 +55,15 @@ async fn gateway_with(
     let accepted = keys.path().join("accepted");
     std::fs::create_dir(&accepted)?;
     std::fs::copy(key.with_extension("pub"), accepted.join("tester"))?;
+    let passwords = keys.path().join("passwords");
+    let hash = bore_cli::sshgw_auth::hash_password(PASSWORD)?;
+    std::fs::write(&passwords, format!("someone:{hash}\n"))?;
     let port = free_port().await?;
     let config = SshGatewayConfig {
         port: Some(port),
         host_key_file: keys.path().join("host_key"),
         authorized_keys_dir: Some(accepted),
-        passwords_file: None,
+        passwords_file: Some(passwords),
         banner: None,
         window_size: SSH_DEFAULT_WINDOW_SIZE,
         advertise_address: None,
@@ -107,7 +111,14 @@ impl Gateway {
     }
 
     fn command(&self, from: &str, args: &[&str]) -> Command {
+        let key = self.key.to_str().unwrap_or("");
+        self.command_with(&[], from, key, args)
+    }
+
+    /// Of an option that is given twice, `ssh` takes the first: `options`.
+    fn command_with(&self, options: &[&str], from: &str, key: &str, args: &[&str]) -> Command {
         let mut command = Command::new("ssh");
+        command.args(options);
         command.args(["-F", "none", "-b", from, "-p", &self.port.to_string()]);
         for option in [
             "StrictHostKeyChecking=no",
@@ -120,7 +131,7 @@ impl Gateway {
         ] {
             command.args(["-o", option]);
         }
-        command.arg("-i").arg(&self.key);
+        command.args(["-i", key]);
         command.args(args).kill_on_drop(true);
         command
     }
@@ -250,6 +261,119 @@ async fn ports_and_vhosts_made_with_ssh_have_the_same_rules() -> Result<()> {
         assert_eq!(bench.status(FRANCE, door, "shop", "/").await?, 404);
     }
     assert_eq!(taken(&seen).len(), DOORS.len());
+    Ok(())
+}
+
+/// With `paths`, a port made with SSH takes HTTP requests only too.
+#[tokio::test]
+async fn a_port_with_paths_made_with_ssh_is_judged_request_by_request() -> Result<()> {
+    let port = free_port().await?;
+    let file = format!("ports/{port}.yml");
+    let rules = "paths: [{ path: /admin, allow: [country:IT], status: 404 }]";
+    let Some(gateway) = gateway(&[(&file, rules)]).await? else {
+        return Ok(());
+    };
+    let (service, seen) = site().await?;
+    let _ssh = gateway.expose(&port.to_string(), service)?;
+    web::wait_port(port, true).await;
+    // The first one waits for the parameters that `ssh -N` will never send.
+    let mut first = connect(ITALY, port).await?;
+    assert_eq!(ask(&mut first, &get("a", "/")).await?.status, 200);
+    taken(&seen);
+    // Whoever says nothing keeps nobody waiting.
+    let mut silent = Vec::new();
+    for _ in 0..5 {
+        silent.push(connect(FRANCE, port).await?);
+    }
+    let started = time::Instant::now();
+    for (from, path, status) in [
+        (ITALY, "/admin", 200),
+        (FRANCE, "/admin", 404),
+        (FRANCE, "/", 200),
+    ] {
+        let mut stream = connect(from, port).await?;
+        let answer = ask(&mut stream, &get("a", path)).await?;
+        assert_eq!(answer.status, status, "{from} {path}");
+        if status == 200 {
+            let next = ask(&mut stream, &get("a", path)).await?;
+            assert_eq!(next.status, status, "{from} {path}");
+        }
+    }
+    assert!(started.elapsed() < time::Duration::from_millis(2500));
+    assert_eq!(taken(&seen).len(), 4);
+    let mut stream = connect(ITALY, port).await?;
+    stream.write_all(b"\x16\x03\x01").await?;
+    assert!(closes(&mut stream).await);
+    let event = gateway.bench.event("text=not+http").await?;
+    assert_eq!(event["ip"], ITALY);
+    Ok(())
+}
+
+/// Wrong passwords count for a ban; keys that nobody knows do not, since a
+/// client offers all it has.
+#[tokio::test]
+async fn guessing_ssh_passwords_leads_to_a_ban() -> Result<()> {
+    let rules = "ban: { after: 3, within: 5m, for: 1h }";
+    let Some(gateway) = gateway(&[("control.yml", rules)]).await? else {
+        return Ok(());
+    };
+    let answers = gateway.bench.scratch("answer.sh");
+    let login = |from: &'static str, password: &'static str| {
+        let script = format!("#!/bin/sh\necho '{password}'\n");
+        let (answers, gateway) = (answers.clone(), &gateway);
+        async move {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&answers, script)?;
+            std::fs::set_permissions(&answers, std::fs::Permissions::from_mode(0o700))?;
+            let options = [
+                "-oBatchMode=no",
+                "-oPreferredAuthentications=password",
+                "-oNumberOfPasswordPrompts=1",
+            ];
+            let mut ssh = gateway.command_with(&options, from, "none", &["someone@127.0.0.1"]);
+            ssh.env("SSH_ASKPASS", &answers)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .stdin(Stdio::null());
+            let output = time::timeout(PATIENCE, ssh.output()).await??;
+            anyhow::Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    };
+    for _ in 0..3 {
+        let said = login(ITALY, "a wrong password").await?;
+        assert!(said.contains("Permission denied"), "{said}");
+    }
+    let said = login(ITALY, PASSWORD).await?;
+    assert!(!said.contains("Permission denied"), "{said}");
+    assert!(said.contains("closed") || said.contains("reset"), "{said}");
+    let event = gateway.bench.event("outcome=counted").await?;
+    assert_eq!(
+        (&event["rule"], &event["count"]),
+        (&"failed login".into(), &3.into())
+    );
+    assert_eq!(event["request"], "ssh");
+    let event = gateway.bench.event("outcome=blocked").await?;
+    assert_eq!(event["rule"], "ban for 1h after 3 in 5m");
+
+    // A key that is not known is not a guess.
+    let other = gateway.bench.scratch("other");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&other)
+        .status()
+        .await?;
+    ensure!(made.success(), "ssh-keygen failed");
+    for _ in 0..5 {
+        let key = other.to_str().context("a path")?;
+        let mut ssh = gateway.command_with(&[], FRANCE, key, &["tester@127.0.0.1"]);
+        let output = ssh.stdin(Stdio::null()).output().await?;
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(said.contains("Permission denied"), "{said}");
+    }
+    assert!(gateway
+        .bench
+        .events(&format!("text={FRANCE}"))
+        .await?
+        .is_empty());
     Ok(())
 }
 

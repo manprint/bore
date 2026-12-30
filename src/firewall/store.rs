@@ -85,6 +85,13 @@ impl Ruleset {
         named.is_some_and(|named| named.contains_key(name))
     }
 
+    /// The rules of every file.
+    pub(crate) fn policies(&self) -> impl Iterator<Item = (Kind, &Arc<Policy>)> {
+        let named = self.named.iter();
+        let named = named.flat_map(|(kind, all)| all.values().map(|policy| (*kind, policy)));
+        named.chain(self.rest.iter().map(|(kind, policy)| (*kind, policy)))
+    }
+
     pub(crate) fn locate(&self, ip: IpAddr) -> Place {
         match &self.countries {
             Some(countries) => countries.locate(ip),

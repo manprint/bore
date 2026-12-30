@@ -281,6 +281,26 @@ test('a try asks for what is filled in and tells the answer', async () => {
     assert.match(words(root), /is refused.*vhosts\/avic\.yml: \/admin not in allow, answer 403\./);
 });
 
+test('who is banned is shown, and for how long', async () => {
+    const summary = {
+        since: Math.floor(Date.now() / 1000) - 3600, totals: NOTHING, hours: [],
+        ips: [], countries: [], targets: [], requests: [], rules: [],
+        bans: [
+            { source: '203.0.113.7', country: 'US', target: { kind: 'vhost', name: 'avic' }, left: 3599 },
+            { source: '2001:db8::/64', target: { kind: 'port', name: '3500' }, left: 9, monitoring: true },
+        ],
+    };
+    const { view, root } = open({ summary });
+    await view.update(rules());
+    find(root, 'BUTTON', 'Summary').dispatch('click');
+    await settle();
+    assert.match(words(root), /Banned now .*203\.0\.113\.7 US United States vhost avic 59m 59s/);
+    assert.match(words(root), /2001:db8::\/64 — port 3500 9s monitor/);
+    summary.bans = [];
+    await view.update(rules());
+    assert.doesNotMatch(words(root), /Banned now/);
+});
+
 test('a try tells every rule of the WAF that the request meets', async () => {
     const check = {
         verdict: 'allowed', file: 'vhosts/avic.yml', state: 'active', country: 'IT', continent: 'EU',

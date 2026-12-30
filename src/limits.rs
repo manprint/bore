@@ -59,7 +59,7 @@ pub(crate) struct IpSlot(Option<(Arc<ConnLimits>, IpAddr)>);
 
 /// What a per-address cap counts: an IPv4 address, or an IPv6 `/64` (one host
 /// usually holds a whole one).
-fn source(ip: IpAddr) -> IpAddr {
+pub(crate) fn source(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut groups = v6.segments();

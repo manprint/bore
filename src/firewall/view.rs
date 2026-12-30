@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::time::SystemTime;
 
 use serde::Serialize;
+use tokio::time::Instant;
 
 use super::config::{human, Entry, FileConfig, Kind, Mode, RateConfig, SetConfig, WafConfig};
 use super::events::{now, Counts, Outcome, Row, Target, REMEMBERED};
@@ -385,6 +386,21 @@ pub(crate) struct SummaryView {
     targets: Vec<Top<Target>>,
     requests: Vec<Top<String>>,
     rules: Vec<Top<String>>,
+    /// Who is out now, the last to come back first.
+    bans: Vec<BanView>,
+}
+
+#[derive(Serialize)]
+struct BanView {
+    /// An address, or a `/64`.
+    source: String,
+    country: Option<Code>,
+    target: Target,
+    /// Seconds.
+    left: u64,
+    /// Nobody is refused: `mode: monitor`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    monitoring: bool,
 }
 
 #[derive(Serialize)]
@@ -487,7 +503,35 @@ impl Firewall {
                 Some(row.attempt.request.to_string()).filter(|request| !request.is_empty())
             }),
             rules: top(&rows, |row| Some(row.attempt.rule.to_string())),
+            bans: self.rules().bans(),
         }
+    }
+}
+
+impl Ruleset {
+    fn bans(&self) -> Vec<BanView> {
+        let now = Instant::now();
+        let mut bans: Vec<BanView> = Vec::new();
+        for (kind, policy) in self.policies() {
+            bans.extend(
+                policy
+                    .bans(now)
+                    .into_iter()
+                    .map(|((name, ip), left)| BanView {
+                        source: match ip {
+                            IpAddr::V4(ip) => ip.to_string(),
+                            IpAddr::V6(ip) => format!("{ip}/64"),
+                        },
+                        country: self.locate(ip).country,
+                        target: Target { kind, name },
+                        left: left.as_secs(),
+                        monitoring: policy.mode == Mode::Monitor,
+                    }),
+            );
+        }
+        bans.sort_by_key(|ban| std::cmp::Reverse(ban.left));
+        bans.truncate(MAX_SHOWN);
+        bans
     }
 }
 
@@ -586,15 +630,15 @@ impl Ruleset {
         let Some(policy) = self.of(question.target.kind, &question.target.name) else {
             return answer;
         };
+        let banned = policy.banned(&question.target.name, &source, Instant::now());
         let refusal = match &question.path {
+            _ if banned.is_some() => banned,
             Some(path) => match policy.judge(&source, path.as_bytes()) {
                 Ok(applying) => {
                     let found = self.findings(question, &applying, &source);
                     let blocks = found.iter().find(|one| one.action == Action::Block);
-                    let refusal = blocks.map(|one| Refusal {
-                        rule: one.rule.label(),
-                        status: applying.status(),
-                    });
+                    let refusal =
+                        blocks.map(|one| Refusal::new(one.rule.label(), applying.status()));
                     answer.waf = found.into_iter().map(MetRule::from).collect();
                     refusal
                 }

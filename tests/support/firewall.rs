@@ -75,6 +75,8 @@ pub struct Setup {
     pub firewall: bool,
     pub vhost: Option<VhostConfig>,
     pub range: RangeInclusive<u16>,
+    /// What bore clients must know.
+    pub secret: Option<&'static str>,
     pub log: Option<PathBuf>,
     pub server: Box<dyn FnOnce(&mut Server) + Send>,
 }
@@ -126,12 +128,13 @@ impl Bench {
                 trusted_proxies: Vec::new(),
             }),
             range: 1024..=65535,
+            secret: None,
             log: None,
             server: Box::new(|_| {}),
         };
         change(&mut setup);
 
-        let mut server = Server::new(setup.range, None);
+        let mut server = Server::new(setup.range, setup.secret);
         server.set_control_port(bench.control);
         server.set_bind_addr(HOME.parse()?);
         server.set_bind_tunnels(HOME.parse()?);
@@ -270,6 +273,14 @@ impl Bench {
         Client::new(HOME, target, &server, port, None, false, options, None).await
     }
 
+    /// Expose a site on a public port; returns the requests that reach it.
+    pub async fn site_on(&self, port: u16) -> Result<Seen> {
+        let (service, seen) = site().await?;
+        tokio::spawn(self.client(service, port).await?.listen());
+        web::wait_port(port, true).await;
+        Ok(seen)
+    }
+
     /// Come in through `door`, from the address `from`, to see `host`.
     pub async fn knock(&self, from: &str, door: Door, host: &str) -> Result<Box<dyn Wire>> {
         let port = match door {
@@ -278,9 +289,14 @@ impl Bench {
             Door::Control => self.control,
         };
         let stream = connect(from, port).await?;
-        if !matches!(door, Door::Https) {
-            return Ok(Box::new(stream));
+        if matches!(door, Door::Https) {
+            return self.tls(stream, host).await;
         }
+        Ok(Box::new(stream))
+    }
+
+    /// Speak TLS on `stream` with who has the certificate of this server.
+    pub async fn tls(&self, stream: TcpStream, host: &str) -> Result<Box<dyn Wire>> {
         let mut roots = RootCertStore::empty();
         for certificate in CertificateDer::pem_slice_iter(self.certificate.as_bytes()) {
             roots.add(certificate?)?;

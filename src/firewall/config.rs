@@ -39,6 +39,11 @@ impl Kind {
         )
     }
 
+    /// It asks for a password, and a wrong one counts for a ban.
+    fn has_logins(self) -> bool {
+        matches!(self, Kind::Control | Kind::Admin)
+    }
+
     /// Every request is HTTP and gets an HTTP answer.
     pub(crate) fn is_http(self) -> bool {
         matches!(
@@ -459,7 +464,8 @@ pub(crate) fn parse_file(kind: Kind, yaml: &str) -> Parsed<FileConfig> {
         || !config.deny.is_empty()
         || !config.paths.is_empty()
         || !config.waf.is_empty()
-        || config.rate_limit.is_some();
+        || config.rate_limit.is_some()
+        || config.ban.is_some() && kind.has_logins();
     if !refuses {
         let message = if config.ban.is_some() {
             "`ban` counts refusals, and nothing in this file refuses anything"
@@ -722,12 +728,11 @@ pub(crate) fn human(duration: Duration) -> String {
 
 const DAY: Duration = Duration::from_secs(86_400);
 
-fn at_least_one(key: &str, count: &Spanned<u32>) -> Parsed<u32> {
+fn count(key: &str, count: &Spanned<u32>, most: u32) -> Parsed<u32> {
+    let fail = |why: String| Err(ConfigError::at(line_of(count), why));
     match count.value {
-        0 => Err(ConfigError::at(
-            line_of(count),
-            format!("`{key}` must be at least 1"),
-        )),
+        0 => fail(format!("`{key}` must be at least 1")),
+        count if count > most => fail(format!("`{key}` must be at most {most}")),
         count => Ok(count),
     }
 }
@@ -735,7 +740,7 @@ fn at_least_one(key: &str, count: &Spanned<u32>) -> Parsed<u32> {
 fn rate(raw: Spanned<RawRate>) -> Parsed<RateConfig> {
     let raw = raw.value;
     Ok(RateConfig {
-        requests: at_least_one("requests", &raw.requests)?,
+        requests: count("requests", &raw.requests, 1_000_000)?,
         per: duration(&raw.per, DAY)?,
         except: raw
             .except
@@ -748,7 +753,7 @@ fn rate(raw: Spanned<RawRate>) -> Parsed<RateConfig> {
 fn ban(raw: Spanned<RawBan>) -> Parsed<BanConfig> {
     let raw = raw.value;
     Ok(BanConfig {
-        after: at_least_one("after", &raw.after)?,
+        after: count("after", &raw.after, 10_000)?,
         within: duration(&raw.within, DAY)?,
         lasts: duration(&raw.lasts, 30 * DAY)?,
         except: raw

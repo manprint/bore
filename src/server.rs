@@ -33,8 +33,8 @@ use crate::preauth;
 use crate::prefixed::{ConnSecurity, Prefixed};
 use crate::secret::{self, Registry, UdpRegistry};
 use crate::shared::{
-    proxy_buffer_size, resolve_https_policy, tune_tcp, ClientMessage, Delimited, ServerMessage,
-    TunnelOptions, UdpDirectTuning, CONTROL_PORT, NETWORK_TIMEOUT,
+    resolve_https_policy, tune_tcp, ClientMessage, Delimited, ServerMessage, TunnelOptions,
+    UdpDirectTuning, CONTROL_PORT, NETWORK_TIMEOUT,
 };
 #[cfg(feature = "ssh-gateway")]
 use crate::sshgw;
@@ -2645,12 +2645,16 @@ impl Server {
         peer: SocketAddr,
         head: &[u8],
     ) -> Result<Option<Arc<Visit>>, &'static str> {
-        let proxies = self
-            .vhost_config
-            .as_ref()
-            .map(|config| config.read().unwrap().clone());
         let target = Target::new(kind, name);
+        let proxies = self.proxies();
         firewall::admit(self.firewall.as_ref(), target, peer, proxies.as_ref(), head)
+    }
+
+    /// The configuration that says which peers are proxies, to be believed about
+    /// who the visitor is.
+    fn proxies(&self) -> Option<Arc<vhost::VhostConfig>> {
+        let config = self.vhost_config.as_ref()?;
+        Some(config.read().unwrap().clone())
     }
 
     /// Vhost-first/admin-fallback chain shared by the legacy path (no
@@ -2751,7 +2755,7 @@ impl Server {
                 _ => Ok(()),
             };
         }
-        self.serve_admin_page(stream).await
+        self.serve_admin_page(stream, None).await
     }
 
     /// [`Server::serve_admin_page`] for a request whose `head` has been read.
@@ -2762,17 +2766,24 @@ impl Server {
         peer: SocketAddr,
     ) -> Result<()> {
         // Without a dashboard there is only a 404, and nothing to protect.
+        let mut visit = None;
         if self.admin_token.is_some() {
-            if let Err(status) = self.ask_http(Kind::Admin, "", peer, &head) {
-                return vhost::send_refusal(stream, status).await;
-            }
+            visit = match self.ask_http(Kind::Admin, "", peer, &head) {
+                Ok(visit) => visit,
+                Err(status) => return vhost::send_refusal(stream, status).await,
+            };
         }
-        self.serve_admin_page(Prefixed::new(head, stream)).await
+        self.serve_admin_page(Prefixed::new(head, stream), visit)
+            .await
     }
 
     /// Serve the admin status page when an admin token is configured, otherwise a
     /// minimal 404 (the request reached the control port but matched no vhost route).
-    async fn serve_admin_page<S: mux::Transport>(&self, mut stream: S) -> Result<()> {
+    async fn serve_admin_page<S: mux::Transport>(
+        &self,
+        mut stream: S,
+        visit: Option<Arc<Visit>>,
+    ) -> Result<()> {
         let control_hsts = if self.tls.is_some() {
             self.control_hsts.as_deref()
         } else {
@@ -2792,6 +2803,7 @@ impl Server {
                     server,
                     control_hsts,
                     Some(self),
+                    visit.as_deref(),
                 )
                 .await
                 {
@@ -2847,6 +2859,10 @@ impl Server {
                 warn!(%err, "server handshake failed");
                 self.auth_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(firewall) = &self.firewall {
+                    let control = Target::new(Kind::Control, "");
+                    firewall.failed_login(&control, peer.ip(), "bore client");
+                }
                 control.send(ServerMessage::Error(err.to_string())).await?;
                 return Ok(());
             }
@@ -3639,6 +3655,7 @@ impl Server {
         // historical behaviour.
         let ctrl_timeout = opts.ctrl_heartbeat.then_some(self.public_ctrl_timeout);
         let mut last_recv = tokio::time::Instant::now();
+        let port_name = port.to_string();
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
@@ -3783,16 +3800,20 @@ impl Server {
                     };
                     tune_tcp(&stream2);
 
-                    let pass = match &self.firewall {
-                        Some(firewall) => {
-                            let target = Target::new(Kind::Port, &port.to_string());
-                            match firewall.enter(target, addr.ip()).settle("") {
-                                Some(pass) => Some(pass),
-                                None => continue,
+                    // Asked about now or, when its rules tell paths apart,
+                    // once it is known what it asks for.
+                    let (mut pass, mut asks) = (None, None);
+                    if let Some(firewall) = &self.firewall {
+                        if firewall.has_paths(&port_name) {
+                            asks = Some((Arc::clone(firewall), self.proxies()));
+                        } else {
+                            let target = Target::new(Kind::Port, &port_name);
+                            pass = firewall.enter(target, addr.ip()).settle("");
+                            if pass.is_none() {
+                                continue;
                             }
                         }
-                        None => None,
-                    };
+                    }
 
                     // Bound the number of concurrently proxied connections. At
                     // capacity, drop the connection rather than exhausting memory
@@ -3874,6 +3895,19 @@ impl Server {
                                     return;
                                 }
                             };
+                        let (edge, visit) = match asks {
+                            None => (edge, None),
+                            Some((firewall, proxies)) => {
+                                let name = port.to_string();
+                                let asked = firewall.enter_port(&name, addr, proxies.as_ref(), edge);
+                                match Box::pin(asked).await {
+                                    Some((edge, visit)) => {
+                                        (edge::TunnelStream::Buffered(Box::new(edge)), Some(visit))
+                                    }
+                                    None => return,
+                                }
+                            }
+                        };
                         // Try direct QUIC path first (DEC-LU4), fall back to relay on error.
                         #[cfg(feature = "udp")]
                         if let Some(entry) = &public_direct_entry {
@@ -3935,7 +3969,6 @@ impl Server {
                                             crate::vhost::VHOST_PATH_DIRECT,
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
-                                        let buf = proxy_buffer_size();
                                         // Count bytes LIVE as they flow (not only on close) so the
                                         // admin TX/RX columns update for long-lived connections.
                                         let counted = crate::shared::CountingStream::new(
@@ -3949,20 +3982,10 @@ impl Server {
                                         let result = if let Some(logger) = &access_logger {
                                             let tx = logger.sender_for(&port.to_string(), crate::weblog::PathLayout::Flat);
                                             let mut tap = crate::weblog::HttpAccessTap::new(counted, Some(addr.ip().to_string()), tx, access_logger_dropped.clone());
-                                            tokio::io::copy_bidirectional_with_sizes(
-                                                &mut tap,
-                                                &mut stream,
-                                                buf,
-                                                buf,
-                                            ).await
+                                            firewall::carry(&mut tap, &mut stream, visit).await
                                         } else {
                                             let mut counted = counted;
-                                            tokio::io::copy_bidirectional_with_sizes(
-                                                &mut counted,
-                                                &mut stream,
-                                                buf,
-                                                buf,
-                                            ).await
+                                            firewall::carry(&mut counted, &mut stream, visit).await
                                         };
                                         if let Err(err) = result {
                                             trace!(%err, "direct proxied connection closed");
@@ -3996,7 +4019,6 @@ impl Server {
                         };
                         match pool.open_ready(forward_ip.as_deref(), Some(addr)).await {
                             Ok(mut stream) => {
-                                let buf = proxy_buffer_size();
                                 // Count bytes LIVE as they flow (not only on close) so the
                                 // admin TX/RX columns update for long-lived connections.
                                 let counted = crate::shared::CountingStream::new(
@@ -4010,20 +4032,10 @@ impl Server {
                                 let result = if let Some(logger) = &access_logger {
                                     let tx = logger.sender_for(&port.to_string(), crate::weblog::PathLayout::Flat);
                                     let mut tap = crate::weblog::HttpAccessTap::new(counted, Some(addr.ip().to_string()), tx, access_logger_dropped.clone());
-                                    tokio::io::copy_bidirectional_with_sizes(
-                                        &mut tap,
-                                        &mut stream,
-                                        buf,
-                                        buf,
-                                    ).await
+                                    firewall::carry(&mut tap, &mut stream, visit).await
                                 } else {
                                     let mut counted = counted;
-                                    tokio::io::copy_bidirectional_with_sizes(
-                                        &mut counted,
-                                        &mut stream,
-                                        buf,
-                                        buf,
-                                    ).await
+                                    firewall::carry(&mut counted, &mut stream, visit).await
                                 };
                                 if let Err(err) = result {
                                     trace!(%err, "proxied connection closed");

@@ -97,7 +97,7 @@ Una chiave fuori posto è un errore, mai ignorata.
 | D10 | Cambio di regole ⇒ le connessioni aperte non più ammesse vengono chiuse. Ogni connessione ammessa ascolta un `watch` di generazione e si rivaluta da sola. | approvata; nessun registro globale delle connessioni |
 | D11 | IP del visitatore: quello del socket, oppure `X-Forwarded-For` **solo** se il socket è di un proxy in `trusted_proxies` (config vhost). Letto da destra, saltando i proxy fidati. Vale per tutte le superfici HTTP, richiesta per richiesta. | un proxy riusa la stessa connessione per visitatori diversi |
 | D12 | Una porta con un file proprio non viene mai assegnata a caso. Resta assegnabile a chi la chiede, anche come `preferred_port`. | altrimenti il file proteggerebbe il tunnel sbagliato |
-| D13 | `ports/` con `paths` (o `rate-limit` per path): la porta accetta solo HTTP, con lo stesso `RequestGate` dei vhost, senza controllo di `Host` e senza toccare gli header. TLS non terminato da bore ⇒ connessione chiusa. | controllare solo la prima richiesta si aggira con keep-alive |
+| D13 | `ports/` con `paths`: la porta accetta solo HTTP, con lo stesso `RequestGate` dei vhost, senza controllo di `Host` e senza toccare gli header. TLS non terminato da bore, o un altro protocollo ⇒ connessione chiusa. In `monitor` ciò che non è HTTP passa intatto ed è solo segnalato. | controllare solo la prima richiesta si aggira con keep-alive |
 | D14 | `control.yml` blocca **prima** di leggere qualunque messaggio del client: si sa se è bore o SSH, non quale tunnel voleva. In `monitor` il tunnel si vede. | superficie minima verso un IP rifiutato |
 | D15 | `secret`, `vpn`, `jump` controllano chi **entra** (consumer, `connect`, utente del jump). Chi espone passa solo da `control.yml`. | approvata |
 | D16 | WAF: nomi e azioni di AWS. `block` su un set usa l'azione consigliata da AWS per ogni regola: quelle che AWS tiene in `count` restano in `count` finché non sono nominate una per una. | stesso comportamento di AWS |
@@ -112,6 +112,9 @@ Una chiave fuori posto è un errore, mai ignorata.
 | D25 | Le tre regole di `ip-reputation` leggono `reputation/attackers.txt`, `scanners.txt` e `ddos.txt`, prima dalla cartella e poi da `--firewall-data`. Per la terza non esiste una lista pubblica equivalente e affidabile: funziona solo se l'amministratore fornisce il file. Nominare una regola senza la sua lista, o il set senza nessuna lista, è un errore. | meglio dirlo che simularla |
 | D26 | `Host_localhost_HEADER` e `ApacheMod_HTTP2` non hanno codice: la prima non può accadere (il vhost è scelto dall'`Host`, un altro nome riceve `421`), la seconda riguarda HTTP/2, che i vhost non parlano. Compaiono come «coperta da bore». | niente codice irraggiungibile |
 | D27 | Ban e rate limit sono per componente e per sorgente (IPv4, o /64 IPv6). Un ban si toglie con `except`, modificando il file o riavviando. | stessa unità di `--max-conns-per-ip` |
+| D28 | Il limite si ricarica in modo uniforme (10 al minuto = uno ogni 6 secondi); ciò che è rifiutato non consuma. Risposta `429` con `Retry-After`; dove non c'è HTTP la connessione si chiude. | una sola data per sorgente, attesa calcolabile, nessun «gradino» a inizio finestra |
+| D29 | Per il ban contano tutti i rifiuti (IP, path, limite, WAF) e le **password sbagliate**: token della dashboard, `--secret` dei client bore, password SSH. Non contano le chiavi SSH sconosciute (un client offre tutte quelle che ha) né le regole WAF in `count`. | è ciò che ci si aspetta da un fail2ban |
+| D30 | Al massimo 100.000 sorgenti seguite per ogni file. Oltre, quelle note restano limitate e le nuove no. | un attacco distribuito non deve riempire la memoria |
 
 ## Architettura
 

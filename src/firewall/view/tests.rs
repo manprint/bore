@@ -300,7 +300,69 @@ fn the_summary_puts_the_most_frequent_first() {
     assert_eq!(blocked, 78);
 }
 
-/// The test in the dashboard says what the server does.
+/// Who is banned is in the summary, longest first, and in the answers.
+#[test]
+fn bans_are_shown_for_as_long_as_they_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let ban = |lasts| format!("deny: [country:US]\nban: {{after: 2, within: 1m, for: {lasts}}}");
+    let watched = format!("mode: monitor\n{}", ban("2h"));
+    let firewall = firewall(
+        dir.path(),
+        &[
+            ("vhosts/avic.yml", &ban("1h")),
+            ("vhosts/_default.yml", &watched),
+        ],
+    );
+    let bans = || json(firewall.summary_view(&Filter::default()))["bans"].clone();
+    assert_eq!(bans(), json!([]));
+    let rules = firewall.rules();
+    let refuse = |ip: &str, target: Target| {
+        let source = rules.source(ip.parse().unwrap());
+        let policy = rules.of(target.kind, &target.name).unwrap();
+        for _ in 0..2 {
+            let _ = firewall.judge(policy, &target, &source, Some(b"/"));
+        }
+    };
+    refuse("6.6.6.6", vhost("avic"));
+    refuse("6.6.6.7", vhost("rd"));
+    refuse("20.44.72.9", vhost("avic"));
+    let mut bans = bans();
+    for (at, lasts) in [(0, 7200), (1, 3600)] {
+        let left = bans[at]["left"].take().as_u64().unwrap();
+        assert!((lasts - 5..=lasts).contains(&left), "{left}");
+    }
+    assert_eq!(
+        bans,
+        json!([
+            {
+                "source": "6.6.6.7", "country": "US", "left": null, "monitoring": true,
+                "target": { "kind": "vhost", "name": "rd" },
+            },
+            {
+                "source": "6.6.6.6", "country": "US", "left": null,
+                "target": { "kind": "vhost", "name": "avic" },
+            },
+        ])
+    );
+    for (name, ip, verdict, rule) in [
+        ("avic", "6.6.6.6", "refused", "ban for 1h after 2 in 1m"),
+        ("avic", "6.6.6.7", "refused", "deny country:US"),
+        (
+            "rd",
+            "6.6.6.7",
+            "would-be-refused",
+            "ban for 2h after 2 in 1m",
+        ),
+    ] {
+        let question = Question::parse(&format!("kind=vhost&name={name}&ip={ip}&path=/"));
+        let answer = json(firewall.answer(&question.unwrap()));
+        assert_eq!(
+            (&answer["verdict"], &answer["rule"]),
+            (&json!(verdict), &json!(rule))
+        );
+    }
+}
+
 /// The answer has every rule of the WAF that a request meets, whatever it does.
 #[test]
 fn a_question_can_be_a_whole_request() {
@@ -378,6 +440,7 @@ fn a_question_can_be_a_whole_request() {
     assert_eq!(long["rule"], "SizeRestrictions_BODY");
 }
 
+/// The test in the dashboard says what the server does.
 #[test]
 fn a_question_is_answered_with_the_rules_in_force() {
     let dir = tempfile::tempdir().unwrap();

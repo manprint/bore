@@ -68,6 +68,9 @@ struct ExchangeState {
     followed: bool,
     /// A protocol switch was accepted: neither direction is HTTP any more.
     tunnel: bool,
+    /// What the visitor sends cannot be told apart, and passes: only the backend
+    /// knows when it has answered it all.
+    lost: bool,
     end: Option<End>,
     last_response: Instant,
 }
@@ -75,7 +78,7 @@ struct ExchangeState {
 impl ExchangeState {
     /// Every request so far has been answered in full.
     fn idle(&self) -> bool {
-        self.followed && !self.answering && self.waiting.is_empty()
+        self.followed && !self.lost && !self.answering && self.waiting.is_empty()
     }
 }
 
@@ -87,6 +90,7 @@ impl Exchange {
                 answering: false,
                 followed: true,
                 tunnel: false,
+                lost: false,
                 end: None,
                 last_response: Instant::now(),
             }),
@@ -135,6 +139,13 @@ impl Exchange {
     pub(crate) fn end(&self, end: End) {
         self.lock().end.get_or_insert(end);
         self.ended.notify_one();
+    }
+
+    /// Nothing more can be told of the requests.
+    fn lose_track(&self) {
+        let mut state = self.lock();
+        state.lost = true;
+        state.tunnel = true;
     }
 
     /// The backend will not get the rest of the last request, so it is not going
@@ -190,8 +201,8 @@ pub struct Forwarding {
 
 /// What applies to every request of one connection.
 pub(crate) struct RequestRules {
-    /// The host name this connection was routed by.
-    host: String,
+    /// The host name this connection was routed by. `None`: any will do.
+    host: Option<String>,
     /// Headers to set, configured ones first.
     inject: Vec<(String, String)>,
     /// Drop what the visitor says about addresses, schemes and hosts.
@@ -200,6 +211,9 @@ pub(crate) struct RequestRules {
     chain: Option<String>,
     /// The firewall's say on each request.
     visit: Option<Arc<Visit>>,
+    /// What is not a request that can be followed is refused, or else passes with
+    /// all that comes after it.
+    strict: bool,
 }
 
 const FORWARDED_FOR: &str = "X-Forwarded-For";
@@ -247,11 +261,25 @@ impl RequestRules {
             }
         }
         RequestRules {
-            host,
+            host: Some(host),
             inject,
             strip: !forwarding.trusted,
             chain,
             visit: None,
+            strict: true,
+        }
+    }
+
+    /// For the visitors of a public port: requests are asked about, and pass as
+    /// they are.
+    pub(crate) fn of_port(visit: Arc<Visit>, strict: bool) -> Self {
+        RequestRules {
+            host: None,
+            inject: Vec::new(),
+            strip: false,
+            chain: None,
+            visit: Some(visit),
+            strict,
         }
     }
 
@@ -302,8 +330,11 @@ impl RequestRules {
                 expects = true;
             }
         }
-        if !self.names_this_host(host.ok_or(BAD_REQUEST)?) || !self.targets_this_host(&line)? {
-            return Err(MISDIRECTED);
+        if let Some(own) = &self.host {
+            let host = host.ok_or(BAD_REQUEST)?;
+            if !names_host(own, host) || !targets_host(own, &line)? {
+                return Err(MISDIRECTED);
+            }
         }
         let framing = framing(head);
         // A chunked HTTP/1.0 request has no meaning a backend must agree on.
@@ -317,29 +348,6 @@ impl RequestRules {
             h2c: upgrade == Some(false),
             expects,
         })
-    }
-
-    fn names_this_host(&self, authority: &[u8]) -> bool {
-        let digits = authority.iter().rev().take_while(|b| b.is_ascii_digit());
-        let without_port = &authority[..authority.len() - digits.count()];
-        let name = without_port.strip_suffix(b":").unwrap_or(authority);
-        name.eq_ignore_ascii_case(self.host.as_bytes())
-    }
-
-    /// An absolute request target names a host too, and takes precedence over
-    /// `Host` (RFC 9112 §3.2.2).
-    fn targets_this_host(&self, line: &RequestLine<'_>) -> Result<bool, &'static str> {
-        let target = line.target;
-        if target.starts_with(b"/") || target == b"*" || line.method == b"CONNECT" {
-            return Ok(true);
-        }
-        let at = target
-            .windows(3)
-            .position(|w| w == b"://")
-            .ok_or(BAD_REQUEST)?;
-        let rest = &target[at + 3..];
-        let end = rest.iter().position(|b| b"/?#".contains(b));
-        Ok(self.names_this_host(&rest[..end.unwrap_or(rest.len())]))
     }
 
     /// The head as the backend gets it.
@@ -365,6 +373,29 @@ impl RequestRules {
         inject.push((FORWARDED_FOR.into(), chain.join(", ")));
         rewrite_lines(region, &inject, dropped)
     }
+}
+
+fn names_host(host: &str, authority: &[u8]) -> bool {
+    let digits = authority.iter().rev().take_while(|b| b.is_ascii_digit());
+    let without_port = &authority[..authority.len() - digits.count()];
+    let name = without_port.strip_suffix(b":").unwrap_or(authority);
+    name.eq_ignore_ascii_case(host.as_bytes())
+}
+
+/// An absolute request target names a host too, and takes precedence over
+/// `Host` (RFC 9112 §3.2.2).
+fn targets_host(host: &str, line: &RequestLine<'_>) -> Result<bool, &'static str> {
+    let target = line.target;
+    if target.starts_with(b"/") || target == b"*" || line.method == b"CONNECT" {
+        return Ok(true);
+    }
+    let at = target
+        .windows(3)
+        .position(|w| w == b"://")
+        .ok_or(BAD_REQUEST)?;
+    let rest = &target[at + 3..];
+    let end = rest.iter().position(|b| b"/?#".contains(b));
+    Ok(names_host(host, &rest[..end.unwrap_or(rest.len())]))
 }
 
 /// `Forwarded`, `X-Real-IP` and every `X-Forwarded-*`: only a proxy has
@@ -501,7 +532,11 @@ impl<'a> RequestGate<'a> {
                     }
                 });
                 if self.framer.state == State::Opaque {
-                    return (scratch, Verdict::Refuse(BAD_REQUEST));
+                    // From where the framing was still clear.
+                    match self.lose(BAD_REQUEST, &[], scratch) {
+                        Verdict::Continue => continue,
+                        verdict => return (scratch, verdict),
+                    }
                 }
                 let (body, rest) = input.split_at(used);
                 *input = rest;
@@ -545,7 +580,8 @@ impl<'a> RequestGate<'a> {
         }
         let complete = self.framer.take_line(input);
         if self.framer.head.len() >= MAX_HEAD {
-            return Verdict::Refuse(HEAD_TOO_LARGE);
+            let head = std::mem::take(&mut self.framer.head);
+            return self.lose(HEAD_TOO_LARGE, &head, out);
         }
         if !complete {
             return Verdict::Continue;
@@ -553,7 +589,7 @@ impl<'a> RequestGate<'a> {
         let head = std::mem::take(&mut self.framer.head);
         let checked = match self.rules.check(&head) {
             Ok(checked) => checked,
-            Err(status) => return Verdict::Refuse(status),
+            Err(status) => return self.lose(status, &head, out),
         };
         let check = match self.rules.visit.as_ref().map(|visit| visit.request(&head)) {
             Some(Ok(check)) => check,
@@ -588,6 +624,19 @@ impl<'a> RequestGate<'a> {
         if !self.is_holding() {
             self.let_go(out);
         }
+        Verdict::Continue
+    }
+
+    /// What comes now, `seen` included, is not a request that can be followed: it
+    /// is refused with `status` or, where nobody is to be, passes.
+    fn lose(&mut self, status: &'static str, seen: &[u8], out: &mut Vec<u8>) -> Verdict {
+        if self.rules.strict {
+            return Verdict::Refuse(status);
+        }
+        self.framer.state = State::Head;
+        self.tunnel = true;
+        self.exchange.lose_track();
+        out.extend_from_slice(seen);
         Verdict::Continue
     }
 
@@ -1128,6 +1177,74 @@ mod tests {
             assert!(sent <= MAX_HELD);
         }
         assert!(exchange.lock().waiting.is_empty());
+    }
+
+    /// The rules of a port that has `paths`.
+    fn of_port(strict: bool) -> (tempfile::TempDir, RequestRules) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "paths: [{path: /admin, deny: [any]}]";
+        let firewall = Arc::new(Firewall::still(dir.path(), &[("ports/80.yml", file)]));
+        let target = Target::new(Kind::Port, "80");
+        let visit = admit(
+            Some(&firewall),
+            target,
+            "1.2.3.4:5".parse().unwrap(),
+            None,
+            b"",
+        );
+        (dir, RequestRules::of_port(visit.unwrap().unwrap(), strict))
+    }
+
+    /// A port has no name, so any will do; the rest is as strict as on a vhost.
+    #[test]
+    fn requests_to_a_port_pass_as_they_are() {
+        let (_dir, rules) = of_port(true);
+        let requests = [
+            "GET / HTTP/1.0\r\n\r\n",
+            "GET /x HTTP/1.1\r\nHost: a.example:3500\r\nX-Real-IP: 9.9.9.9\r\n\r\n",
+            "GET http://b.example/ HTTP/1.1\r\nHost: c\r\nx-lower: \t kept \r\n\r\n",
+            "POST /p HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc",
+        ]
+        .concat();
+        let all = run(&rules, requests.as_bytes());
+        assert_eq!(all, (requests.clone(), Verdict::Continue));
+        for (last, status) in [
+            ("GET /admin HTTP/1.1\r\n\r\n", "403 Forbidden"),
+            ("GET http://x/admin/ HTTP/1.1\r\n\r\n", "403 Forbidden"),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", BAD_REQUEST),
+            ("PRI * HTTP/2.0\r\n\r\n", BAD_REQUEST),
+            ("NOT A REQUEST\r\n\r\n", BAD_REQUEST),
+        ] {
+            let (out, verdict) = run(&rules, format!("{requests}{last}").as_bytes());
+            assert_eq!((out, verdict), (requests.clone(), Verdict::Refuse(status)));
+        }
+    }
+
+    /// Where nobody is to be refused, what is not understood goes on, and all
+    /// that follows with it.
+    #[test]
+    fn what_is_only_watched_is_never_changed() {
+        let (_dir, rules) = of_port(false);
+        let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
+        let chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nzz\r\n";
+        for odd in [
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            "EHLO there\r\n\r\n",
+            "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+            chunked,
+            &long,
+        ] {
+            let all = format!("GET / HTTP/1.1\r\n\r\n{odd}\0 and \r\n more");
+            assert!(run(&rules, all.as_bytes()) == (all, Verdict::Continue));
+        }
+        // Only the backend can tell when it is over.
+        let exchange = Exchange::new();
+        let mut gate = RequestGate::new(&rules, &exchange);
+        feed(&mut gate, b"EHLO there\r\n\r\n");
+        exchange.end(End::Finished);
+        respond(&exchange, 200);
+        assert!(!exchange.lock().idle());
+        assert!(!gate.mid_message() && exchange.waits_for_visitor(false).is_none());
     }
 
     /// Whose turn it is decides whether silence ends the connection.

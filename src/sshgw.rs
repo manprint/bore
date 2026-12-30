@@ -442,6 +442,21 @@ impl SshGateway {
         asked.settle(what).map(Some).ok_or(())
     }
 
+    /// The configuration that says which peers are proxies.
+    fn proxies(&self) -> Option<Arc<vhost::VhostConfig>> {
+        let config = self.vhost_config.as_ref()?;
+        Some(config.read().unwrap().clone())
+    }
+
+    /// A wrong password. Keys that are not known do not count: a client offers
+    /// all the ones it has.
+    fn failed_login(&self, peer: SocketAddr) {
+        if let Some(firewall) = self.firewall.get() {
+            let control = Target::new(Kind::Control, "");
+            firewall.failed_login(&control, peer.ip(), "ssh");
+        }
+    }
+
     /// Build the gateway: validates `config`, loads/generates the host key,
     /// and wires the credential stores. `providers`/`vhost_registry`/
     /// `vhost_config`/`admin`/`conn_permits`/`port_range`/`bind_tunnels`/
@@ -2172,7 +2187,10 @@ impl Handler for GatewayHandler {
                 self.jump_principal = matched.jump_principal;
                 Ok(Auth::Accept)
             }
-            None => Ok(Auth::reject()),
+            None => {
+                self.gateway.failed_login(self.peer);
+                Ok(Auth::reject())
+            }
         }
     }
 
@@ -3560,6 +3578,13 @@ async fn run_public_forward(
 ) {
     let _registration = registration;
     let port_name = connected_port.to_string();
+    let opener = PublicOpener {
+        handle: ssh_handle,
+        address: connected_address,
+        port: connected_port,
+        state,
+    };
+    let opening = Arc::new(tokio::sync::Mutex::new(()));
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -3570,9 +3595,17 @@ async fn run_public_forward(
             }
         };
         tune_tcp(&stream);
-        let Ok(pass) = gateway.ask(Kind::Port, &port_name, addr, "") else {
-            continue;
-        };
+        // Asked about now or, when its rules tell paths apart, once it is known
+        // what it asks for.
+        let asks = gateway.firewall.get();
+        let asks = asks.filter(|firewall| firewall.has_paths(&port_name));
+        let mut pass = None;
+        if asks.is_none() {
+            pass = match gateway.ask(Kind::Port, &port_name, addr, "") {
+                Ok(pass) => pass,
+                Err(()) => continue,
+            };
+        }
 
         // Bound the number of concurrently proxied connections, both
         // globally (server `--max-conns`) and per-tunnel (grant/exec
@@ -3604,6 +3637,42 @@ async fn run_public_forward(
             continue;
         };
 
+        let counters = [&relay_rx, &relay_tx, &total_rx_bytes, &total_tx_bytes].map(Arc::clone);
+        let held = (conn_permit, tunnel_permit, ip_slot);
+        if let Some(firewall) = asks {
+            // A visitor that takes its time to ask must not keep the others
+            // waiting: only the opens stay one at a time.
+            let (firewall, proxies) = (firewall.clone(), gateway.proxies());
+            let (name, opts) = (port_name.clone(), tunnel_opts.clone());
+            let (tls, domain) = (tls.clone(), bind_domain.clone());
+            let (opening, active) = (Arc::clone(&opening), Arc::clone(&active));
+            let opener = opener.clone();
+            tokio::spawn(async move {
+                let _held = held;
+                let edge = edge::accept(
+                    stream,
+                    opts,
+                    tls.as_ref(),
+                    connected_port,
+                    domain.as_deref(),
+                );
+                let Ok(Some(edge)) = edge.await else {
+                    return; // redirected to https://, rejected (401) or failed
+                };
+                let asked = firewall.enter_port(&name, addr, proxies.as_ref(), edge);
+                let Some((visitor, visit)) = asked.await else {
+                    return;
+                };
+                let turn = opening.lock().await;
+                let PublicOpen::Ready(channel) = opener.open(addr).await else {
+                    return;
+                };
+                drop(turn);
+                relay_public(visitor, channel, active, counters, Some(visit)).await;
+            });
+            continue;
+        }
+
         // Terminate TLS / gate basic-auth / redirect at the edge exactly
         // like the native public-tunnel path (`edge::accept`). With no
         // https/force-https/basic-auth requested this is a zero-cost
@@ -3625,16 +3694,65 @@ async fn run_public_forward(
             }
         };
 
+        let ssh_channel = match opener.open(addr).await {
+            PublicOpen::Ready(channel) => channel,
+            PublicOpen::Dropped => continue,
+            PublicOpen::Over => return,
+        };
+        let active = Arc::clone(&active);
+        let relay = async move {
+            let _held = held;
+            relay_public(edge, ssh_channel, active, counters, None).await;
+        };
+        tokio::spawn(firewall::during(pass.map(Pass::revoked), relay));
+    }
+}
+
+/// Carry one visitor of a public forward.
+async fn relay_public(
+    visitor: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    channel: Channel<Msg>,
+    active: Arc<AtomicUsize>,
+    [relay_rx, relay_tx, total_rx, total_tx]: [Arc<AtomicU64>; 4],
+    visit: Option<firewall::PortVisit>,
+) {
+    let _active = ActiveGuard::new(active);
+    let mut channel = channel.into_stream();
+    let mut counted = CountingStream::new(visitor, relay_rx, relay_tx, total_rx, total_tx);
+    if let Err(err) = firewall::carry(&mut counted, &mut channel, visit).await {
+        trace!(%err, "ssh-gateway: proxied connection closed");
+    }
+}
+
+/// Asks the client of a public forward for a channel, for each visitor.
+#[derive(Clone)]
+struct PublicOpener {
+    handle: Handle,
+    address: String,
+    port: u16,
+    state: Weak<ConnState>,
+}
+
+enum PublicOpen {
+    Ready(Channel<Msg>),
+    /// Not for this visitor.
+    Dropped,
+    /// The session is gone, and the forward with it.
+    Over,
+}
+
+impl PublicOpener {
+    async fn open(&self, addr: SocketAddr) -> PublicOpen {
         // Bounded like every other server-initiated open (I-SSH10): RFC 4254
-        // has no CHANNEL_OPEN reply deadline, and this open is deliberately
-        // awaited INLINE (see the function doc) — unbounded, a single
-        // wedged-but-TCP-alive client would freeze this accept loop, i.e.
-        // every future connection to this public port, not just this one.
+        // has no CHANNEL_OPEN reply deadline, and only one of these is awaited
+        // at a time (see `run_public_forward`) — unbounded, a single
+        // wedged-but-TCP-alive client would freeze every future connection to
+        // this public port, not just this one.
         let opened = timeout(
             ssh_open_timeout(),
-            ssh_handle.channel_open_forwarded_tcpip(
-                connected_address.clone(),
-                u32::from(connected_port),
+            self.handle.channel_open_forwarded_tcpip(
+                self.address.clone(),
+                u32::from(self.port),
                 addr.ip().to_string(),
                 u32::from(addr.port()),
             ),
@@ -3644,13 +3762,13 @@ async fn run_public_forward(
             Ok(result) => {
                 // Any reply (even a rejection) proves the dispatch loop is
                 // alive — reset the consecutive-timeout counter.
-                if let Some(state) = state.upgrade() {
+                if let Some(state) = self.state.upgrade() {
                     state.record_open_answered();
                 }
                 result
             }
             Err(_) => {
-                if let Some(state) = state.upgrade() {
+                if let Some(state) = self.state.upgrade() {
                     let strikes = state.record_open_timeout();
                     if strikes >= SSH_OPEN_TIMEOUT_EVICT {
                         warn!(
@@ -3659,9 +3777,9 @@ async fn run_public_forward(
                             "ssh-gateway: consecutive channel-open timeouts on public forward; evicting wedged session (I-SSH10)"
                         );
                         state.evict();
-                        // The session is being torn down; this forward task
-                        // dies with it (Drop for ConnState aborts it).
-                        return;
+                        // The session is being torn down; the forward dies
+                        // with it (Drop for ConnState aborts it).
+                        return PublicOpen::Over;
                     }
                     warn!(
                         strikes,
@@ -3669,11 +3787,11 @@ async fn run_public_forward(
                         "ssh-gateway: public forwarded-tcpip channel-open timed out; dropping this connection"
                     );
                 }
-                continue;
+                return PublicOpen::Dropped;
             }
         };
-        let ssh_channel = match opened {
-            Ok(channel) => channel,
+        match opened {
+            Ok(channel) => PublicOpen::Ready(channel),
             // `ChannelOpenFailure` (SSH_MSG_CHANNEL_OPEN_FAILURE) is the
             // peer explicitly rejecting THIS ONE channel — most commonly
             // `ConnectFailed` because the client's own local destination
@@ -3689,39 +3807,16 @@ async fn run_public_forward(
             // subsequent connection too, incl. unrelated in-flight ones).
             // Any OTHER error (`Disconnect`, `SendError`, IO failure — the
             // channel-message channel closing under us) means the session
-            // really is gone, so `return` there is still correct.
+            // really is gone, so the forward stops.
             Err(russh::Error::ChannelOpenFailure(reason)) => {
                 warn!(?reason, ?addr, "ssh-gateway: forwarded-tcpip channel rejected by client, dropping this connection");
-                continue;
+                PublicOpen::Dropped
             }
             Err(err) => {
                 warn!(%err, "ssh-gateway: failed to open forwarded-tcpip channel, stopping forward");
-                return;
+                PublicOpen::Over
             }
-        };
-
-        let active = Arc::clone(&active);
-        let relay_rx = Arc::clone(&relay_rx);
-        let relay_tx = Arc::clone(&relay_tx);
-        let total_rx_bytes = Arc::clone(&total_rx_bytes);
-        let total_tx_bytes = Arc::clone(&total_tx_bytes);
-        let relay = async move {
-            let _conn_permit = conn_permit;
-            let _tunnel_permit = tunnel_permit;
-            let _ip_slot = ip_slot;
-            let _active = ActiveGuard::new(active);
-            let mut ssh_stream = ssh_channel.into_stream();
-            let mut counted =
-                CountingStream::new(edge, relay_rx, relay_tx, total_rx_bytes, total_tx_bytes);
-            let buf = proxy_buffer_size();
-            if let Err(err) =
-                tokio::io::copy_bidirectional_with_sizes(&mut counted, &mut ssh_stream, buf, buf)
-                    .await
-            {
-                trace!(%err, "ssh-gateway: proxied connection closed");
-            }
-        };
-        tokio::spawn(firewall::during(pass.map(Pass::revoked), relay));
+        }
     }
 }
 

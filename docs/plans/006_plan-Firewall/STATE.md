@@ -9,7 +9,7 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | F2 | fatto | "server-side rules" | `tests/firewall_test.rs` (18), `tests/firewall_ssh_test.rs` (5) |
 | F3 | fatto | "dashboard section" | API `firewall`, `/events`, `/summary`, `/check`; pannello `panels/firewall.js`; scudo nelle altre tabelle |
 | F4 | fatto | "web application firewall" | 46 regole in `src/firewall/waf/`; test del CRS, attacchi per regola, richieste oneste; body in `RequestGate`; `scripts/perf/firewall_bench.sh` |
-| F5 | da fare | | |
+| F5 | fatto | "limits, bans and paths" | `limiter.rs`, `port.rs`; `RequestRules::of_port`; ban in dashboard |
 | F6 | da fare | | |
 | F7 | da fare | | |
 
@@ -57,6 +57,10 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 - WAF: un path leggibile in più modi prende, regola per regola, l'azione più severa.
 - Body: la richiesta già in parte al backend e poi rifiutata riceve il `403` di bore,
   tranne quando il backend ha già risposto: allora la connessione si chiude e basta.
+- Porte con `paths` fatte con SSH: ogni visitatore ha la sua attività (chi non chiede
+  nulla non ferma gli altri), ma i canali si aprono uno alla volta come prima.
+- `Retry-After` è arrotondato in su a uno di 16 valori: la riga di stato resta un
+  testo statico in tutto il percorso dei vhost.
 - `waf: count` (tutti i set) senza nessuna lista di indirizzi è un errore, come
   `country:` senza il suo DB: le liste arrivano con l'immagine o con
   `bore firewall update`.

@@ -4,26 +4,34 @@
 #   1. the longest time that one request can take the WAF, over some 15,000 texts
 #      made to be slow (`no_request_costs_much` in src/firewall/waf/tests.rs);
 #   2. requests per second, latency, server CPU per request and bulk throughput
-#      of a vhost, one variable apart:
+#      of a vhost or, with KIND=port, of a public port, one variable apart:
 #        base    another bore, when BASE says where it is (for example 1.7.1)
 #        off     this one, without --firewall-dir
-#        rules   countries, addresses and paths; no WAF
-#        count   the whole WAF, that lets everything through
-#        block   the whole WAF
+#        rules   addresses, and on a vhost paths; no WAF
+#        paths   (port) paths too, which makes it judge every request
+#        count   (vhost) the whole WAF, that lets everything through
+#        block   (vhost) the whole WAF
+#      The loads: one visitor, 32, 32 with a new connection for every request.
 #
 # The arms run INTERLEAVED, so a machine that changes under the run changes all
 # of them. Every sample is printed beside the medians. Everything is on loopback
 # with one CPU-bound machine at both ends: the RATIOS are the result, not the
 # numbers.
 #
-# Usage: [BASE=/path/to/bore] [ARMS=off,block] [REPS=3] [SECS=4] [GB=2] $0 [cost|load]
+# Usage: [KIND=port] [BASE=/path/to/bore] [ARMS=off,block] [REPS=3] [SECS=4] [GB=2] $0 [cost|load]
 set -euo pipefail
 export LC_ALL=C
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 REPS="${REPS:-3}" SECS="${SECS:-4}" GB="${GB:-2}"
-ARMS="${ARMS:-${BASE:+base,}off,rules,count,block}"
+KIND="${KIND:-vhost}"
+case "$KIND" in
+  vhost) all=off,rules,count,block ;;
+  port) all=off,rules,paths ;;
+  *) echo "FAIL: KIND is vhost or port" >&2; exit 2 ;;
+esac
+ARMS="${ARMS:-${BASE:+base,}$all}"
 CONTROL=17935 HTTP=17980 ORIGIN=17990
 
 if [[ "${1:-cost}" == cost ]]; then
@@ -101,9 +109,9 @@ origin=$!
 trap 'stop; kill "$origin" 2> /dev/null; rm -rf "$work"' EXIT
 
 printf 'base_domain: lo.test\nmode: http\n' > "$work/vhost.yml"
-rules='allow: [any]
-deny: [203.0.113.0/24, 198.51.100.7]
-paths:
+addresses='allow: [any]
+deny: [203.0.113.0/24, 198.51.100.7]'
+paths='paths:
   - { path: /admin, allow: [private] }
   - { path: /.git, deny: [any], status: 404 }'
 for arm in rules count block; do
@@ -111,11 +119,14 @@ for arm in rules count block; do
   # 100,000 addresses, as many as the longest lists have.
   awk 'BEGIN { for (n = 0; n < 100000; n++) printf "%d.%d.%d.%d\n", 11 + n % 80, n / 256 % 256, n % 256, 7 }' \
     > "$work/$arm/reputation/attackers.txt"
-  echo "$rules" > "$work/$arm/vhosts/bench.yml"
+  printf '%s\n' "$addresses" "$paths" > "$work/$arm/vhosts/bench.yml"
 done
 echo 'waf: count' >> "$work/count/vhosts/bench.yml"
 echo 'waf: {core: {action: block, rules: {SizeRestrictions_BODY: count}}, known-bad-inputs: block, ip-reputation: block}' \
   >> "$work/block/vhosts/bench.yml"
+mkdir -p "$work/rules/ports" "$work/paths/ports"
+echo "$addresses" > "$work/rules/ports/$HTTP.yml"
+printf '%s\n' "$addresses" "$paths" > "$work/paths/ports/$HTTP.yml"
 
 cpu() { awk '{ print ($14 + $15) * 10 }' "/proc/$1/stat"; } # in ms
 
@@ -132,12 +143,17 @@ run() {
     off) ;;
     *) flags=(--firewall-dir "$work/$arm") ;;
   esac
-  "$bore" server --control-port "$CONTROL" --vhost-config "$work/vhost.yml" --vhost-http-port "$HTTP" \
-    --max-conns 1024 "${flags[@]}" > "$work/server.log" 2>&1 &
+  local serve=(--vhost-config "$work/vhost.yml" --vhost-http-port "$HTTP")
+  local offer=(vhost "127.0.0.1:$ORIGIN" --subdomain bench --id bench)
+  if [[ "$KIND" == port ]]; then
+    serve=(--min-port "$HTTP" --max-port "$HTTP")
+    offer=(local "127.0.0.1:$ORIGIN" --port "$HTTP")
+  fi
+  "$bore" server --control-port "$CONTROL" "${serve[@]}" --max-conns 1024 "${flags[@]}" > "$work/server.log" 2>&1 &
   local server=$!
   pids+=("$server")
   for _ in $(seq 100); do sleep 0.05; (exec 3<> "/dev/tcp/127.0.0.1/$CONTROL") 2> /dev/null && break; done
-  "$bore" vhost "127.0.0.1:$ORIGIN" --to "127.0.0.1:$CONTROL" --subdomain bench --id bench > "$work/client.log" 2>&1 &
+  "$bore" "${offer[@]}" --to "127.0.0.1:$CONTROL" > "$work/client.log" 2>&1 &
   pids+=("$!")
   local resolve=(--connect-to "bench.lo.test:$HTTP:127.0.0.1:$HTTP")
   for _ in $(seq 100); do
@@ -146,13 +162,15 @@ run() {
   done
   curl -fsS -o /dev/null "${resolve[@]}" -A x "$url/" || { echo "FAILED: $arm" >&2; cat "$work"/*.log >&2; exit 1; }
 
-  local c before after
-  for c in 1 32; do
+  local load c before after more
+  for load in 1 32 32-new; do
+    c="${load%-new}" more=()
+    [[ "$load" == "$c" ]] || more=(--disable-keepalive)
     before="$(cpu "$server")"
-    oha --no-tui --output-format json -z "${SECS}s" -c "$c" "${headers[@]}" "${resolve[@]}" \
+    oha --no-tui --output-format json -z "${SECS}s" -c "$c" "${more[@]}" "${headers[@]}" "${resolve[@]}" \
       "$url/products/list?category=garden&page=2&sort=price" > "$work/oha.json"
     after="$(cpu "$server")"
-    python3 - "$work/oha.json" "$arm" "$c" "$((after - before))" <<'PY' | tee -a "$work/samples"
+    python3 - "$work/oha.json" "$arm" "$load" "$((after - before))" <<'PY' | tee -a "$work/samples"
 import json, sys
 path, arm, c, cpu = sys.argv[1:]
 found = json.load(open(path))
@@ -175,7 +193,7 @@ PY
   sleep 0.3
 }
 
-echo "host: $(uname -sr), $(nproc) threads, $(date -Is); reps=$REPS secs=$SECS gb=$GB"
+echo "$KIND on $(uname -sr), $(nproc) threads, $(date -Is); reps=$REPS secs=$SECS gb=$GB"
 for rep in $(seq "$REPS"); do
   echo "── round $rep"
   for arm in ${ARMS//,/ }; do run "$arm"; done

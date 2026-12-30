@@ -71,7 +71,11 @@ pub(crate) struct Met {
 /// What the rules on the body need to know of the head.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BodyOf {
-    shape: Shape,
+    /// `None` when there is no `Content-Type`.
+    shape: Option<Shape>,
+    /// By the last `Content-Type`, when it is not what the first one says: some
+    /// backends go by one and some by the other.
+    other: Option<Shape>,
     /// It calls a function of a React server.
     react: bool,
     /// Its length was in the head, and has been judged with it.
@@ -234,7 +238,9 @@ impl<'a> Search<'a> {
             } else if header.is("Cookie") {
                 cookies += header.value.len();
             } else if header.is("Content-Type") {
-                body.shape = Shape::of(header.value);
+                let shape = Shape::of(header.value);
+                let first = *body.shape.get_or_insert(shape);
+                body.other = Some(shape).filter(|shape| *shape != first);
             } else if header.is("Next-Action") || header.is("RSC-Action-Id") {
                 body.react = method == b"POST";
             } else if header.is("Transfer-Encoding") {
@@ -369,10 +375,21 @@ impl<'a> Search<'a> {
         if of.react && self.wants(PART, Family::React2Shell) {
             self.react2shell(text);
         }
-        if of.shape == Shape::Parts && self.wants(PART, Family::Ruby2ShellInParts) {
+        for shape in [Some(of.shape.unwrap_or_default()), of.other] {
+            match shape {
+                Some(shape) if !self.is_over() => self.shaped(shape, text),
+                _ => return,
+            }
+        }
+    }
+
+    /// Search a body as whoever takes it for `shape` reads it.
+    fn shaped(&mut self, shape: Shape, text: &[u8]) {
+        const PART: Part = Part::Body;
+        if shape == Shape::Parts && self.wants(PART, Family::Ruby2ShellInParts) {
             self.method_in_parts(text);
         }
-        if matches!(of.shape, Shape::Form | Shape::Other) && self.wants(PART, Family::Ruby2Shell) {
+        if matches!(shape, Shape::Form | Shape::Other) && self.wants(PART, Family::Ruby2Shell) {
             self.method_in_form(text);
         }
         if self.is_over() {
@@ -382,7 +399,7 @@ impl<'a> Search<'a> {
             let first = text.trim_ascii_start().first();
             first.is_some_and(|first| marks.contains(first))
         };
-        match of.shape {
+        match shape {
             Shape::Form => self.look(PART, Place::Elsewhere, &decode::fields(text, b'&')),
             Shape::Json => self.look(PART, Place::Elsewhere, &decode::json(text)),
             Shape::Other if starts_with(b"{[") => {
@@ -633,18 +650,24 @@ fn headers(head: &[u8]) -> impl Iterator<Item = Header<'_>> {
 
 impl Shape {
     fn of(content_type: &[u8]) -> Self {
-        let end = memchr(b';', content_type).unwrap_or(content_type.len());
-        let kind = content_type[..end].trim_ascii().to_ascii_lowercase();
+        let text = content_type.to_ascii_lowercase();
+        // PHP reads no further than any of these.
+        let end = text.iter().position(|b| b";, \t".contains(b));
+        let kind = &text[..end.unwrap_or(text.len())];
+        let names = |what: &str| memmem::find(&text, what.as_bytes()).is_some();
         if kind == b"application/x-www-form-urlencoded" {
             Shape::Form
         } else if kind.starts_with(b"multipart/") {
             Shape::Parts
-        } else if memmem::find(&kind, b"json").is_some() {
+        } else if memmem::find(kind, b"json").is_some() {
             Shape::Json
         } else if (kind.ends_with(b"/xml") || kind.ends_with(b"+xml"))
             // These are pages: their markup is what can harm.
             && kind != b"image/svg+xml"
             && kind != b"application/xhtml+xml"
+            // Of an XML not everything is looked at: it must be one for all.
+            && !names("urlencoded")
+            && !names("multipart")
         {
             Shape::Xml
         } else {

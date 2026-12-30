@@ -16,9 +16,10 @@ use super::events::Target;
 use super::guard::during;
 use super::http::{admit, Visit};
 use super::{Firewall, Pass};
+use crate::http_framing::first_head;
 use crate::prefixed::Prefixed;
 use crate::shared::{proxy_buffer_size, NETWORK_TIMEOUT};
-use crate::vhost::{head_len, relay_port, send_refusal, VhostConfig};
+use crate::vhost::{relay_port, send_refusal, VhostConfig};
 
 /// A visitor that was let in, and how it is carried.
 pub(crate) enum PortVisit {
@@ -124,12 +125,11 @@ async fn first_words(stream: &mut (impl AsyncRead + Unpin)) -> (Vec<u8>, bool) {
     let read = async {
         let mut chunk = [0; 2048];
         while let Ok(read @ 1..) = stream.read(&mut chunk).await {
-            let from = said.len().saturating_sub(3);
             said.extend_from_slice(&chunk[..read]);
             if !may_be_request(&said) {
                 break;
             }
-            if head_len(&said[from..]).is_some() || said.len() >= MAX_FIRST {
+            if first_head(&said).is_some() || said.len() >= MAX_FIRST {
                 is_request = true;
                 break;
             }

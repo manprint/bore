@@ -352,13 +352,23 @@ pub(crate) fn now() -> u64 {
 pub(crate) fn printable(text: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(text).chars().take(MAX_TEXT + 1) {
-        out.push(if c.is_control() { '\u{fffd}' } else { c });
+        out.push(if c.is_control() || is_unseen(c) {
+            '\u{fffd}'
+        } else {
+            c
+        });
     }
     if out.chars().count() > MAX_TEXT {
         out.pop();
         out.push_str(OTHERS);
     }
     out
+}
+
+/// Characters without a shape: the ones that turn the direction of a text make
+/// it look like another.
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 // ─── The log file ────────────────────────────────────────────────────────────
@@ -669,6 +679,8 @@ mod tests {
         );
         assert_eq!(printable("GET /citt\u{e0}".as_bytes()), "GET /citt\u{e0}");
         assert_eq!(printable(b"\xff"), "\u{fffd}");
+        let turned = printable("GET /\u{202e}nimda\u{200b}".as_bytes());
+        assert_eq!(turned, "GET /\u{fffd}nimda\u{fffd}");
         let long = printable(&[b'a'; 5000]);
         assert_eq!(long.chars().count(), MAX_TEXT + 1);
         assert!(long.ends_with(OTHERS));

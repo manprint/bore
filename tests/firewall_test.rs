@@ -89,6 +89,40 @@ paths:
     Ok(())
 }
 
+/// However the name of a site is written, it is the same site.
+#[tokio::test]
+async fn a_name_written_in_another_way_has_the_same_rules() -> Result<()> {
+    let bench = Bench::start(&[("vhosts/Shop.yml", "allow: [country:IT]")]).await?;
+    let seen = bench.vhost("shop").await?;
+    for door in DOORS {
+        for (host, is_served) in [
+            ("SHOP.Bore.LOCAL", true),
+            ("shop.bore.local:8080", true),
+            ("\tshop.bore.local ", true),
+            ("shop.bore.local.", false),
+            ("shop.bore.local.:80", false),
+            ("shop.bore.local, x", false),
+            (".shop.bore.local", false),
+            ("x@shop.bore.local", false),
+        ] {
+            let request = get(host, "/");
+            let mut stream = bench.knock(FRANCE, door, SHOP).await?;
+            let status = ask(&mut stream, &request).await?.status;
+            assert_eq!(status == 403, is_served, "{door:?} {host:?}: {status}");
+            assert!(taken(&seen).is_empty(), "{door:?} {host:?}");
+            let mut stream = bench.knock(ITALY, door, SHOP).await?;
+            let status = ask(&mut stream, &request).await?.status;
+            assert_eq!(status == 200, is_served, "{door:?} {host:?}: {status}");
+            assert_eq!(
+                taken(&seen).len(),
+                usize::from(is_served),
+                "{door:?} {host:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A connection is asked about at every request, not only when it opens.
 #[tokio::test]
 async fn every_request_of_a_connection_is_judged() -> Result<()> {
@@ -222,6 +256,50 @@ async fn behind_a_trusted_proxy_the_visitor_is_judged() -> Result<()> {
     let event = bench.event("").await?;
     assert_eq!(event["ip"], FRANCE, "not the address of the proxy");
     assert_eq!(event["count"], 2 * DOORS.len());
+    Ok(())
+}
+
+/// What comes with a head is no part of it: a body cannot speak for a proxy.
+#[tokio::test]
+async fn a_body_does_not_say_who_the_visitor_is() -> Result<()> {
+    const PROXY: &str = "127.9.0.1";
+    let rules = [
+        ("vhosts/shop.yml", "allow: [country:IT]"),
+        ("admin.yml", "allow: [country:IT, private]"),
+    ];
+    let bench = Bench::start_with(&rules, |setup| {
+        let config = setup.vhost.as_mut().expect("a vhost server");
+        config.trusted_proxies = serde_json::from_value(serde_json::json!([PROXY])).unwrap();
+    })
+    .await?;
+    let seen = bench.vhost("shop").await?;
+    let post = |who: &str, body: &str| {
+        let length = body.len();
+        format!(
+            "POST / HTTP/1.1\r\nHost: {SHOP}\r\nX-Forwarded-For: {who}\r\n\
+             Content-Length: {length}\r\n\r\n{body}"
+        )
+    };
+    let italian = format!("a=1\r\nX-Forwarded-For: {ITALY}\r\n\r\n");
+    let american = format!("a=1\r\nX-Forwarded-For: {AMERICA}\r\n\r\n");
+    for door in DOORS {
+        let mut stream = bench.knock(PROXY, door, SHOP).await?;
+        let answer = ask(&mut stream, &post(AMERICA, &italian)).await?;
+        assert_eq!(answer.status, 403, "{door:?}");
+        let mut stream = bench.knock(PROXY, door, SHOP).await?;
+        let answer = ask(&mut stream, &post(ITALY, &american)).await?;
+        assert_eq!(answer.status, 200, "{door:?}");
+        assert!(answer.head.contains(&got(american.as_bytes())), "{door:?}");
+    }
+    assert_eq!(taken(&seen).len(), DOORS.len());
+
+    // The same for what bore answers by itself.
+    for (who, body, let_in) in [(AMERICA, &italian, false), (ITALY, &american, true)] {
+        let mut stream = connect(PROXY, bench.control).await?;
+        let request = post(who, body).replace("POST / ", "POST /admin/status ");
+        let status = ask(&mut stream, &request).await?.status;
+        assert_eq!(status != 403, let_in, "{who}: {status}");
+    }
     Ok(())
 }
 
@@ -634,6 +712,19 @@ async fn a_port_with_paths_is_judged_request_by_request() -> Result<()> {
     let reached: Vec<_> = taken(&seen);
     let reached: Vec<_> = reached.iter().filter_map(|l| l.split(' ').nth(1)).collect();
     assert_eq!(reached, paths);
+
+    // Empty lines before a request are no part of it, the first one included.
+    for blank in ["\r\n", "\n", "\r\n\r\n", "\n\n\r\n"] {
+        let mut stream = connect(ITALY, port).await?;
+        let spaced = |path: &str| blank.to_string() + &request(path);
+        assert_eq!(ask(&mut stream, &spaced("/admin")).await?.status, 404);
+        let mut stream = connect(ITALY, port).await?;
+        for _ in 0..2 {
+            assert_eq!(ask(&mut stream, &spaced("/")).await?.status, 200);
+        }
+        assert_eq!(ask(&mut stream, &spaced("/admin")).await?.status, 404);
+        assert_eq!(taken(&seen).len(), 2, "{blank:?}");
+    }
 
     // A WebSocket is a request, and then anything.
     let mut stream = connect(ITALY, port).await?;

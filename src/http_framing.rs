@@ -121,7 +121,7 @@ impl Framer {
         let (line, rest) = input.split_at(end);
         self.head.extend_from_slice(line);
         *input = rest;
-        self.head.ends_with(b"\n\r\n") || self.head.ends_with(b"\n\n")
+        ends_head(&self.head)
     }
 
     /// Stop interpreting, and release what was held for it.
@@ -247,6 +247,20 @@ pub(crate) struct RequestLine<'a> {
     pub(crate) version: &'a [u8],
 }
 
+fn ends_head(bytes: &[u8]) -> bool {
+    bytes.ends_with(b"\n\r\n") || bytes.ends_with(b"\n\n")
+}
+
+/// The first request head in `bytes`, once all of it is there: without the empty
+/// lines before it, which are ignored, and what comes after.
+pub(crate) fn first_head(bytes: &[u8]) -> Option<&[u8]> {
+    let start = bytes.iter().position(|b| !matches!(b, b'\r' | b'\n'))?;
+    let bytes = &bytes[start..];
+    memchr::memchr_iter(b'\n', bytes)
+        .map(|at| &bytes[..=at])
+        .find(|head| ends_head(head))
+}
+
 /// The request line at the start of `head`, or `None` when it does not name an
 /// HTTP version, i.e. when these bytes are not HTTP/1.x.
 pub(crate) fn request_line(head: &[u8]) -> Option<RequestLine<'_>> {
@@ -355,6 +369,27 @@ pub(crate) fn status(head: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It is the same for whoever has it all at once, and for a gate that takes
+    /// it line by line.
+    #[test]
+    fn the_first_head_ends_where_a_framer_ends_it() {
+        let mut found = 0;
+        for number in 0..3_usize.pow(9) {
+            let letters = (0..9).map(|at| ['\r', '\n', 'a'][number / 3_usize.pow(at) % 3]);
+            let text: String = letters.collect();
+            let mut framer = Framer::new();
+            let mut rest = text.trim_start_matches(['\r', '\n']).as_bytes();
+            let mut complete = false;
+            while !complete && !rest.is_empty() {
+                complete = framer.take_line(&mut rest);
+            }
+            let expected = complete.then_some(framer.head.as_slice());
+            assert_eq!(first_head(text.as_bytes()), expected, "{text:?}");
+            found += usize::from(complete);
+        }
+        assert!(found > 1_000, "{found}");
+    }
 
     #[test]
     fn a_request_line_is_split_like_a_lenient_server_does() {

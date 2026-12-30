@@ -1101,6 +1101,32 @@ mod tests {
         }
     }
 
+    /// The first request is judged when it is read, before anything is spent on
+    /// it, and once: not again when it comes by here.
+    #[test]
+    fn a_request_judged_before_its_time_is_not_judged_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "rate-limit: {requests: 1, per: 1h}";
+        for blank in ["", "\r\n", "\n\r\n\n"] {
+            for end in ["\r\n\r\n", "\n\r\n", "\n\n"] {
+                let files = [("vhosts/app.yml", file)];
+                let firewall = Arc::new(Firewall::still(dir.path(), &files));
+                let first = FIRST.trim_end();
+                let read = format!("{blank}{first}{end}{FIRST}");
+                let target = Target::new(Kind::Vhost, "app");
+                let peer = "203.0.113.7:4321".parse().unwrap();
+                let visit = admit(Some(&firewall), target, peer, None, read.as_bytes());
+                let rules = plain().guarded_by(visit.unwrap());
+                let exchange = Exchange::new();
+                let mut gate = RequestGate::new(&rules, &exchange);
+                // The next one is judged by itself.
+                let (out, verdict, _) = feed(&mut gate, read.as_bytes());
+                assert_eq!(out.trim_ascii_end(), first.as_bytes(), "{read:?}");
+                assert!(matches!(verdict, Verdict::Refuse(line) if line.starts_with("429 ")));
+            }
+        }
+    }
+
     /// A visitor that stops is not kept waiting, and never gets a whole request
     /// past the firewall.
     #[test]

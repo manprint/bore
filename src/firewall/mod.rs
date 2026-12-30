@@ -300,15 +300,23 @@ async fn follow(firewall: Weak<Firewall>, mut store: Store) {
             let found = store.look();
             (store, found)
         });
-        let Ok((back, found)) = looked.await else {
-            // The runtime is shutting down.
-            return;
+        let (back, found) = match looked.await {
+            Ok(looked) => looked,
+            Err(err) => return stopped(&err, "changes to its files are not taken any more"),
         };
         store = back;
         if let (Some((rules, changes)), Some(firewall)) = (found, firewall.upgrade()) {
             report(&changes);
             firewall.rules.send_replace(Arc::new(rules));
         }
+    }
+}
+
+/// A task cannot go on: the server is stopping or, which must not go unnoticed,
+/// there was a panic.
+fn stopped(why: &tokio::task::JoinError, what: &str) {
+    if why.is_panic() {
+        tracing::error!("internal error in the firewall: {what} until the server is restarted");
     }
 }
 
@@ -336,8 +344,9 @@ async fn save(firewall: Weak<Firewall>, mut log: Log) {
             let result = log.save(&firewall.events);
             (log, result)
         });
-        let Ok((back, result)) = saved.await else {
-            return;
+        let (back, result) = match saved.await {
+            Ok(saved) => saved,
+            Err(err) => return stopped(&err, "its events are not written to the log any more"),
         };
         log = back;
         if let (Err(err), false) = (&result, failing) {

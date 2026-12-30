@@ -339,6 +339,11 @@ paths:
 | `203.0.113.99` | `//admin;a=1/utenti` | 404 | si legge `/admin/utenti` |
 | `203.0.113.99` | `/%00` | 400 | nessuno può dire come sarà letto |
 
+**Un'eccezione: le lettere accentate.** Una `à` si può scrivere in due modi che a schermo
+sono identici. Per quasi tutti i server sono due nomi diversi, per macOS e per alcuni NAS lo
+stesso. Se la cartella da proteggere ha un accento e sta su uno di questi, metti la regola
+sulla cartella che la contiene.
+
 ### 3.3 `mode: monitor`
 
 Con `mode: monitor` un file **non rifiuta nessuno**, qualunque cosa dica: né gli
@@ -768,6 +773,8 @@ smetterebbe di funzionare del tutto.
   secondo di silenzio ciò che è arrivato passa, tranne l'ultimo pezzo, che aspetta il
   giudizio. Quindi l'applicazione **non ha mai una richiesta intera che il WAF rifiuta**.
 - In `count` niente è trattenuto.
+- Un contenuto **compresso dal client** (`Content-Encoding: gzip`) non viene aperto. I
+  browser non lo fanno mai; alcune applicazioni, come quelle in Express, lo accettano.
 - Dentro un WebSocket, e in ciò che il sito **risponde**, il WAF non guarda.
 
 ### 7.7 Differenze da AWS
@@ -1353,7 +1360,8 @@ volta):
   HTTPS da sé.
 - **Non ferma un attacco DDoS** che riempie la banda: quello va fermato prima del server.
 - Il controllo per paese si aggira con una VPN.
-- Il WAF vede i primi 8 KB del contenuto, e nulla di ciò che passa in un WebSocket.
+- Il WAF vede i primi 8 KB del contenuto, e nulla di ciò che è compresso o che passa in un
+  WebSocket.
 - I limiti seguono al massimo 100.000 sorgenti per file. In un attacco da più indirizzi, i
   nuovi non sono limitati; quelli già noti sì.
 - Limiti e ban stanno in memoria: un riavvio o una modifica del file li azzera.

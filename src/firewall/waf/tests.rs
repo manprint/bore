@@ -510,6 +510,64 @@ fn sizes_are_the_ones_of_aws() {
     }
 }
 
+/// Backends do not agree on what a doubtful type is: what one of them may read in
+/// a body is looked at. In an XML, and only there, some of it is left out.
+#[test]
+fn a_doubtful_type_hides_nothing() {
+    let checks = all_rules();
+    let form = "<&q=%3Cscript%3Ealert(1)%3C/script%3E";
+    let parts = "<\r\n--b\r\nContent-Disposition: form-data; name=q\r\n\r\n\
+                 <script>alert(1)</script>\r\n--b--\r\n";
+    let met = |headers: &str, body: &str| names(&checks, "POST", "/", headers, body.as_bytes());
+    let rule = ["CrossSiteScripting_BODY"];
+    for (types, body) in [
+        (
+            &["application/x-www-form-urlencoded", "application/xml"][..],
+            form,
+        ),
+        (
+            &["application/xml", "application/x-www-form-urlencoded"],
+            form,
+        ),
+        (
+            &[
+                "text/xml",
+                "text/plain",
+                "application/x-www-form-urlencoded",
+            ],
+            form,
+        ),
+        // PHP reads no further than the comma, or the space.
+        (&["application/x-www-form-urlencoded,/xml"], form),
+        (&["application/x-www-form-urlencoded, text/xml"], form),
+        (&["application/x-www-form-urlencoded text/xml"], form),
+        (&["Application/X-WWW-Form-Urlencoded\t;/xml"], form),
+        // Others only look for the word.
+        (&["text/xml; application/x-www-form-urlencoded"], form),
+        (&["text/xml, application/x-www-form-urlencoded"], form),
+        (&["multipart/form-data; boundary=b", "text/xml"], parts),
+        (&["text/xml", "multipart/form-data; boundary=b"], parts),
+        (&["text/xml; multipart/form-data; boundary=b"], parts),
+    ] {
+        let headers: String = types
+            .iter()
+            .map(|t| format!("Content-Type: {t}\r\n"))
+            .collect();
+        assert_eq!(met(&headers, body), rule, "{types:?}");
+    }
+    let xml = "<a:x xmlns:a='http://a.example/x'><script>1</script></a:x>";
+    for types in [
+        "text/xml; charset=utf-8",
+        "application/soap+xml; action=\"urn:x\"",
+    ] {
+        assert_eq!(
+            met(&format!("Content-Type: {types}\r\n"), xml),
+            [""; 0],
+            "{types}"
+        );
+    }
+}
+
 #[test]
 fn a_method_override_is_for_methods() {
     let checks = all_rules();

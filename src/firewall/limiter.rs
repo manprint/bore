@@ -136,10 +136,13 @@ impl Offender {
         }
     }
 
+    /// The slice of `now`. Never one before the last: whoever counts may have
+    /// looked at the clock earlier than someone who has already counted.
     fn slice(&self, ban: &BanConfig, now: Instant) -> u64 {
         let passed = now.saturating_duration_since(self.since).as_nanos();
         // At most 30 days in slices of 1/16 of a second.
-        (passed * u128::from(SLICES) / ban.within.as_nanos()) as u64
+        let slice = (passed * u128::from(SLICES) / ban.within.as_nanos()) as u64;
+        slice.max(self.last)
     }
 
     fn offend(&mut self, ban: &BanConfig, now: Instant) -> bool {
@@ -339,6 +342,24 @@ mod tests {
         assert!(!counters.offend(&from, &rule, at(660)));
         assert!(!counters.offend(&from, &rule, at(661)));
         assert!(counters.offend(&from, &rule, at(662)));
+    }
+
+    /// Each thread looks at the clock, then waits for its turn to count.
+    #[test]
+    fn refusals_may_come_out_of_order() {
+        let (counters, rule) = (Counters::default(), ban(3, 16, 60));
+        let start = Instant::now();
+        let at = |secs: u64| start + seconds(secs);
+        let from = who("a", "1.1.1.1");
+        assert!(!counters.offend(&from, &rule, at(0)));
+        assert!(!counters.offend(&from, &rule, at(5)));
+        assert!(counters.offend(&from, &rule, at(4)));
+
+        let mut one = Offender::new(at(0));
+        one.offend(&rule, at(5));
+        assert!(!one.is_over(&rule, at(4)));
+        assert!(!one.is_over(&rule, at(21)));
+        assert!(one.is_over(&rule, at(22)));
     }
 
     /// As many refusals as it takes, in the time it says, are always a ban; when

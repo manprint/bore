@@ -301,6 +301,38 @@ fn the_summary_puts_the_most_frequent_first() {
     assert_eq!(blocked, 78);
 }
 
+/// Equal numbers keep one order, or lines would change places at every look.
+#[test]
+fn equal_ones_are_always_in_the_same_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = "deny: [country:US]\nban: {after: 1, within: 1m, for: 1h}";
+    let firewall = firewall(dir.path(), &[("vhosts/avic.yml", rules)]);
+    let rules = firewall.rules();
+    let policy = rules.of(Kind::Vhost, "avic").unwrap();
+    let ips: Vec<String> = (1..=9).map(|n| format!("6.6.0.{n}")).collect();
+    for ip in ips.iter().rev() {
+        let source = rules.source(ip.parse().unwrap());
+        let _ = firewall.judge(policy, &vhost("avic"), &source, Some(b"/"));
+        record(&firewall, ip, vhost("avic"), "GET /", Outcome::Blocked);
+    }
+    let view = json(firewall.summary_view(&Filter::default()));
+    let shown: Vec<&Value> = view["ips"].as_array().unwrap().iter().collect();
+    assert_eq!(
+        shown.iter().map(|ip| &ip["what"]).collect::<Vec<_>>(),
+        ips.iter().collect::<Vec<_>>()
+    );
+    let bans = view["bans"].as_array().unwrap();
+    assert_eq!(bans.len(), 9);
+    // Those that end within the same second: it may turn while they are made.
+    for two in bans.windows(2) {
+        let key = |ban: &Value| {
+            let left = ban["left"].as_u64().unwrap();
+            (std::cmp::Reverse(left), ban["source"].to_string())
+        };
+        assert!(key(&two[0]) < key(&two[1]), "{bans:?}");
+    }
+}
+
 /// Pages are parts of one order, and what is asked for by the hour adds up.
 #[test]
 fn events_come_in_pages() {

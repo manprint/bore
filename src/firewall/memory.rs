@@ -454,7 +454,13 @@ mod tests {
         assert!(is_let_in(&second, "10.0.0.2"));
         let on = view(&second, "detail", shop);
         assert_eq!((&on["came"], &on["refused"]), (&json!(8), &json!(4)));
-        assert_eq!(on["rules"][0]["what"], "ban for 1h after 2 in 1m");
+        assert_eq!(
+            on["rules"],
+            json!([
+                { "what": "ban for 1h after 2 in 1m", "count": 2 },
+                { "what": "deny country:US", "count": 2 },
+            ])
+        );
         stop(second);
 
         // Other rules, or other lists: the ban is over, as with every edit.

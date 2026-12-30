@@ -92,7 +92,7 @@ impl From<u64> for Period {
 }
 
 /// What someone tried to enter.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub(crate) kind: Kind,
     /// Empty when there is only one of the kind.

@@ -489,14 +489,14 @@ struct Top<T> {
     count: u64,
 }
 
-fn top<T: Clone + Eq + std::hash::Hash>(
+fn top<T: Clone + Ord + std::hash::Hash>(
     rows: &[Row],
     what: impl Fn(&Row) -> Option<T>,
 ) -> Vec<Top<T>> {
     top_of(MAX_TOP, rows, what)
 }
 
-fn top_of<T: Clone + Eq + std::hash::Hash>(
+fn top_of<T: Clone + Ord + std::hash::Hash>(
     most: usize,
     rows: &[Row],
     what: impl Fn(&Row) -> Option<T>,
@@ -508,7 +508,8 @@ fn top_of<T: Clone + Eq + std::hash::Hash>(
         }
     }
     let mut counts: Vec<_> = counts.into_iter().collect();
-    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    // Equal ones always in the same order, or they would move at every look.
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     counts.truncate(most);
     counts
         .into_iter()
@@ -632,7 +633,10 @@ impl Ruleset {
                     }),
             );
         }
-        bans.sort_by_key(|ban| std::cmp::Reverse(ban.left));
+        bans.sort_by(|a, b| {
+            let (one, other) = ((&a.target, &a.source), (&b.target, &b.source));
+            b.left.cmp(&a.left).then(one.cmp(&other))
+        });
         bans.truncate(MAX_SHOWN);
         bans
     }

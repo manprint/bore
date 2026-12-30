@@ -158,6 +158,10 @@ ricavano dalle ore già ricordate, quindi non costano nulla per richiesta.
   2.0.0 falliva. Dopo ogni modifica a un `compose.yml` confrontare `docker compose config` con i
   mount del container in funzione, e provare la configurazione della produzione, non solo l'immagine.
 
+**Dopo la 2.1.0** (31 dicembre): in produzione le regole sono in vigore, solo da un paese; il WAF conta
+soltanto. `scripts/firewall/monitor.py` conserva 60 giorni di dati per decidere quali regole mettere in
+`block` (manuale, §10.4). La produzione intera è descritta in `docs/deploy/deploy-prod-bore.md`.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

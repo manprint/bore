@@ -1016,6 +1016,80 @@ curl -H "Authorization: Bearer $TOKEN" "$API/check?kind=vhost&name=shop&ip=203.0
 - `history` accetta `days` (30 se manca, 366 al massimo), `kind` e `name`.
 - `detail` vale per ogni componente, non solo per i siti: `kind=port&name=2222`, `kind=admin`.
 
+### 10.4 Conservare i dati, per affinare le regole
+
+bore ricorda gli eventi e gli indirizzi per 7 giorni. Per decidere con calma quali regole passare
+da `count` a `block`, o quali limiti mettere, servono settimane d'uso vero: le conserva
+[`scripts/firewall/monitor.py`](../../scripts/firewall/monitor.py), un programma a parte da tenere
+accanto al server. Legge i file del §10.2 e quelli delle regole e tiene tutto in un database per 60
+giorni. **Legge soltanto**: non usa la rete, non ha bisogno del token e, se si ferma, bore non se ne
+accorge.
+
+```bash
+mkdir -p firewall-monitor/data          # accanto al compose; scrivibile dall'utente 1000
+curl -fsSL -o firewall-monitor/monitor.py \
+  https://raw.githubusercontent.com/manprint/bore/dev/scripts/firewall/monitor.py
+```
+
+```yaml
+# docker-compose.yml
+services:
+  bore-firewall-monitor:
+    image: python:3.14-alpine
+    command: ["python", "/app/monitor.py", "run"]
+    restart: unless-stopped
+    user: 1000:1000
+    network_mode: none
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    environment:
+      RETENTION_DAYS: "60"
+      MAX_MB: "300"
+      HOME_COUNTRIES: "IT"
+    healthcheck:
+      test: ["CMD", "python", "/app/monitor.py", "healthy"]
+      interval: 2m
+      timeout: 20s
+      start_period: 1m
+    volumes:
+      - ./firewall-monitor/monitor.py:/app/monitor.py:ro
+      - ./firewall-monitor/data:/data
+      - ./firewall-log:/firewall-log:ro
+      - ./firewall:/firewall:ro
+      - ./logs:/logs:ro        # solo se c'è --webserver-log: serve al riassunto
+```
+
+| Variabile | Se manca | Che cosa fa |
+|---|---|---|
+| `RETENTION_DAYS` | 60 | per quanti giorni si tiene tutto |
+| `MAX_MB` | 300 | oltre questa misura toglie i giorni più vecchi, anche prima del tempo |
+| `HOME_COUNTRIES` | nessuno | da dove vengono i visitatori onesti (`IT ES`): chi è fermato da lì è messo in evidenza |
+
+**Dopo una quindicina di giorni**, chiedi il riassunto:
+
+```bash
+docker compose exec bore-firewall-monitor python /app/monitor.py report --days 15
+```
+
+- **TO LOOK AT** elenca chi è stato fermato ma forse era onesto: guarda qui per primo.
+- **WAF** dice, sito per sito, che cosa ha segnato ogni regola e come ha risposto il sito. Una tua
+  richiesta normale a cui il sito ha risposto bene (200) andrebbe persa con la regola in `block`:
+  lasciala in `count`, o fai un'eccezione (§7.4). Le altre si possono mettere in `block`.
+- **How fast** dà il massimo di richieste al minuto di ogni indirizzo ammesso: un `rate-limit` va
+  messo ben sopra quel numero.
+- Il resto dice chi arriva, chi insiste, che cosa cerca, chi è bannato, e quali regole c'erano.
+
+`status` dice da quando raccoglie e quanto occupa; `sql "SELECT ..."` fa una domanda al database, in
+sola lettura (tabelle `events`, `hours`, `visitors`, `bans`, `rules`, `minutes`).
+
+- Le righe che bore ha già scritto sono prese tutte alla prima partenza. Un riavvio, suo o di bore,
+  e la rotazione dei file non fanno perdere né contare due volte niente. Se resta spento a lungo
+  perde soltanto ciò che bore ha nel frattempo cancellato.
+- Il database contiene gli **indirizzi IP dei visitatori**, come `firewall.log`.
+- Non misura le prestazioni: né i tempi di risposta né la memoria.
+
 ---
 
 ## 11. Il comando `bore firewall`

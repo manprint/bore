@@ -569,3 +569,19 @@ services:
   #   volumes:
   #     - ./firewall:/firewall
   #   restart: unless-stopped
+
+  # Keeps 60 days of what the firewall saw (events, visitors, bans, rules), to refine the rules later:
+  # `... python /app/monitor.py report --days 15`. It only reads, without network. monitor.py is
+  # scripts/firewall/monitor.py; ./firewall-monitor/data must be writable by UID 1000.
+  # bore-firewall-monitor:
+  #   image: python:3.14-alpine
+  #   command: ["python", "/app/monitor.py", "run"]
+  #   user: 1000:1000
+  #   network_mode: none
+  #   read_only: true
+  #   volumes:
+  #     - ./firewall-monitor/monitor.py:/app/monitor.py:ro
+  #     - ./firewall-monitor/data:/data
+  #     - ./firewall-log:/firewall-log:ro
+  #     - ./firewall:/firewall:ro
+  #   restart: unless-stopped

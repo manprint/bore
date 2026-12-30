@@ -31,6 +31,10 @@ scripts/perf/staging/env.sh
 __pycache__/
 *.pyc
 
+# What a public document leaves out: the real addresses, domains and names of a
+# deployment (docs/deploy/). They stay with who runs it.
+*.private.md
+
 # web-transfer frontend: dist/ stays committed (Cargo embeds it without Node);
 # only local tooling output is ignored.
 web/transfer/node_modules/

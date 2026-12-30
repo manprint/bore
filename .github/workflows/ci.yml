@@ -92,6 +92,8 @@ jobs:
           cargo test --all-features --doc
       - name: Admin UI unit tests
         run: npm test
+      - name: Firewall monitor unit tests
+        run: python3 -B scripts/firewall/test_monitor.py
       - run: cargo test --all-features --test ssh_gateway_test --test ssh_gateway_spike_test -- --test-threads=1
 
   transfer-link:

@@ -84,6 +84,32 @@ punto ha un test, visto fallire prima della correzione.
 Prove di durata: 340.000 connessioni, regole cambiate 24 volte sotto carico: descrittori fermi
 a 15, memoria stabile a 76 MB come la 1.7.1. Client 1.7.1 contro server 2.0.0: tutto funziona.
 
+Fuori da Linux x86_64, con i sorgenti finali e Rust 1.101:
+
+| Dove | Come | Risultato |
+|---|---|---|
+| Windows | `clippy` su tutto, test del firewall con Wine | puliti. Il solo test sul percorso UDP diretto non passa, come tutti gli altri test QUIC sotto Wine |
+| ARM a 32 bit | test del firewall con QEMU, anche quelli in rete | puliti, salvo quelli fermati dal difetto a 32 bit qui sotto |
+| macOS, Android | `clippy` su tutto | puliti; i test girano solo nella CI |
+| Rust 1.89 | `cargo check` con le tre combinazioni di feature | compila |
+
+## Trovato per strada, fuori dal firewall
+
+C'era già nella 1.7.1 e non è stato toccato.
+
+- **`ci/test.bash` esce con 0 anche quando i test falliscono tre volte su tre**: dopo un `if`
+  senza rami presi `$?` vale 0. Quindi `gate-cross` di `release.yml` (musl, ARM e Windows
+  senza feature) non può fermare un rilascio per un test fallito. Si corregge leggendo `$?` in un
+  ramo `else`, ma prima vanno sistemati i due punti seguenti, che oggi nasconde.
+- Senza la feature `udp` falliscono tre test che ne hanno bisogno e non lo dicono:
+  `a_relay_only_public_tunnel_reports_the_relay_path_not_unknown`,
+  `secret_provider_trip_keeps_its_live_direct_path`,
+  `secret_consumer_on_direct_survives_a_server_outage`.
+- **A 32 bit un server con `--web-transfer-base-url` non parte**: il limite predefinito di 1 TiB
+  per offerta non sta in un `usize`. Si evita con `--web-transfer-max-offer-bytes 4294967295`.
+- `tests/vhost_test.rs` aspetta che si liberi la porta di controllo del server di prima, non quella
+  HTTP: ogni tanto un test trova `Address already in use`.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

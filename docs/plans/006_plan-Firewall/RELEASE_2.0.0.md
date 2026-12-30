@@ -61,4 +61,5 @@ The manual, in Italian, has every rule and ready-made files for production:
 
 - Dashboard: the count of connections over UDP of a vhost was read as the connections now open. It is
   now in the details of the vhost, as "Total Connections Over UDP".
-- The Docker image is about 9 MB larger, for the country database and the lists.
+- The Docker image takes 5 MB more to download (15 instead of 10) and 12 MB more on disk: the country
+  database, the lists and the firewall itself.

@@ -18,7 +18,7 @@ function flagBadgesHtml(link) {
     if (link.nat_masquerade) parts.push(badge('NAT-Masquerade', 'warning'));
     if (link.auto_reconnect) parts.push(badge('Auto-reconnect', 'success'));
     if (link.mtu && link.mtu > 0) parts.push(badge(`mtu:${link.mtu}`, 'default'));
-    if (link.route_policy) parts.push(badge(`routes:${escapeHtml(link.route_policy)}`, 'default'));
+    if (link.route_policy) parts.push(badge(`routes:${link.route_policy}`, 'default'));
     if (link.carriers && link.carriers > 1) parts.push(badge(`x${link.carriers} carriers`, 'default'));
     parts.push(...shieldBadges(link).map(({ label, kind }) => badge(label, kind)));
     if (parts.length === 0) return '';

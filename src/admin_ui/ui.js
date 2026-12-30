@@ -1,6 +1,7 @@
 /**
  * UI helpers: HTML escaping, formatting, component builders.
- * CRITICAL: escapeHtml is applied to EVERY rendered user-controlled value.
+ * CRITICAL: a value from outside is set with `textContent`, as it is, or goes
+ * into `innerHTML` through `escapeHtml`. Never both: it would show `&#39;`.
  */
 
 /**
@@ -67,7 +68,7 @@ export function fmtDate(rfc3339) {
 export function badge(text, kind = 'default') {
     const span = document.createElement('span');
     span.className = `badge badge-${kind}`;
-    span.textContent = escapeHtml(text);
+    span.textContent = text;
     return span;
 }
 
@@ -98,7 +99,7 @@ export function flagBadges(e) {
     if (e.try_port_prediction === true) b.push({ label: 'Port-Pred', kind: 'default' });
     if (e.nat_udp_preferred_port > 0) b.push({ label: `NAT:${e.nat_udp_preferred_port}`, kind: 'default' });
     if (e.max_conns && e.max_conns > 0) b.push({ label: `max-conns:${e.max_conns}`, kind: 'default' });
-    if (e.stun_server) b.push({ label: `stun:${escapeHtml(e.stun_server)}`, kind: 'default' });
+    if (e.stun_server) b.push({ label: `stun:${e.stun_server}`, kind: 'default' });
     b.push(...shieldBadges(e));
     return b;
 }
@@ -250,7 +251,7 @@ export function table(headers, rows) {
     const tr = document.createElement('tr');
     headers.forEach(h => {
         const th = document.createElement('th');
-        th.textContent = escapeHtml(h);
+        th.textContent = h;
         tr.appendChild(th);
     });
     thead.appendChild(tr);
@@ -265,7 +266,7 @@ export function table(headers, rows) {
             if (val instanceof HTMLElement) {
                 td.appendChild(val);
             } else {
-                td.textContent = escapeHtml(String(val ?? ''));
+                td.textContent = String(val ?? '');
             }
             tr.appendChild(td);
         });

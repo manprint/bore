@@ -224,7 +224,7 @@ export default {
                 const boreTrans = document.createElement('div');
                 boreTrans.className = 'count-row';
                 boreTrans.innerHTML = `
-                    <span class="count-label" style="padding-left: 1.5rem;">Bore</span>
+                    <span class="count-label count-part">Bore</span>
                     <span class="count-value">${escapeHtml(String(data.transport_bore ?? 0))}</span>
                 `;
                 countsList.appendChild(boreTrans);
@@ -234,7 +234,7 @@ export default {
                 const sshTrans = document.createElement('div');
                 sshTrans.className = 'count-row';
                 sshTrans.innerHTML = `
-                    <span class="count-label" style="padding-left: 1.5rem;">SSH</span>
+                    <span class="count-label count-part">SSH</span>
                     <span class="count-value">${escapeHtml(String(data.transport_ssh ?? 0))}</span>
                 `;
                 countsList.appendChild(sshTrans);

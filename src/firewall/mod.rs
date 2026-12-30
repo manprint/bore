@@ -14,20 +14,23 @@ mod config;
 mod events;
 mod geo;
 mod guard;
+mod history;
 mod http;
 mod limiter;
+mod memory;
 mod net;
 mod path;
 mod policy;
 mod port;
 mod store;
+mod traffic;
 pub mod update;
 mod view;
 pub mod waf;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -46,8 +49,11 @@ pub(crate) use view::{Active, Filter, Question, Shielded};
 
 use config::Mode;
 use events::{Attempt, Events, Log, Outcome};
+use history::History;
+use memory::{Known, Memory};
 use policy::{Applying, Policy, Refusal, Source};
 use store::{Change, Ruleset, Store};
+use traffic::Traffic;
 
 /// How often the directory is looked at. A change counts after two looks.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
@@ -60,7 +66,8 @@ pub struct FirewallConfig {
     /// Data that came with bore (countries, address lists), for what the
     /// directory does not have.
     pub data: Option<PathBuf>,
-    /// Where to write `firewall.log`.
+    /// Where to keep what happened: `firewall.log` and, for the next start,
+    /// `traffic.json` and `history.json`.
     pub log: Option<PathBuf>,
 }
 
@@ -69,6 +76,18 @@ pub struct Firewall {
     config: FirewallConfig,
     rules: watch::Sender<Arc<Ruleset>>,
     events: Events,
+    traffic: Traffic,
+    history: History,
+    /// `None` when nothing is kept.
+    keeper: Mutex<Option<Keeper>>,
+}
+
+/// The files that outlive the server.
+struct Keeper {
+    log: Log,
+    memory: Memory,
+    /// When `memory` was last written.
+    written: Option<Instant>,
 }
 
 impl Firewall {
@@ -76,13 +95,23 @@ impl Firewall {
     /// used. A directory that is not there is an error.
     pub async fn start(config: FirewallConfig) -> Result<Arc<Self>> {
         let events = Events::default();
-        let mut log = None;
+        let (mut traffic, mut history, mut bans) = <(Traffic, History, Vec<_>)>::default();
+        let mut keeper = None;
         if let Some(dir) = &config.log {
-            let opened = Log::open(dir, &events);
-            log =
-                Some(opened.with_context(|| {
-                    format!("cannot write the firewall log in {}", dir.display())
-                })?);
+            let log = Log::open(dir, &events)
+                .with_context(|| format!("cannot write the firewall log in {}", dir.display()))?;
+            let known = Memory::open(dir);
+            keeper = Some(Keeper {
+                log,
+                memory: known.memory,
+                written: None,
+            });
+            Known {
+                traffic,
+                history,
+                bans,
+                ..
+            } = known;
         }
         let (store, rules, changes) = Store::open(&config.dir, config.data.as_deref())
             .context("the firewall directory (--firewall-dir)")?;
@@ -91,16 +120,38 @@ impl Firewall {
             warn!(dir = %config.dir.display(), "the firewall has no rules yet: nothing is restricted");
         }
         report(&changes);
+        rules.restore_bans(&bans);
         let firewall = Arc::new(Firewall {
             config,
             rules: watch::Sender::new(Arc::new(rules)),
             events,
+            traffic,
+            history,
+            keeper: Mutex::new(keeper),
         });
         tokio::spawn(follow(Arc::downgrade(&firewall), store));
-        if let Some(log) = log {
-            tokio::spawn(save(Arc::downgrade(&firewall), log));
-        }
+        tokio::spawn(save(Arc::downgrade(&firewall)));
         Ok(firewall)
+    }
+
+    /// Keep what happened. The numbers are written less often than the events,
+    /// unless it is the `last` time.
+    fn save(&self, last: bool) -> Result<()> {
+        let new_days = self.history.close(&self.events, &self.traffic);
+        let mut keeper = self.keeper.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(keeper) = keeper.as_mut() else {
+            return Ok(());
+        };
+        let logged = keeper.log.save(&self.events);
+        let recent = |at: &Instant| at.elapsed() < memory::INTERVAL;
+        if last || new_days || !keeper.written.as_ref().is_some_and(recent) {
+            keeper.written = Some(Instant::now());
+            let bans = self.rules().bans_to_save();
+            keeper
+                .memory
+                .save(&self.traffic, &self.history, bans, new_days)?;
+        }
+        Ok(logged?)
     }
 
     pub(crate) fn rules(&self) -> Arc<Ruleset> {
@@ -123,7 +174,13 @@ impl Firewall {
         let policy = rules.of(pass.target.kind, &pass.target.name);
         let refusal = policy.and_then(|policy| {
             let source = rules.source(ip);
-            self.judge(policy, &pass.target, &source, None).err()
+            let refusal = self.judge(policy, &pass.target, &source, None).err();
+            let comings = self.traffic.of(&pass.target);
+            comings.came(&source);
+            if refusal.is_some() {
+                comings.refused(&source);
+            }
+            refusal
         });
         Asked {
             pass,
@@ -196,6 +253,15 @@ impl Firewall {
             rule,
             outcome: how,
         });
+    }
+}
+
+/// The server stops: what came in the last minute is not lost.
+impl Drop for Firewall {
+    fn drop(&mut self) {
+        if let Err(err) = self.save(true) {
+            warn!(%err, "what the firewall remembers cannot be written");
+        }
     }
 }
 
@@ -330,8 +396,8 @@ fn report(changes: &[Change]) {
     }
 }
 
-/// Keep the log file up to date with the events.
-async fn save(firewall: Weak<Firewall>, mut log: Log) {
+/// Keep the files up to date with what happens.
+async fn save(firewall: Weak<Firewall>) {
     let mut tick = tokio::time::interval(events::LOG_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut failing = false;
@@ -340,17 +406,13 @@ async fn save(firewall: Weak<Firewall>, mut log: Log) {
         let Some(firewall) = firewall.upgrade() else {
             return;
         };
-        let saved = tokio::task::spawn_blocking(move || {
-            let result = log.save(&firewall.events);
-            (log, result)
-        });
-        let (back, result) = match saved.await {
-            Ok(saved) => saved,
+        let saved = tokio::task::spawn_blocking(move || firewall.save(false));
+        let result = match saved.await {
+            Ok(result) => result,
             Err(err) => return stopped(&err, "its events are not written to the log any more"),
         };
-        log = back;
         if let (Err(err), false) = (&result, failing) {
-            warn!(%err, "the firewall log cannot be written");
+            warn!(%err, "what the firewall remembers cannot be written");
         }
         failing = result.is_err();
     }
@@ -378,6 +440,9 @@ impl Firewall {
             },
             rules: watch::Sender::new(Arc::new(rules)),
             events: Events::default(),
+            traffic: Traffic::default(),
+            history: History::default(),
+            keeper: Mutex::default(),
         }
     }
 }

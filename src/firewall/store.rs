@@ -129,6 +129,8 @@ pub(crate) struct FileReport {
     pub(crate) loaded: SystemTime,
     /// The rules in force, as written.
     pub(crate) says: Option<Says>,
+    /// The file as it is now: with a mistake, not what is in force.
+    pub(crate) text: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -836,6 +838,7 @@ impl Store {
                 error: file.error.clone(),
                 loaded: in_force.map_or(SystemTime::UNIX_EPOCH, |f| f.loaded),
                 says: in_force.map(|f| f.says.clone()),
+                text: file.source.1.as_deref().ok().map(Arc::from),
             });
         }
         ruleset

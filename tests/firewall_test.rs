@@ -1517,11 +1517,116 @@ async fn the_dashboard_tells_about_the_firewall() -> Result<()> {
     Ok(())
 }
 
+/// Everything that comes is counted once, whichever door it takes and whatever
+/// rules it meets: that is what the refusals are compared with.
+#[tokio::test]
+async fn everything_that_comes_is_counted() -> Result<()> {
+    let shop = "# ours\n\
+                mode: monitor\n\
+                deny: [country:FR]\n\
+                waf:\n\
+                \x20 core: {action: block, rules: {NoUserAgent_HEADER: disabled}}\n\
+                \x20 known-bad-inputs: block\n";
+    let files = [
+        ("vhosts/shop.yml", shop),
+        ("vhosts/_default.yml", "allow: [country:IT]"),
+        ("ports/_default.yml", "allow: [country:IT]"),
+    ];
+    let bench = Bench::start(&files).await?;
+    let seen = bench.vhost("shop").await?;
+    bench.vhost("blog").await?;
+    for door in DOORS {
+        // Three requests on one connection, each of them counted.
+        let mut stream = bench.knock(ITALY, door, SHOP).await?;
+        for path in ["/", "/WEB-INF/x.log"] {
+            let answer = ask(&mut stream, &get(SHOP, path)).await?;
+            assert_eq!(answer.status, 200, "{door:?} {path}");
+        }
+        // Its head and its body both meet rules: still one request.
+        let body = "x=../../../etc/passwd";
+        let form = format!(
+            "POST /WEB-INF/x HTTP/1.1\r\nHost: {SHOP}\r\nUser-Agent: a\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(ask(&mut stream, &form).await?.status, 200, "{door:?}");
+        assert_eq!(bench.status(FRANCE, door, "shop", "/").await?, 200);
+        assert_eq!(bench.status(FRANCE, door, "blog", "/").await?, 403);
+    }
+    assert_eq!(taken(&seen).len(), 4 * DOORS.len());
+    let doors = DOORS.len() as u64;
+
+    let vhosts = bench.api("firewall/vhosts?hours=1").await?;
+    let of = |name: &str| {
+        let all = vhosts["components"].as_array().unwrap().iter();
+        all.clone().find(|one| one["name"] == name).cloned()
+    };
+    let (shop_line, blog) = (of("shop").unwrap(), of("blog").unwrap());
+    assert_eq!(shop_line["came"], 4 * doors);
+    assert_eq!(shop_line["refused"], 3 * doors);
+    assert_eq!(shop_line["visitors"], 2);
+    assert_eq!(shop_line["here"], true);
+    assert_eq!(blog["file"], "vhosts/_default.yml");
+    assert_eq!(blog["own_file"], false);
+    assert_eq!(blog["refused"], doors);
+
+    let detail = bench
+        .api("firewall/detail?kind=vhost&name=shop&hours=1")
+        .await?;
+    assert_eq!(detail["came"], 4 * doors);
+    assert_eq!(detail["refused"], 3 * doors);
+    assert_eq!(detail["file"]["text"], shop);
+    assert_eq!(detail["provider"]["subdomain"], "shop");
+    let of_body = "kind=vhost&name=shop&text=GenericLFI_BODY";
+    assert_eq!(bench.event(of_body).await?["count"], doors);
+    // A site that is not there now can be asked about too.
+    let gone = bench.api("firewall/detail?kind=vhost&name=gone").await?;
+    assert_eq!(gone["file"]["file"], "vhosts/_default.yml");
+    assert!(gone.get("provider").is_none(), "{gone}");
+    assert_eq!(
+        bench.api_from(HOME, "firewall/detail").await?.status,
+        400,
+        "which one?"
+    );
+
+    // Connections, where nobody tells requests apart.
+    let echo = echo_service().await?;
+    let client = bench.client(echo, 0).await?;
+    let port = client.remote_port();
+    tokio::spawn(client.listen());
+    assert!(echoes(&mut connect(ITALY, port).await?).await);
+    assert!(closes(&mut connect(FRANCE, port).await?).await);
+    let detail = bench
+        .api(&format!("firewall/detail?kind=port&name={port}"))
+        .await?;
+    assert_eq!(
+        (&detail["came"], &detail["refused"]),
+        (&2.into(), &1.into())
+    );
+
+    let rules = bench.api("firewall").await?;
+    let files = rules["files"].as_array().unwrap().iter();
+    let protects: Vec<_> = files.filter_map(|file| file.get("protects")).collect();
+    let port = port.to_string();
+    assert_eq!(
+        protects,
+        [&serde_json::json!(["blog"]), &serde_json::json!([port])]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_server_without_a_firewall_says_so() -> Result<()> {
     let bench = Bench::start_with(&[], |setup| setup.firewall = false).await?;
     bench.vhost("shop").await?;
-    for path in ["firewall", "firewall/events", "firewall/summary"] {
+    for path in [
+        "firewall",
+        "firewall/events",
+        "firewall/summary",
+        "firewall/history",
+        "firewall/vhosts",
+        "firewall/detail",
+    ] {
         let view = bench.api(path).await?;
         assert_eq!(view, serde_json::json!({ "enabled": false }), "{path}");
     }
@@ -1604,5 +1709,51 @@ async fn the_log_brings_events_back_after_a_restart() -> Result<()> {
     let event = again.event("name=shop").await?;
     assert_eq!(event["request"], "GET /a");
     assert_eq!(event["count"], 3);
+    Ok(())
+}
+
+/// `docker stop`: what came in the last minute is there when the server is back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_is_told_to_stop_writes_what_it_knows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (rules, log) = (dir.path().join("rules"), dir.path().join("log"));
+    std::fs::create_dir(&rules)?;
+    std::fs::write(rules.join("admin.yml"), "mode: monitor\ndeny: [any]\n")?;
+    for came in [3, 6] {
+        let port = free_port().await?;
+        let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_bore"))
+            .args(["server", "--bind-addr", HOME, "--bind-tunnels", HOME])
+            .args(["--control-port", &port.to_string()])
+            .args(["--admin-token", "a-token-that-is-long-enough-for-bore"])
+            .arg("--firewall-dir")
+            .arg(&rules)
+            .arg("--firewall-log")
+            .arg(&log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        web::wait_port(port, true).await;
+        for _ in 0..3 {
+            let mut stream = connect(HOME, port).await?;
+            let answer = ask(&mut stream, &get("dashboard", "/admin/status")).await?;
+            assert_eq!(answer.status, 200);
+        }
+        let told = std::process::Command::new("kill")
+            .args(["-TERM", &server.id().to_string()])
+            .status()?;
+        assert!(told.success());
+        let ended = tokio::task::spawn_blocking(move || server.wait()).await??;
+        assert!(ended.success(), "{ended}");
+
+        let saved = std::fs::read(log.join("traffic.json"))?;
+        let saved: serde_json::Value = serde_json::from_slice(&saved)?;
+        let admin = &saved["components"][0];
+        assert_eq!(admin["kind"], "admin", "{saved}");
+        assert_eq!(admin["visitors"][HOME]["came"], came, "{saved}");
+        assert_eq!(admin["visitors"][HOME]["refused"], came, "{saved}");
+        let events = std::fs::read_to_string(log.join("firewall.log"))?;
+        assert!(events.contains("would-block"), "{events}");
+    }
     Ok(())
 }

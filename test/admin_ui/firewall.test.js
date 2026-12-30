@@ -198,8 +198,8 @@ test('events are asked for with the filters in use', async () => {
     await view.update(rules());
     find(root, 'BUTTON', 'Events').dispatch('click');
     await settle();
-    assert.equal(asked.at(-1), '/admin/api/v1/firewall/events?hours=24');
-    assert.match(words(root), /9000 attempts in 700 rows, of which the latest 1 are here/);
+    assert.equal(asked.at(-1), '/admin/api/v1/firewall/events?hours=24&limit=40');
+    assert.match(words(root), /1–1 of 700 rows, 9,000 attempts in all/);
     assert.match(words(root), /US United States/);
 
     const [period, outcome] = all(root).filter((e) => e.tagName === 'SELECT');
@@ -208,7 +208,7 @@ test('events are asked for with the filters in use', async () => {
     outcome.value = 'would-block';
     outcome.dispatch('change');
     await settle();
-    assert.equal(asked.at(-1), '/admin/api/v1/firewall/events?hours=168&outcome=would-block');
+    assert.equal(asked.at(-1), '/admin/api/v1/firewall/events?hours=168&outcome=would-block&limit=40');
 });
 
 test('a refresh keeps the tab and what is being written', async () => {

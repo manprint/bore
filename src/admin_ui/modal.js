@@ -16,10 +16,10 @@
  *   - Arrays → joined with ', '
  *   - null/undefined → '—'
  *   - `client_version` (+ `client_version_status`) → one "Client Version" row
- *   - Other → escaped string
+ *   - Other → text, as it is
  */
 
-import { fmtBytes, fmtDuration, badge, escapeHtml, versionCell } from './ui.js';
+import { fmtBytes, fmtDuration, badge, versionCell } from './ui.js';
 
 let _currentOverlay = null;
 
@@ -80,7 +80,7 @@ export function openModal(title, rows) {
 
     const titleEl = document.createElement('h2');
     titleEl.className = 'modal-title';
-    titleEl.textContent = escapeHtml(title);
+    titleEl.textContent = title;
     header.appendChild(titleEl);
 
     const closeBtn = document.createElement('button');
@@ -98,14 +98,14 @@ export function openModal(title, rows) {
     const dl = document.createElement('dl');
     rows.forEach(row => {
         const dt = document.createElement('dt');
-        dt.textContent = escapeHtml(row.label);
+        dt.textContent = row.label;
         dl.appendChild(dt);
 
         const dd = document.createElement('dd');
         if (row.value instanceof HTMLElement) {
             dd.appendChild(row.value);
         } else {
-            dd.textContent = escapeHtml(String(row.value ?? '—'));
+            dd.textContent = String(row.value ?? '—');
         }
         dl.appendChild(dd);
     });
@@ -172,13 +172,13 @@ export function detailRows(obj) {
         } else if (Array.isArray(value)) {
             // Special case: [[k,v], [k,v], ...] header pairs → render as key: value
             if (value.length > 0 && Array.isArray(value[0]) && value[0].length === 2) {
-                formatted = value.map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(v)}`).join('; ');
+                formatted = value.map(([k, v]) => `${k}: ${v}`).join('; ');
             } else {
                 // Regular array → join with ', '
-                formatted = value.map(v => escapeHtml(String(v))).join(', ');
+                formatted = value.map(v => String(v)).join(', ');
             }
         } else {
-            formatted = escapeHtml(String(value));
+            formatted = String(value);
         }
 
         rows.push({ label, value: formatted });

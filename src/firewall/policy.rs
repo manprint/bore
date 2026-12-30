@@ -245,6 +245,13 @@ impl Policy {
         &self.zones[self.zones.len() - 1]
     }
 
+    /// The WAF rules on in each path of the file, folded and without the final
+    /// slash, with what is above it; the whole component first.
+    pub(crate) fn waf_by_path(&self) -> impl Iterator<Item = (&str, Option<&Actions>)> {
+        let zones = self.zones.iter().rev();
+        zones.map(|zone| (&*zone.path, zone.waf.as_ref().map(|waf| waf.actions())))
+    }
+
     /// What applies to each reading of a path, once.
     pub(crate) fn zones(&self, readings: &[String]) -> Vec<&Zone> {
         let mut found: Vec<&Zone> = Vec::with_capacity(1);
@@ -338,6 +345,21 @@ impl Policy {
     pub(crate) fn bans(&self, now: Instant) -> Vec<(Caller, Duration)> {
         let bans = self.counters.bans(now).into_iter();
         bans.map(|(who, until)| (who, until - now)).collect()
+    }
+
+    /// Keep `source` out for `left` more, as an earlier server did.
+    pub(crate) fn restore_ban(
+        &self,
+        name: &Arc<str>,
+        source: &Source,
+        left: Duration,
+        now: Instant,
+    ) {
+        if let Some(ban) = self.ban.as_ref().filter(|_| self.may_ban(source)) {
+            let until = now + left.min(ban.config.lasts);
+            self.counters
+                .restore(caller(name, source), &ban.config, until, now);
+        }
     }
 }
 

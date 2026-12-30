@@ -2,7 +2,7 @@
  * Tunnels panel: public tunnels table.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, badge, versionCell } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, badge, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -47,15 +47,15 @@ export default {
                 : path;
 
             const row = {
-                'Port': escapeHtml(String(tunnel.public_port ?? 'N/A')),
-                'Peer': escapeHtml(tunnel.peer ?? 'N/A'),
+                'Port': String(tunnel.public_port ?? 'N/A'),
+                'Peer': tunnel.peer ?? 'N/A',
                 'Client Version': versionCell(tunnel),
                 'Flags': badgeCell(flagBadges(tunnel)),
                 'Path': badge(pathLabel, pathKind),
-                'Connections': escapeHtml(String(tunnel.active ?? 0)),
-                'Uptime': escapeHtml(fmtDuration(tunnel.uptime_secs)),
-                'TX': escapeHtml(fmtBytes(tunnel.relay_tx_bytes)),
-                'RX': escapeHtml(fmtBytes(tunnel.relay_rx_bytes)),
+                'Connections': String(tunnel.active ?? 0),
+                'Uptime': fmtDuration(tunnel.uptime_secs),
+                'TX': fmtBytes(tunnel.relay_tx_bytes),
+                'RX': fmtBytes(tunnel.relay_rx_bytes),
                 'Notes': notesCell(tunnel.notes, 40),
                 _entry: tunnel
             };

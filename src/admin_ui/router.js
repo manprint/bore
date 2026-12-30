@@ -50,7 +50,11 @@ export function setupRouter(registry) {
             }
         } catch (err) {
             shown = null;
-            view.innerHTML = `<p style="color:red">Error loading panel: ${err.message}</p>`;
+            const why = document.createElement('p');
+            why.className = 'error-message';
+            why.textContent = `Error loading panel: ${err.message}`;
+            view.innerHTML = '';
+            view.appendChild(why);
         }
     }
 

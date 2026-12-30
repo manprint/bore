@@ -110,6 +110,43 @@ C'era già nella 1.7.1 e non è stato toccato.
 - `tests/vhost_test.rs` aspetta che si liberi la porta di controllo del server di prima, non quella
   HTTP: ogni tanto un test trova `Address already in use`.
 
+## Dopo la 2.0.0: dashboard rivista (2026-12-30)
+
+Chiesta dopo le prime ore in produzione, con i dati veri davanti.
+
+| Che cosa non andava | Che cosa c'è ora |
+|---|---|
+| richieste illeggibili (`%E2%80%9D,1)%E2%80%A8%23If...`) | testo decodificato e che cosa cercavano (`request.js`); il testo registrato passa da 200 a 400 caratteri |
+| grafico senza legenda né numeri | `chart.js`: legenda, assi, ore, lettura di ogni barra, clic sugli eventi |
+| eventi senza pagine (500 righe insieme) | 40 per pagina, `limit` e `offset` lato server |
+| *every other vhost* non diceva quali | i nomi, in `protects` |
+| nessun modo di sapere quante richieste **passano** | `traffic.rs`: per componente, ora, paese, indirizzo. Senza, "98 da bloccare" non dice se sono tante |
+| niente su un sito solo | scheda *Vhosts*, sette pagine per sito |
+
+Errori trovati nel resto della dashboard, e corretti:
+
+- `badge`, `table`, il dettaglio di una riga e la configurazione passavano da `escapeHtml` un testo
+  messo con `textContent`: `object-src 'self'` si leggeva `object-src &#39;self&#39;`, due volte
+  nel dettaglio di un vhost.
+- *Last hour* contava ore intere nel riepilogo e secondi negli eventi: 7 contro 5 nello stesso
+  momento. Ora sono ore intere per entrambi.
+- Due rientri della pagina Metrics e l'errore di una sezione usavano `style=` nell'HTML, che la
+  CSP della dashboard blocca.
+- Le righe degli eventi arrivati nello stesso secondo non avevano un ordine fisso: con le pagine
+  una riga poteva ripetersi o sparire.
+
+Costo di `traffic.rs`, misurato contro il binario pubblicato della 2.0.0 (`ARMS=off,rules LOADS=32`, 6
+giri per parte, ordine alternato): la CPU in più dovuta alle regole passa dal 6,2% al 7,5%, cioè 0,3 µs
+per richiesta; latenza uguale entro il rumore. Con un solo mutex per componente era l'8,6%, con
+punte nel p99: da qui gli otto registri, dove si scrive nel primo libero. Senza firewall non cambia
+niente.
+
+**Persistenza.** Con `--firewall-log` un riavvio non fa perdere niente, salvo i limiti (`FW-17`):
+`traffic.json` (chi è arrivato in 7 giorni, i ban) ogni minuto e allo spegnimento, `history.json` (un
+anno di totali giornalieri, senza indirizzi) a mezzanotte UTC. Niente database: SQLite servirebbe
+solo per ricerche libere su mesi di eventi, e porterebbe codice C in ogni piattaforma. I giorni si
+ricavano dalle ore già ricordate, quindi non costano nulla per richiesta.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

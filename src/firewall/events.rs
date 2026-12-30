@@ -5,7 +5,7 @@
 //! most. Rows are limited, in total and for each address: past the limits an
 //! attack loses detail here, never its numbers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::net::IpAddr;
@@ -20,18 +20,19 @@ use super::config::Kind;
 use super::geo::Code;
 use crate::weblog::RotatingFileWriter;
 
-const HOUR: u64 = 3600;
+pub(super) const HOUR: u64 = 3600;
 /// How long an attempt is remembered.
 pub(crate) const REMEMBERED: u64 = 7 * 24 * HOUR;
 const MAX_ROWS: usize = 5000;
 /// Rows of one address in one hour.
 const MAX_ROWS_PER_IP: u32 = 200;
 /// Names counted apart in one hour. Some are chosen by who asks for them.
-const MAX_TARGETS: usize = 500;
+pub(super) const MAX_TARGETS: usize = 500;
 /// What stands for everything past a limit.
-const OTHERS: &str = "…";
-/// Longest text taken from a request.
-const MAX_TEXT: usize = 200;
+pub(super) const OTHERS: &str = "…";
+/// Longest text taken from a request: attacks are long, and what they want is
+/// often at the end.
+const MAX_TEXT: usize = 400;
 
 const LOG_NAME: &str = "firewall.log";
 const LOG_FILES: usize = 5;
@@ -39,6 +40,56 @@ const LOG_SIZE: u64 = 20 * 1024 * 1024;
 /// Lines written at a time: a flood waits its turn in memory, already grouped.
 const MAX_LINES: usize = 500;
 pub(crate) const LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whole hours. Some numbers are only known by the hour: if others were to the
+/// second, the two would not add up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Period {
+    /// Hours since 1970; the last one is not part of it.
+    first: u64,
+    end: u64,
+}
+
+impl Period {
+    /// From the hour that a time is in, in seconds since 1970.
+    pub(crate) fn since(seconds: u64) -> Self {
+        Period {
+            first: seconds / HOUR,
+            end: u64::MAX,
+        }
+    }
+
+    /// A day of UTC, by its number since 1970.
+    pub(crate) fn of_day(day: u64) -> Self {
+        Period {
+            first: day * 24,
+            end: (day + 1) * 24,
+        }
+    }
+
+    /// Up to a time, when it is not up to now.
+    pub(crate) fn until(self, seconds: Option<u64>) -> Self {
+        Period {
+            end: seconds.map_or(self.end, |seconds| seconds.div_ceil(HOUR)),
+            ..self
+        }
+    }
+
+    pub(crate) fn hours(&self) -> std::ops::Range<u64> {
+        self.first..self.end.max(self.first)
+    }
+
+    /// When it starts, in seconds since 1970.
+    pub(crate) fn start(&self) -> u64 {
+        self.first * HOUR
+    }
+}
+
+impl From<u64> for Period {
+    fn from(since: u64) -> Self {
+        Period::since(since)
+    }
+}
 
 /// What someone tried to enter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,7 +121,7 @@ pub(crate) enum Outcome {
 }
 
 /// How many attempts had each outcome.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Counts {
     pub(crate) blocked: u64,
     pub(crate) would_block: u64,
@@ -79,7 +130,11 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    fn add(&mut self, outcome: Outcome, count: u64) {
+    pub(crate) fn total(&self) -> u64 {
+        self.blocked + self.would_block + self.counted + self.closed
+    }
+
+    pub(crate) fn add(&mut self, outcome: Outcome, count: u64) {
         *match outcome {
             Outcome::Blocked => &mut self.blocked,
             Outcome::WouldBlock => &mut self.would_block,
@@ -88,7 +143,7 @@ impl Counts {
         } += count;
     }
 
-    fn add_all(&mut self, other: &Counts) {
+    pub(crate) fn add_all(&mut self, other: &Counts) {
         self.blocked += other.blocked;
         self.would_block += other.would_block;
         self.counted += other.counted;
@@ -243,7 +298,7 @@ pub(crate) struct Events {
 
 impl Events {
     #[cfg(test)]
-    fn add(&self, attempt: Attempt, at: u64, count: u64) {
+    pub(super) fn add(&self, attempt: Attempt, at: u64, count: u64) {
         self.book().add(attempt, at, count, false);
     }
 
@@ -256,12 +311,16 @@ impl Events {
         self.book().add(attempt, now(), 1, false);
     }
 
-    /// Rows seen at or after `since`, latest first.
-    pub(crate) fn rows(&self, since: u64, wanted: impl Fn(&Attempt) -> bool) -> Vec<Row> {
+    /// Rows of a period, latest first.
+    pub(crate) fn rows(
+        &self,
+        period: impl Into<Period>,
+        wanted: impl Fn(&Attempt) -> bool,
+    ) -> Vec<Row> {
         let mut rows: HashMap<Attempt, Row> = HashMap::new();
-        for (_, hour) in self.book().hours.range(since / HOUR..) {
+        for (_, hour) in self.book().hours.range(period.into().hours()) {
             for (attempt, seen) in &hour.rows {
-                if seen.last < since || !wanted(attempt) {
+                if !wanted(attempt) {
                     continue;
                 }
                 rows.entry(attempt.clone())
@@ -279,14 +338,24 @@ impl Events {
             }
         }
         let mut rows: Vec<Row> = rows.into_values().collect();
-        rows.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| b.count.cmp(&a.count)));
+        // To the last detail: pages are parts of one order.
+        rows.sort_by(|a, b| {
+            let by_time = b.last.cmp(&a.last).then_with(|| b.first.cmp(&a.first));
+            let by_count = by_time.then_with(|| b.count.cmp(&a.count));
+            let (one, other) = (&a.attempt, &b.attempt);
+            by_count
+                .then_with(|| one.ip.cmp(&other.ip))
+                .then_with(|| one.request.cmp(&other.request))
+                .then_with(|| one.rule.cmp(&other.rule))
+                .then_with(|| one.target.name.cmp(&other.target.name))
+        });
         rows
     }
 
-    /// How many attempts of each outcome, in whole hours from the one of `since`.
-    pub(crate) fn counts(&self, since: u64, of: impl Fn(&Target) -> bool) -> Counts {
+    /// How many attempts of each outcome.
+    pub(crate) fn counts(&self, period: impl Into<Period>, of: impl Fn(&Target) -> bool) -> Counts {
         let mut total = Counts::default();
-        for (_, hour) in self.book().hours.range(since / HOUR..) {
+        for (_, hour) in self.book().hours.range(period.into().hours()) {
             for (_, counts) in hour.targets.iter().filter(|(target, _)| of(target)) {
                 total.add_all(counts);
             }
@@ -295,24 +364,43 @@ impl Events {
     }
 
     /// [`Events::counts`] hour by hour, the hours without any left out.
-    pub(crate) fn by_hour(&self, since: u64) -> Vec<(u64, Counts)> {
+    pub(crate) fn by_hour(&self, period: impl Into<Period>) -> Vec<(u64, Counts)> {
+        self.by_hour_of(period.into(), |_| true)
+    }
+
+    /// The same, of some targets.
+    pub(crate) fn by_hour_of(
+        &self,
+        period: Period,
+        of: impl Fn(&Target) -> bool,
+    ) -> Vec<(u64, Counts)> {
         let book = self.book();
-        let hours = book.hours.range(since / HOUR..);
+        let hours = book.hours.range(period.hours());
         hours
             .map(|(hour, data)| {
                 let mut total = Counts::default();
-                data.targets
-                    .values()
-                    .for_each(|counts| total.add_all(counts));
+                for (_, counts) in data.targets.iter().filter(|(target, _)| of(target)) {
+                    total.add_all(counts);
+                }
                 (hour * HOUR, total)
             })
+            .filter(|(_, total)| *total != Counts::default())
+            .collect()
+    }
+
+    /// Everything that someone tried to enter.
+    pub(crate) fn targets(&self, period: Period) -> HashSet<Target> {
+        let book = self.book();
+        let hours = book.hours.range(period.hours());
+        hours
+            .flat_map(|(_, hour)| hour.targets.keys().cloned())
             .collect()
     }
 
     /// Attempts by country, most first.
-    pub(crate) fn by_country(&self, since: u64) -> Vec<(Option<Code>, u64)> {
+    pub(crate) fn by_country(&self, period: impl Into<Period>) -> Vec<(Option<Code>, u64)> {
         let mut countries: HashMap<Option<Code>, u64> = HashMap::new();
-        for (_, hour) in self.book().hours.range(since / HOUR..) {
+        for (_, hour) in self.book().hours.range(period.into().hours()) {
             for (country, count) in &hour.countries {
                 *countries.entry(*country).or_default() += count;
             }

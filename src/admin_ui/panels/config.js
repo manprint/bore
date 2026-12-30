@@ -2,7 +2,7 @@
  * Config panel: server startup configuration (sanitized).
  */
 
-import { badge, escapeHtml } from '../ui.js';
+import { badge } from '../ui.js';
 
 // Byte counts should read in MiB, match sibling udp_*_window values.
 const BYTE_KEYS = new Set(['udp_socket_send_buffer', 'udp_socket_recv_buffer']);
@@ -58,7 +58,7 @@ function renderHeaderMap(valEl, map) {
     for (const name of names) {
         const line = document.createElement('div');
         line.className = 'config-subvalue';
-        line.textContent = escapeHtml(`${name}: ${map[name]}`);
+        line.textContent = `${name}: ${map[name]}`;
         valEl.appendChild(line);
     }
 }
@@ -78,9 +78,7 @@ function renderReservations(valEl, list) {
         const resp = res.response_headers ? Object.keys(res.response_headers).length : 0;
         const line = document.createElement('div');
         line.className = 'config-subvalue';
-        line.textContent = escapeHtml(
-            `${res.subdomain} \u2192 ${res.client_id} (${req} req / ${resp} resp headers)`
-        );
+        line.textContent = `${res.subdomain} \u2192 ${res.client_id} (${req} req / ${resp} resp headers)`;
         valEl.appendChild(line);
     }
 }
@@ -128,7 +126,7 @@ export default {
 
             const keyEl = document.createElement('div');
             keyEl.className = 'config-key';
-            keyEl.textContent = escapeHtml(PRETTY_LABELS[key] || key);
+            keyEl.textContent = PRETTY_LABELS[key] || key;
 
             const valEl = document.createElement('div');
             valEl.className = 'config-value';
@@ -144,11 +142,11 @@ export default {
                     valEl.textContent = '—';
                 }
             } else if (BYTE_KEYS.has(key) && typeof value === 'number') {
-                valEl.textContent = escapeHtml(fmtMiB(value));
+                valEl.textContent = fmtMiB(value);
             } else if (typeof value === 'boolean') {
                 valEl.appendChild(badge(value ? 'Yes' : 'No', value ? 'success' : 'default'));
             } else {
-                valEl.textContent = escapeHtml(String(value));
+                valEl.textContent = String(value);
             }
 
             row.appendChild(keyEl);
@@ -172,7 +170,7 @@ export default {
 
             const keyEl = document.createElement('div');
             keyEl.className = 'config-key';
-            keyEl.textContent = escapeHtml(PRETTY_LABELS[key] || key);
+            keyEl.textContent = PRETTY_LABELS[key] || key;
 
             const valEl = document.createElement('div');
             valEl.className = 'config-value';
@@ -182,7 +180,7 @@ export default {
             } else if (typeof value === 'boolean') {
                 valEl.appendChild(badge(value ? 'Yes' : 'No', value ? 'success' : 'default'));
             } else {
-                valEl.textContent = escapeHtml(String(value));
+                valEl.textContent = String(value);
             }
 
             row.appendChild(keyEl);

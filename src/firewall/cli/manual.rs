@@ -277,21 +277,31 @@ fn the_table_of_the_rules_has_them_all_with_true_examples() {
 /// The words of the dashboard are the ones it uses.
 #[test]
 fn the_dashboard_is_described_with_its_own_words() {
-    let panel = include_str!("../../admin_ui/panels/firewall.js");
-    let mut words = 0;
+    let words = include_str!("../../admin_ui/firewall/pieces.js");
+    let pages = include_str!("../../admin_ui/firewall/vhosts.js");
+    let mut found = [0; 2];
     for section in sections() {
         for table in &section.tables {
-            if !table[0][0].starts_with("Stato di") && !table[0][0].starts_with("Esito di") {
+            let of_vhosts = table[0][0] == "Pagina";
+            if !of_vhosts
+                && !table[0][0].starts_with("Stato di")
+                && !table[0][0].starts_with("Esito di")
+            {
                 continue;
             }
             for row in &table[1..] {
-                let label = format!("label: '{}'", row[0].trim_matches('*'));
-                assert!(panel.contains(&label), "{label}");
-                words += 1;
+                let word = row[0].trim_matches('*');
+                let (label, page) = if of_vhosts {
+                    (format!("', '{word}']"), pages)
+                } else {
+                    (format!("label: '{word}'"), words)
+                };
+                assert!(page.contains(&label), "{label}");
+                found[usize::from(of_vhosts)] += 1;
             }
         }
     }
-    assert_eq!(words, 9);
+    assert_eq!(found, [9, 8]);
 }
 
 /// Every link inside the page leads somewhere.

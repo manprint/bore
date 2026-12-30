@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -298,6 +299,229 @@ fn the_summary_puts_the_most_frequent_first() {
         .map(|hour| hour["blocked"].as_u64().unwrap())
         .sum();
     assert_eq!(blocked, 78);
+}
+
+/// Pages are parts of one order, and what is asked for by the hour adds up.
+#[test]
+fn events_come_in_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &[]);
+    for n in 0..95 {
+        let ip = format!("6.6.0.{n}");
+        record(&firewall, &ip, vhost("avic"), "GET /", Outcome::Blocked);
+    }
+    let page = |query: &str| json(firewall.events_view(&Filter::parse(query).unwrap()));
+    let ips = |page: &Value| -> Vec<String> {
+        let rows = page["rows"].as_array().unwrap().iter();
+        rows.map(|row| row["ip"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut all = Vec::new();
+    for (offset, rows) in [(0, 40), (40, 40), (80, 15), (120, 0)] {
+        let page = page(&format!("limit=40&offset={offset}"));
+        assert_eq!(page["found"], 95);
+        assert_eq!(page["attempts"], 95);
+        assert_eq!(ips(&page).len(), rows);
+        all.extend(ips(&page));
+    }
+    assert_eq!(all, ips(&page("")), "the same order, whole");
+    // The hours of a bar of the chart, and those before it.
+    let hour = now() / HOUR * HOUR;
+    let of = |query: String| page(&query)["found"].as_u64().unwrap();
+    let now = of(format!("since={hour}"));
+    let before = of(format!("since=0&until={hour}"));
+    assert_eq!(now + before, 95);
+    assert_eq!(page("hours=1")["since"].as_u64().unwrap() % HOUR, 0);
+}
+
+#[test]
+fn a_request_is_found_as_it_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &[]);
+    let request = "GET /(X(A))/x:%E2%80%9D,1)%E2%80%A8%23If%20P=0";
+    record(
+        &firewall,
+        "6.6.6.6",
+        vhost("avic"),
+        request,
+        Outcome::Blocked,
+    );
+    for (text, found) in [
+        ("%23if%20p", 1),
+        ("%23If+P", 1),
+        ("%2523If", 1),
+        ("if p=1", 0),
+    ] {
+        let filter = Filter::parse(&format!("text={text}")).unwrap();
+        assert_eq!(firewall.events_view(&filter).found, found, "{text}");
+    }
+}
+
+/// The detail of a vhost: its file, what applies where, and what happened.
+#[test]
+fn a_vhost_is_told_in_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "# note\nmode: monitor\ndeny: [country:US]\nrate-limit: 100/1m\n\
+                waf: {known-bad-inputs: block, core: count}\n\
+                paths:\n\
+                \x20 - { path: /admin/deep/, deny: [198.51.100.9], waf: {core: block} }\n\
+                \x20 - { path: /admin, allow: [private], status: 404, rate-limit: 5/1m }\n";
+    let text = text.replace("100/1m", "{requests: 100, per: 1m}");
+    let text = text.replace("5/1m", "{requests: 5, per: 1m}");
+    let firewall = Arc::new(firewall(
+        dir.path(),
+        &[
+            ("vhosts/avic.yml", &text),
+            ("vhosts/_default.yml", "waf: count"),
+        ],
+    ));
+    let ask = |ip: &str, path: &str| {
+        let peer = std::net::SocketAddr::new(ip.parse().unwrap(), 1);
+        let head = format!("GET {path} HTTP/1.1\r\nHost: a\r\nUser-Agent: Mozilla\r\n\r\n");
+        let read = head.as_bytes();
+        assert!(crate::firewall::admit(Some(&firewall), vhost("avic"), peer, None, read).is_ok());
+    };
+    ask("10.0.0.1", "/");
+    ask("10.0.0.1", "/admin");
+    ask("198.51.100.9", "/");
+    ask("198.51.100.9", "/admin");
+    ask("6.6.6.6", "/");
+    // One request that meets two rules, and is one.
+    ask("10.0.0.1", "/WEB-INF/x.log");
+
+    let filter = Filter::parse("kind=vhost&name=AVIC").unwrap();
+    let view = json(firewall.detail_view(&filter.target().unwrap(), &filter));
+    assert_eq!(view["came"], 6);
+    assert_eq!(view["refused"], 3);
+    assert_eq!(view["file"]["file"], "vhosts/avic.yml");
+    assert_eq!(view["file"]["own_file"], true);
+    assert_eq!(view["file"]["state"], "monitoring");
+    assert_eq!(view["file"]["text"], text);
+
+    let zone = |at: usize| {
+        let zone = &view["zones"][at];
+        let keys = ["path", "status", "allow", "deny", "rate_limits"];
+        keys.map(|key| zone[key].clone())
+    };
+    let limits = ["100 per 1m", "5 per 1m"];
+    assert_eq!(
+        zone(0),
+        [
+            json!(""),
+            json!(403),
+            json!(null),
+            json!(["country:US"]),
+            json!(limits[..1])
+        ]
+    );
+    assert_eq!(
+        zone(1),
+        [
+            json!("/admin"),
+            json!(404),
+            json!(["private"]),
+            json!(["country:US"]),
+            json!(limits)
+        ]
+    );
+    assert_eq!(
+        zone(2),
+        [
+            json!("/admin/deep/"),
+            json!(404),
+            json!(["private"]),
+            json!(["country:US", "198.51.100.9"]),
+            json!(limits)
+        ]
+    );
+    assert_eq!(view["zones"][1]["waf_changes"], json!({}));
+    assert_eq!(
+        view["zones"][2]["waf_changes"]["NoUserAgent_HEADER"],
+        "block"
+    );
+    let rules = view["waf"].as_array().unwrap();
+    assert_eq!(rules.len(), RuleId::all().count());
+    let rule = |name: &str| rules.iter().find(|rule| rule["rule"] == name).unwrap();
+    let path = rule("ExploitablePaths_URIPATH");
+    assert_eq!(path["action"], "block");
+    assert_eq!(path["met"]["would_block"], 1);
+    let extension = rule("RestrictedExtensions_URIPATH");
+    assert_eq!(extension["action"], "count");
+    assert_eq!(extension["met"]["counted"], 1);
+    assert_eq!(rule("AWSManagedIPReputationList")["action"], "disabled");
+
+    // Who has something to be looked at comes first.
+    let visitors = view["visitors"].as_array().unwrap();
+    let ips: Vec<_> = visitors.iter().map(|one| one["ip"].clone()).collect();
+    assert_eq!(ips, ["10.0.0.1", "198.51.100.9", "6.6.6.6"]);
+    assert_eq!(visitors[0]["came"], 3);
+    assert_eq!(visitors[0]["refused"], 1);
+    assert_eq!(visitors[0].get("kept_out"), None);
+    assert_eq!(visitors[2]["kept_out"], "deny country:US");
+    assert_eq!(
+        view["countries"],
+        json!([
+            { "country": null, "came": 3, "refused": 1 },
+            { "country": "IT", "came": 2, "refused": 1 },
+            { "country": "US", "came": 1, "refused": 1 },
+        ])
+    );
+    let hours = view["hours"].as_array().unwrap().iter();
+    let came: u64 = hours.map(|hour| hour["came"].as_u64().unwrap()).sum();
+    assert_eq!(came, 6);
+
+    // The rest of the vhosts, in a line each.
+    record(
+        &firewall,
+        "6.6.6.6",
+        vhost("gone"),
+        "GET /",
+        Outcome::Blocked,
+    );
+    let here = ["rd".to_string()];
+    let filter = Filter::default();
+    let all = json(firewall.components_view(Kind::Vhost, &filter, &here));
+    let all = all["components"].as_array().unwrap();
+    let names: Vec<_> = all.iter().map(|one| one["name"].clone()).collect();
+    assert_eq!(names, ["rd", "avic", "gone"]);
+    assert_eq!(all[0]["file"], "vhosts/_default.yml");
+    assert_eq!(all[0]["own_file"], false);
+    assert_eq!(all[0]["here"], true);
+    assert_eq!(all[1]["came"], 6);
+    assert_eq!(all[1]["visitors"], 3);
+    assert_eq!(all[1]["met"]["would_block"], 3);
+    assert!(all[2]["last"].is_u64());
+    let summary = json(firewall.summary_view(&filter));
+    assert_eq!(summary["came"], 6);
+    assert_eq!(summary["refused"], 3);
+}
+
+/// Without rules, or with a file that has never been right.
+#[test]
+fn a_vhost_without_rules_has_a_detail_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &[("vhosts/avic.yml", "deny: [country:")]);
+    let detail = |query: &str| {
+        let filter = Filter::parse(query).unwrap();
+        json(firewall.detail_view(&filter.target().unwrap(), &filter))
+    };
+    let none = detail("kind=vhost&name=rd");
+    assert_eq!(none["file"], json!(null));
+    assert_eq!(none["zones"], json!([]));
+    assert_eq!(none["came"], 0);
+    let broken = detail("kind=vhost&name=avic");
+    assert_eq!(broken["file"]["state"], "closed");
+    assert_eq!(broken["file"]["text"], "deny: [country:");
+    assert!(broken["file"]["error"].is_string());
+    assert_eq!(broken["zones"], json!([]));
+    for (query, why) in [
+        ("name=rd", "say which component"),
+        ("kind=vhost", "its name is missing"),
+        ("kind=admin&name=x", "it has no name"),
+    ] {
+        let filter = Filter::parse(query).unwrap();
+        assert!(filter.target().unwrap_err().contains(why), "{query}");
+    }
 }
 
 /// Who is banned is in the summary, longest first, and in the answers.

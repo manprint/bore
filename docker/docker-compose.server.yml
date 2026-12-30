@@ -187,7 +187,7 @@ services:
       # Firewall: who may reach what (docs/firewall/MANUALE.md). One YAML file
       # for each vhost, port, dashboard, ... in ./firewall, mounted below as
       # `- ./firewall:/firewall:ro`. Without BORE_FIREWALL_DIR nothing is
-      # restricted. The log keeps the dashboard events across restarts and needs
+      # restricted. The log keeps events, numbers and bans across restarts and needs
       # a writable volume: `- ./firewall-log:/firewall-log`. BORE_FIREWALL_DATA
       # (country database, address lists) is already set by the image.
       # - BORE_FIREWALL_DIR=/firewall

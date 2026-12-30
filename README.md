@@ -1434,7 +1434,7 @@ Access logging (always available):
 
 Firewall (always available; see "Firewall and WAF" below):
       --firewall-dir <DIR>       Directory with the rules: one YAML file for each vhost, port, dashboard, ... to protect. Not set: nothing is restricted [env: BORE_FIREWALL_DIR=]
-      --firewall-log <DIR>       Directory for firewall.log, with what was refused; it brings the events of the dashboard back after a restart. Requires --firewall-dir [env: BORE_FIREWALL_LOG=]
+      --firewall-log <DIR>       Directory for what the firewall remembers across a restart: firewall.log (what was refused, one JSON object a line), who came, who is banned and a year of daily totals. Requires --firewall-dir [env: BORE_FIREWALL_LOG=]
       --firewall-data <DIR>      Country database and address lists to use when --firewall-dir has none; the Docker image sets it to its own [env: BORE_FIREWALL_DATA=]
 ```
 
@@ -1625,7 +1625,8 @@ bore server ... --firewall-dir /etc/bore/firewall --firewall-log /var/log/bore-f
 | `_default.yml` | is **replaced** by the file of a single vhost or port, never added to it |
 | A port with `paths` | takes HTTP only, and every request is judged. A port with its own file is never handed out at random |
 | Behind a proxy or a CDN | list it in [`trusted_proxies`](#server-configuration-vhostyml): the visitor is then the one in `X-Forwarded-For` |
-| The dashboard | has a **Firewall** section: rules, events with country and rule, summary, bans and a "Who gets in?" test. Read-only. `GET /admin/api/v1/firewall`, `/events`, `/summary`, `/check` give the same as JSON |
+| A restart | forgets nothing with `--firewall-log DIR`: events and visitors (7 days), daily totals (a year) and bans are kept there, in `firewall.log`, `traffic.json` and `history.json`. The first two hold the IP addresses of visitors. Rate limits start again; a ban ends when its file, or `lists.yml`, is edited |
+| The dashboard | has a **Firewall** section: rules, events in pages with country and rule, a summary with charts, bans and a "Who gets in?" test. **Vhosts** tells each site in depth: who comes, what the rules met, what `mode: enforce` would have refused, every WAF rule with its action, the file. **History** has a year of days, without addresses. Requests are shown decoded, with a guess at what they were after. Read-only. `GET /admin/api/v1/firewall`, `/events`, `/summary`, `/history`, `/vhosts`, `/detail`, `/check` give the same as JSON |
 
 **Before publishing, ask.** The command uses the same function as the server:
 

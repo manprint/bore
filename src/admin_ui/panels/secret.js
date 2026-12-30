@@ -139,7 +139,7 @@ function renderEntryTable(entries) {
     const headerRow = document.createElement('tr');
     ['Peer', 'Client Version', 'Local', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Path', 'Notes'].forEach(h => {
         const th = document.createElement('th');
-        th.textContent = escapeHtml(h);
+        th.textContent = h;
         headerRow.appendChild(th);
     });
     thead.appendChild(headerRow);
@@ -152,7 +152,7 @@ function renderEntryTable(entries) {
 
         // Peer
         const peerCell = document.createElement('td');
-        peerCell.textContent = escapeHtml(entry.peer ?? 'N/A');
+        peerCell.textContent = entry.peer ?? 'N/A';
         tr.appendChild(peerCell);
 
         // Client Version (same cell as every other section: `versionCell`)
@@ -164,13 +164,13 @@ function renderEntryTable(entries) {
         const localCell = document.createElement('td');
         if (entry.role === 'secretprovider') {
             if (entry.local_host && entry.local_port) {
-                localCell.textContent = escapeHtml(`${entry.local_host}:${entry.local_port}`);
+                localCell.textContent = `${entry.local_host}:${entry.local_port}`;
             } else {
                 localCell.textContent = 'N/A';
             }
         } else if (entry.role === 'secretconsumer') {
             if (entry.local_proxy_port) {
-                localCell.textContent = escapeHtml(String(entry.local_proxy_port));
+                localCell.textContent = String(entry.local_proxy_port);
             } else {
                 localCell.textContent = 'N/A';
             }
@@ -184,22 +184,22 @@ function renderEntryTable(entries) {
 
         // Connections
         const connCell = document.createElement('td');
-        connCell.textContent = escapeHtml(String(entry.active ?? 0));
+        connCell.textContent = String(entry.active ?? 0);
         tr.appendChild(connCell);
 
         // Uptime
         const uptimeCell = document.createElement('td');
-        uptimeCell.textContent = escapeHtml(fmtDuration(entry.uptime_secs));
+        uptimeCell.textContent = fmtDuration(entry.uptime_secs);
         tr.appendChild(uptimeCell);
 
         // TX
         const txCell = document.createElement('td');
-        txCell.textContent = escapeHtml(fmtBytes(entry.relay_tx_bytes));
+        txCell.textContent = fmtBytes(entry.relay_tx_bytes);
         tr.appendChild(txCell);
 
         // RX
         const rxCell = document.createElement('td');
-        rxCell.textContent = escapeHtml(fmtBytes(entry.relay_rx_bytes));
+        rxCell.textContent = fmtBytes(entry.relay_rx_bytes);
         tr.appendChild(rxCell);
 
         // Path. Same states, same colouring and the same label shape as the
@@ -226,7 +226,7 @@ function renderEntryTable(entries) {
 
         // Notes
         const notesCell = document.createElement('td');
-        notesCell.textContent = escapeHtml(entry.notes ?? '—');
+        notesCell.textContent = entry.notes ?? '—';
         tr.appendChild(notesCell);
 
         // Click handler

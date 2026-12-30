@@ -25,13 +25,14 @@ export default {
         }
 
         const rows = data.map(entry => ({
+            // A name has nothing to escape, and never shows anything else.
             'Hostname': escapeHtml(entry.hostname ?? 'N/A'),
-            'Port': escapeHtml(String(entry.ssh_port ?? 'N/A')),
+            'Port': String(entry.ssh_port ?? 'N/A'),
             'Provider': badgeCell([
                 { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'secondary' },
                 ...shieldBadges(entry)
             ]),
-            'Peer': escapeHtml(entry.peer ?? 'N/A'),
+            'Peer': entry.peer ?? 'N/A',
             'Client Version': versionCell(entry),
             'Path': badgeCell([
                 {
@@ -41,11 +42,11 @@ export default {
                     kind: entry.udp_active ? 'success' : 'secondary'
                 }
             ]),
-            'Carriers': escapeHtml(`${entry.effective_carriers ?? 0}/${entry.requested_carriers ?? 0}`),
-            'Connections': escapeHtml(String(entry.active_connections ?? 0)),
-            'Uptime': escapeHtml(fmtDuration(entry.uptime_secs)),
-            'TX': escapeHtml(fmtBytes((entry.relay_tx_bytes ?? 0) + (entry.direct_tx_bytes ?? 0))),
-            'RX': escapeHtml(fmtBytes((entry.relay_rx_bytes ?? 0) + (entry.direct_rx_bytes ?? 0))),
+            'Carriers': `${entry.effective_carriers ?? 0}/${entry.requested_carriers ?? 0}`,
+            'Connections': String(entry.active_connections ?? 0),
+            'Uptime': fmtDuration(entry.uptime_secs),
+            'TX': fmtBytes((entry.relay_tx_bytes ?? 0) + (entry.direct_tx_bytes ?? 0)),
+            'RX': fmtBytes((entry.relay_rx_bytes ?? 0) + (entry.direct_rx_bytes ?? 0)),
             'Notes': notesCell(entry.notes, 40),
             _entry: entry
         }));

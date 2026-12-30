@@ -19,7 +19,7 @@
  * stayed at zero.
  */
 
-import { table, badge, notesCell, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, versionCell } from '../ui.js';
+import { table, badge, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -60,14 +60,14 @@ export default {
                 : path;
 
             const row = {
-                'Subdomain': escapeHtml(vhost.subdomain ?? 'N/A'),
-                'Peer': escapeHtml(vhost.peer ?? 'N/A'),
+                'Subdomain': vhost.subdomain ?? 'N/A',
+                'Peer': vhost.peer ?? 'N/A',
                 'Client Version': versionCell(vhost),
                 'Flags': badgeCell(flagBadges(vhost)),
-                'Connections': escapeHtml(String(vhost.active ?? 0)),
-                'Uptime': escapeHtml(fmtDuration(vhost.uptime_secs)),
-                'TX': escapeHtml(fmtBytes(vhost.relay_tx_bytes)),
-                'RX': escapeHtml(fmtBytes(vhost.relay_rx_bytes)),
+                'Connections': String(vhost.active ?? 0),
+                'Uptime': fmtDuration(vhost.uptime_secs),
+                'TX': fmtBytes(vhost.relay_tx_bytes),
+                'RX': fmtBytes(vhost.relay_rx_bytes),
                 'Notes': notesCell(vhost.notes, 40),
                 'Path': badge(pathLabel, pathKind),
                 'Headers': headerCountBadge,

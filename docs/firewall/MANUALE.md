@@ -350,6 +350,10 @@ Con `mode: monitor` un file **non rifiuta nessuno**, qualunque cosa dica: né gl
 indirizzi, né i path, né i limiti, né il WAF. Tutto ciò che avrebbe rifiutato finisce
 negli eventi come *would be blocked*. È il modo giusto di cominciare con un servizio in uso.
 
+Prima di togliere `mode: monitor` da un sito, apri *Firewall → Vhosts* e cliccalo: dice quante
+richieste sarebbero state rifiutate e quali indirizzi guardare, perché possono essere visitatori
+onesti ([10.1](#101-la-dashboard)).
+
 ---
 
 ## 4. Le chiavi di un file
@@ -585,7 +589,7 @@ waf: count
 ```
 
 *Secondo passo*: usa il sito come sempre per qualche giorno, poi guarda la dashboard
-(*Firewall → Events*, esito *counted*). Per ogni regola scattata chiediti: era un attacco?
+(*Firewall → Vhosts*, il tuo sito, pagina *WAF*). Per ogni regola scattata chiediti: era un attacco?
 Per farti un'idea subito, la [tabella 7.5](#75-regole-che-danno-fastidio-alle-applicazioni)
 dice quali regole toccano quali applicazioni.
 
@@ -840,8 +844,9 @@ Chi viene rifiutato 10 volte in 5 minuti resta fuori un'ora, qualunque cosa chie
   rifiutata.
 - `within` arriva a `1d`, `for` a `30d`, `after` a 10.000.
 - La dashboard mostra chi è bannato e per quanto. Per far rientrare qualcuno aggiungilo a
-  `except` o modifica il file: **ogni modifica del file azzera limiti e ban**. Anche un
-  riavvio del server.
+  `except` o modifica il file: **ogni modifica del file azzera limiti e ban**.
+- Un riavvio del server azzera i limiti. I ban invece continuano, se c'è `--firewall-log` e il file
+  è rimasto uguale (anche `lists.yml`).
 
 In `mode: monitor` limiti e ban sono contati e mostrati, mai applicati.
 
@@ -880,16 +885,44 @@ prima di usare `private`.
 
 ### 10.1 La dashboard
 
-La sezione **Firewall** ha tre schede. È in sola lettura: le regole si cambiano solo nei
+La sezione **Firewall** ha cinque schede. È in sola lettura: le regole si cambiano solo nei
 file.
 
 - **Rules**: ogni file, che cosa protegge, in che stato è, che cosa ha fatto nelle ultime
-  24 ore. Un clic mostra le regole complete. Sotto: le liste, i dati e la loro età, i file
-  che non servono a niente.
-- **Events**: chi, da dove, che cosa voleva, quale regola, quante volte. Si filtra per
-  esito, componente e testo.
-- **Summary**: l'andamento per ora, gli indirizzi, i paesi e le regole più frequenti, chi è
-  bannato adesso. In fondo **Who gets in?** risponde come `bore firewall check`.
+  24 ore. Un `_default.yml` dice anche quali sono, adesso, i nomi senza un file loro (*every
+  other vhost: blog, shop*). Un clic mostra le regole complete. Sotto: le liste, i dati e la
+  loro età, i file che non servono a niente.
+- **Vhosts**: una riga per ogni sito, e con un clic tutto ciò che c'è da sapere su di lui
+  (vedi sotto).
+- **Events**: chi, da dove, che cosa voleva, quale regola, quante volte, 40 righe per pagina.
+  Si filtra per esito, componente e testo; il testo si può scrivere come lo si legge nella
+  tabella o come è arrivato (`%2e%2e`).
+- **Summary**: quanto è arrivato e che cosa hanno trovato le regole, ora per ora. Il grafico ha
+  la legenda e i numeri: passa sopra una barra per leggerla, cliccala per vedere i suoi eventi.
+  Poi gli indirizzi, i paesi e le regole più frequenti, che cosa cercavano, chi è bannato
+  adesso. In fondo **Who gets in?** risponde come `bore firewall check`.
+- **History**: gli ultimi 30 giorni, 3 o 12 mesi, di tutto o di un solo componente: quanti sono
+  arrivati e quanti sono stati rifiutati, giorno per giorno e mese per mese, da quali paesi e per
+  quali regole.
+
+**Le richieste si leggono.** Chi attacca scrive in codice
+(`/%2e%2e/%2e%2e/etc/passwd`): la dashboard mostra il testo vero (`/../../etc/passwd`) e, quando
+lo riconosce, che cosa cercava (*files of the system*, *passwords and keys*, *WordPress*,
+*routers and cameras*...). È solo un aiuto per chi legge, ricavato dal path: nessuna regola ne
+tiene conto. Il dettaglio di un evento ha anche la richiesta come è arrivata.
+
+**Un sito, in profondità.** In *Vhosts*, un clic su un sito apre:
+
+| Pagina | Che cosa dice |
+|---|---|
+| *Overview* | in poche frasi, che cosa conta: se è protetto e da quale file, e quante richieste sono state rifiutate o, in `monitor`, **lo sarebbero state con `mode: enforce`**. Poi i grafici, le regole trovate, che cosa cercavano |
+| *Visitors* | ogni indirizzo: paese, richieste, quante rifiutate, se è nelle liste. **look at it** segna chi è stato fermato solo per qualche richiesta: può essere un visitatore onesto |
+| *Events* | gli eventi di quel sito |
+| *WAF* | tutte le regole, che cosa cercano, l'azione su quel sito e quante volte sono scattate; sotto, i path dove cambiano |
+| *Rules* | che cosa vale path per path, con ciò che arriva da sopra; le liste usate; il file come è scritto, con la riga dell'errore se c'è |
+| *History* | un anno di giorni di quel sito |
+| *Site* | il client che lo serve, le intestazioni aggiunte, i limiti del server |
+| *Try* | *Who gets in?* per quel sito |
 
 Nelle altre sezioni uno scudo segna ciò che ha un file.
 
@@ -908,13 +941,41 @@ Nelle altre sezioni uno scudo segna ciò che ha un file.
 | *counted* | passato: la regola del WAF è in `count`, oppure era una password sbagliata |
 | *closed* | era collegato, e una modifica lo ha escluso |
 
-Gli accessi ammessi non sono registrati. Gli eventi restano 7 giorni.
+**Che cosa viene ricordato.**
 
-### 10.2 Il file di log
+| | Per quanto | Con gli indirizzi |
+|---|---|---|
+| Gli eventi: chi, che cosa voleva, quale regola | 7 giorni | sì |
+| Chi arriva, ammesso o no: i numeri per ora e per paese, e gli ultimi 1.000 indirizzi di ogni componente che ha delle regole | 7 giorni | sì |
+| I totali di ogni giorno, per componente, paese e regola | 1 anno | no |
 
-Con `--firewall-log DIR` (`BORE_FIREWALL_LOG`) il server scrive `firewall.log`, e dopo un
-riavvio la dashboard ritrova gli eventi. Sono al massimo 5 file da 20 MB. Ogni riga è un
-oggetto JSON:
+Delle richieste ammesse non c'è un elenco, solo i numeri. Con `--firewall-log` tutto questo si
+ritrova dopo un riavvio, insieme a chi è bannato; senza, sta in memoria e ricomincia da zero. La
+dashboard dice da quando conta, e non mostra come zero ciò che non sa.
+
+Una richiesta che trova due regole del WAF è **una** richiesta e **due** eventi: per questo i due
+conti possono essere diversi. I periodi sono di ore intere; i giorni di *History* sono quelli UTC.
+
+### 10.2 I file che restano
+
+Con `--firewall-log DIR` (`BORE_FIREWALL_LOG`) il server scrive in quella cartella ciò che deve
+sopravvivere a un riavvio:
+
+| File | Che cosa contiene | Quando si scrive |
+|---|---|---|
+| `firewall.log` | gli eventi, uno per riga; al massimo 5 file da 20 MB | ogni 5 secondi |
+| `traffic.json` | chi è arrivato negli ultimi 7 giorni e chi è bannato adesso | ogni minuto |
+| `history.json` | i totali di ogni giorno, per un anno: pochi MB | a mezzanotte UTC |
+
+- Quando il server si ferma (`docker stop`, `systemctl stop`) scrive ciò che manca. Se invece cade
+  la corrente si perde al massimo l'ultimo minuto.
+- `traffic.json` e `history.json` sono solo per bore, e si possono cancellare a server fermo: i
+  numeri ricominciano da zero e i ban finiscono. Se uno è rovinato il server parte lo stesso, lo
+  dice nel log e lo mette da parte come `.damaged`.
+- `firewall.log` e `traffic.json` contengono gli **indirizzi IP dei visitatori**: tienine conto se
+  copi o conservi quella cartella. In `history.json` non ce ne sono.
+
+`firewall.log` si può leggere anche con altri programmi. Ogni riga è un oggetto JSON:
 
 ```json
 {"time":"2026-12-30T10:15:30Z","ip":"198.51.100.7","country":"US","kind":"vhost","name":"shop","request":"GET /admin","rule":"/admin not in allow","outcome":"blocked","count":3}
@@ -941,9 +1002,19 @@ Le stesse cose, in JSON, con il token della dashboard:
 API=https://bore.tuodominio.it/admin/api/v1/firewall
 curl -H "Authorization: Bearer $TOKEN" "$API"                                    # regole e stato
 curl -H "Authorization: Bearer $TOKEN" "$API/events?hours=24&outcome=blocked"    # eventi
+curl -H "Authorization: Bearer $TOKEN" "$API/events?limit=40&offset=40"          # la seconda pagina
 curl -H "Authorization: Bearer $TOKEN" "$API/summary?hours=24"                   # riepilogo e ban
+curl -H "Authorization: Bearer $TOKEN" "$API/history?days=30"                    # giorno per giorno
+curl -H "Authorization: Bearer $TOKEN" "$API/vhosts?hours=24"                    # i siti, uno per riga
+curl -H "Authorization: Bearer $TOKEN" "$API/detail?kind=vhost&name=shop"        # tutto su un sito
 curl -H "Authorization: Bearer $TOKEN" "$API/check?kind=vhost&name=shop&ip=203.0.113.9&path=/admin"
 ```
+
+- `events` accetta `hours` (24 se manca, 168 al massimo) oppure `since` e `until` in secondi dal
+  1970, `outcome`, `kind`, `name`, `text`, `limit` (500 al massimo) e `offset`. `found` è quante
+  righe ci sono in tutto.
+- `history` accetta `days` (30 se manca, 366 al massimo), `kind` e `name`.
+- `detail` vale per ogni componente, non solo per i siti: `kind=port&name=2222`, `kind=admin`.
 
 ---
 
@@ -1054,7 +1125,7 @@ reputation/scanners.txt: 24107 networks from Maltrail
 # docker-compose.yml
 services:
   bore-firewall-update:
-    image: ghcr.io/manprint/bore:v2.0.0
+    image: ghcr.io/manprint/bore:v2.1.0
     command: ["firewall", "update", "/firewall", "--every", "1d"]
     volumes:
       - ./firewall:/firewall
@@ -1351,6 +1422,8 @@ sulla stessa macchina, una richiesta alla volta):
   tutto il WAF; in casi sfavorevoli circa il 25%.
 - Anche una richiesta fatta apposta per far lavorare il WAF costa poco: circa 1 ms per il
   contenuto, 9 ms nel caso peggiore.
+- Contare chi arriva, per la scheda *Vhosts* della dashboard, costa circa 0,3 µs di CPU per
+  richiesta, che la tabella non comprende.
 - La reputazione e i paesi costano 0,1 µs per connessione, qualunque sia la lunghezza delle
   liste.
 
@@ -1368,7 +1441,8 @@ sulla stessa macchina, una richiesta alla volta):
   WebSocket.
 - I limiti seguono al massimo 100.000 sorgenti per file. In un attacco da più indirizzi, i
   nuovi non sono limitati; quelli già noti sì.
-- Limiti e ban stanno in memoria: un riavvio o una modifica del file li azzera.
+- Una modifica del file azzera limiti e ban. Un riavvio azzera i limiti e, senza
+  `--firewall-log`, anche i ban.
 - Un tratto diretto in UDP già aperto tra due client non si può interrompere dal server.
 
 ---

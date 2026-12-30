@@ -86,6 +86,15 @@ impl Counters {
         }
     }
 
+    /// `who` was out already, for an earlier server.
+    pub(super) fn restore(&self, who: Caller, ban: &BanConfig, until: Instant, now: Instant) {
+        let mut refused = lock(&self.refused);
+        let entry = refused.entry(who, now, |one| one.is_over(ban, now));
+        if let Some(entry) = entry {
+            entry.or_insert_with(|| Offender::new(now)).banned_until = Some(until);
+        }
+    }
+
     /// Caller is out now, and until when.
     pub(super) fn bans(&self, now: Instant) -> Vec<(Caller, Instant)> {
         let refused = lock(&self.refused);

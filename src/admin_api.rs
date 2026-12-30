@@ -77,22 +77,52 @@ pub fn summary(server: &Server) -> SummaryView {
 }
 
 /// The firewall section: `page` is empty for the rules, or `/events`,
-/// `/summary`, `/check`. `Ok(None)`: there is no such page. `Err`: the query
-/// makes no sense.
+/// `/summary`, `/history`, `/vhosts`, `/detail`, `/check`. `Ok(None)`: there is no such page.
+/// `Err`: the query makes no sense.
 pub(crate) fn firewall(
     server: &Server,
     page: &str,
     query: &str,
 ) -> Result<Option<serde_json::Value>, String> {
-    use crate::firewall::{Filter, Question};
+    use crate::firewall::{Filter, Kind, Question};
     let Some(firewall) = server.firewall() else {
-        let known = matches!(page, "" | "/events" | "/summary" | "/check");
+        let known = matches!(
+            page,
+            "" | "/events" | "/summary" | "/history" | "/vhosts" | "/detail" | "/check"
+        );
         return Ok(known.then(|| serde_json::json!({ "enabled": false })));
     };
     let view = match page {
         "" => serde_json::to_value(firewall.rules_view(&active(server))),
         "/events" => serde_json::to_value(firewall.events_view(&Filter::parse(query)?)),
         "/summary" => serde_json::to_value(firewall.summary_view(&Filter::parse(query)?)),
+        "/history" => serde_json::to_value(firewall.history_view(&Filter::parse(query)?)),
+        "/vhosts" => {
+            let here = active(server).remove(&Kind::Vhost).unwrap_or_default();
+            let filter = Filter::parse(query)?;
+            serde_json::to_value(firewall.components_view(Kind::Vhost, &filter, &here))
+        }
+        "/detail" => {
+            #[derive(serde::Serialize)]
+            struct Detail<T> {
+                #[serde(flatten)]
+                firewall: T,
+                /// The vhost itself, when it is there.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                provider: Option<VhostView>,
+            }
+            let filter = Filter::parse(query)?;
+            let target = filter.target()?;
+            let mut there = match target.kind {
+                Kind::Vhost => vhost(server),
+                _ => Vec::new(),
+            };
+            there.retain(|row| *row.subdomain == *target.name);
+            serde_json::to_value(Detail {
+                firewall: firewall.detail_view(&target, &filter),
+                provider: there.pop(),
+            })
+        }
         "/check" => serde_json::to_value(firewall.answer(&Question::parse(query)?)),
         _ => return Ok(None),
     };

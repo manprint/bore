@@ -2,7 +2,8 @@
 //! bore carries many visitors on the same one, and rules may change meanwhile.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use super::config::{Kind, Mode};
@@ -10,6 +11,7 @@ use super::events::{printable, Outcome, Target};
 use super::guard::Guarded;
 use super::policy::{Policy, Source};
 use super::store::Ruleset;
+use super::traffic::Comings;
 use super::waf::catalog::Action;
 use super::waf::{BodyOf, Checks, Finding, BODY_WINDOW};
 use super::Firewall;
@@ -26,6 +28,10 @@ pub(crate) struct Visit {
     /// Says which peers are proxies, to be believed about who the visitor is.
     proxies: Option<Arc<VhostConfig>>,
     state: Mutex<State>,
+    /// Where its requests are counted.
+    comings: OnceLock<Arc<Comings>>,
+    /// The last request is already among the refused ones.
+    refused: AtomicBool,
 }
 
 #[derive(Default)]
@@ -110,6 +116,8 @@ pub(crate) fn admit(
         peer: peer.ip(),
         proxies: proxies.cloned(),
         state: Mutex::default(),
+        comings: OnceLock::new(),
+        refused: AtomicBool::new(false),
     };
     if let Some(head) = first_head(read) {
         let admitted = visit.request(head)?;
@@ -163,6 +171,8 @@ impl Visit {
         head: &[u8],
     ) -> Result<Admitted, &'static str> {
         let source = rules.source(asked.ip);
+        self.comings().came(&source);
+        self.refused.store(false, Ordering::Relaxed);
         let judged = self
             .firewall
             .judge(policy, &self.target, &source, Some(&asked.target));
@@ -180,6 +190,7 @@ impl Visit {
                 );
                 self.firewall
                     .record(&self.target, &source, &asked.shown(), rule, outcome);
+                self.count_refused(&source);
                 return verdict;
             }
         };
@@ -261,8 +272,21 @@ impl Visit {
         }
         if found.iter().any(|one| one.action == Action::Block) {
             self.firewall.offended(policy, &self.target, source);
+            self.count_refused(source);
         }
         refused
+    }
+
+    fn comings(&self) -> &Comings {
+        let comings = || self.firewall.traffic.of(&self.target);
+        self.comings.get_or_init(comings)
+    }
+
+    /// The last request is refused, or would be: once, whatever rules it meets.
+    fn count_refused(&self, source: &Source) {
+        if !self.refused.swap(true, Ordering::Relaxed) {
+            self.comings().refused(source);
+        }
     }
 
     /// The last request came with a password that is not the right one.

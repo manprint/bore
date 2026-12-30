@@ -103,13 +103,15 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 
 - Access-log key = `<label>.<base_domain>` (`access_log_key`, inside `relay_vhost`), NEVER the request `Host` or other visitor data: one task + open file per key.
 
-### Firewall / WAF (`--firewall-dir`, `src/firewall/`; entries FW-1..16; user manual `docs/firewall/MANUALE.md`, Italian)
+### Firewall / WAF (`--firewall-dir`, `src/firewall/`; entries FW-1..17; user manual `docs/firewall/MANUALE.md`, Italian)
 - Off ⇒ no `Firewall`, nothing added. **Every new way into a tunnel asks the firewall and runs under `firewall::during`** (a struct, never an `async fn`), with a test in `tests/firewall_test.rs` / `firewall_ssh_test.rs`.
 - One decision function, `Policy::judge`, for server, dashboard test and `bore firewall check`. Paths are judged in every reading (`path::readings`); body types too, where backends disagree.
 - The head judged = the head forwarded: `first_head` ends where `take_line` does; never judge a whole read buffer.
 - Files strict; a bad edit keeps the last good rules; only deleting a file opens.
 - Held bodies (`RequestGate`): a refused request never reaches the backend whole; one answer per request.
 - WAF: no `RegexSet`, no Unicode regexes; `waf/crs.rs` is GENERATED (`scripts/firewall/update_crs.py`); after touching the search run `scripts/perf/firewall_bench.sh cost`; a reported false positive goes into `honest-requests.txt` first.
+- Dashboard: an event = a rule met, a visit (`traffic.rs`) = one request; whole hours for both. Pieces in `src/admin_ui/firewall/`; `textContent` takes the raw text, `escapeHtml` only for `innerHTML`; no `style=` in HTML (CSP), `el.style.x` is fine.
+- Kept with `--firewall-log`: `firewall.log`, `traffic.json` (7 days, bans), `history.json` (a year of UTC days, never an address). Last write in `Drop for Firewall`: never hold its `Arc` for ever. Bans return only under the same file + `lists.yml`; a damaged file never stops the server.
 - The manual is executed by tests (`cli/manual.rs`): keep the form of its blocks. Spamhaus data is never redistributed.
 
 ### Public `--udp`

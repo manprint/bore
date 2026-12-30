@@ -927,8 +927,9 @@ enum Command {
         #[clap(long, value_name = "DIR", env = "BORE_FIREWALL_DIR")]
         firewall_dir: Option<PathBuf>,
 
-        /// Directory for firewall.log, with what the firewall refused. It
-        /// brings the events of the dashboard back after a restart.
+        /// Directory for what the firewall remembers across a restart:
+        /// firewall.log (what was refused, one JSON object a line), who came,
+        /// who is banned and a year of daily totals.
         #[clap(
             long,
             value_name = "DIR",

@@ -33,13 +33,35 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 
 - Una richiesta ostile di 8 KB di body costa al WAF al massimo ~1 ms; una testa di
   64 KB fatta apposta al massimo ~9 ms, e solo se `SizeRestrictions_*` non blocca.
-- Vhost, 1 connessione: 1.7.1 28,3 µs di latenza mediana; senza firewall 27,9; con IP,
-  paesi e path 28,7; con tutto il WAF 31,7. CPU del server per richiesta: 11,9 /
-  11,4 / 12,4 / 15,7 µs.
-- Vhost, 32 connessioni: 141.535 richieste/s la 1.7.1, 140.986 senza firewall,
-  138.923 con le regole, 130.779 con il WAF.
-- Banda (4 GB in una richiesta): nessuna perdita in nessun caso; il rumore del
-  loopback è più grande delle differenze.
+- Confronto con la 1.7.1 (`f908c25`): `scripts/perf/firewall_bench.sh` con i binari delle
+  due immagini Docker (musl e mimalloc), primo giro scartato, ordine invertito a ogni giro.
+  La colonna è la media delle differenze nello stesso giro.
+
+  | | 1.7.1 | senza firewall | IP, paesi, path | WAF in `block` |
+  |---|---|---|---|---|
+  | vhost, 1 visitatore: latenza | 29,1 µs | -0,7% | +0,7% | +9,3% |
+  | CPU del server per richiesta | 12,3 µs | -0,6% | +3,7% | +25% |
+  | vhost, 32 visitatori: richieste/s | 122.885 | -0,1% | -1,9% | -7,1% |
+  | CPU del server per richiesta | 22,9 µs | +0,3% | +6,6% | +35% |
+  | vhost, una connessione per richiesta: richieste/s | 14.688 | +0,1% | -0,2% | -0,3% |
+  | CPU del server per richiesta | 123,7 µs | +1,0% | +6,1% | +18% |
+
+  | | 1.7.1 | senza firewall | solo indirizzi | con `paths` |
+  |---|---|---|---|---|
+  | porta, 1 visitatore: latenza | 26,9 µs | -0,2% | -0,1% | +7,7% |
+  | porta, 32 visitatori: richieste/s | 130.276 | -0,4% | -0,6% | -6,3% |
+  | CPU del server per richiesta | 17,6 µs | +0,5% | +1,3% | +35% |
+  | una connessione per richiesta: CPU | 169,5 µs | +0,3% | +1,6% | -28% |
+
+- Banda, 8 GB per 10 giri, ogni programma su core suoi: scaricando 4,2 GB/s la 1.7.1, 4,0
+  senza firewall, 4,3 con le regole; caricando 3,1 / 3,0 / 3,0. CPU per GB uguale entro il
+  3%. Il singolo giro oscilla del 30% per tutti.
+- Con la glibc (build locali) la banda va a caso tra 1,5 e 5 GB/s, anche nella 1.7.1: le
+  memorie da 256 KB sono restituite al sistema e riprese a ogni giro. Con
+  `GLIBC_TUNABLES=glibc.malloc.trim_threshold=1073741824` sparisce. Le immagini e i binari
+  Linux pubblicati usano mimalloc. Per questo il confronto va fatto con quelli.
+- Da guardare in futuro, non riguarda il firewall: una connessione nuova a una porta pubblica
+  costa 47 µs di CPU in più di una che passa dal percorso HTTP (`paths`).
 
 ## Scelte fatte durante il lavoro
 

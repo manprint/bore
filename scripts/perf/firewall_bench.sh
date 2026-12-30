@@ -11,21 +11,40 @@
 #        paths   (port) paths too, which makes it judge every request
 #        count   (vhost) the whole WAF, that lets everything through
 #        block   (vhost) the whole WAF
-#      The loads: one visitor, 32, 32 with a new connection for every request.
+#      The loads: one visitor, 32, 32 with a new connection for every request,
+#      and one large file each way. LOADS picks among them.
 #
-# The arms run INTERLEAVED, so a machine that changes under the run changes all
-# of them. Every sample is printed beside the medians. Everything is on loopback
-# with one CPU-bound machine at both ends: the RATIOS are the result, not the
-# numbers.
+# A machine slows down as it gets hot: whoever ran first would look faster. So a
+# whole round is thrown away to warm it up, and then each round goes through the
+# arms the other way round. Differences are between an arm and the first one IN
+# THE SAME ROUND, averaged over the rounds (an even number of them), with the
+# smallest and the largest beside. Everything is on loopback with one CPU-bound
+# machine at both ends: the DIFFERENCES are the result, not the numbers.
 #
-# Usage: [KIND=port] [BASE=/path/to/bore] [ARMS=off,block] [REPS=3] [SECS=4] [GB=2] $0 [cost|load]
+# Bulk numbers jump by a half when the scheduler moves things around, more so
+# with cores of two kinds. PIN gives each part cores of its own: a list for the
+# server, one for the client, the origin and the visitor, as in
+#   PIN="0-3 4-5 6-7 8-11" LOADS=bulk REPS=10 GB=8 $0 load
+#
+# The programs that are released have another allocator (musl and mimalloc), and
+# with that of glibc a large transfer is fast or slow by chance: it depends on
+# whether its buffers are given back to the system every time. Measure the ones of
+# the Docker image, with BORE and BASE:
+#   docker build --target binary --output type=local,dest=/tmp/new .
+#
+# Usage: [KIND=port] [BASE=/path/to/bore] [ARMS=off,block] [REPS=4] [SECS=4] [GB=2] $0 [cost|load]
 set -euo pipefail
 export LC_ALL=C
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
-REPS="${REPS:-3}" SECS="${SECS:-4}" GB="${GB:-2}"
-KIND="${KIND:-vhost}"
+REPS="${REPS:-4}" SECS="${SECS:-4}" GB="${GB:-2}"
+KIND="${KIND:-vhost}" LOADS="${LOADS:-1 32 32-new bulk}"
+for_server=() for_client=() for_origin=() for_visitor=()
+if [[ -n "${PIN:-}" ]]; then
+  read -r one two three four <<< "$PIN"
+  for_server=(taskset -c "$one") for_client=(taskset -c "$two") for_origin=(taskset -c "$three") for_visitor=(taskset -c "$four")
+fi
 case "$KIND" in
   vhost) all=off,rules,count,block ;;
   port) all=off,rules,paths ;;
@@ -40,14 +59,15 @@ if [[ "${1:-cost}" == cost ]]; then
 fi
 
 command -v oha > /dev/null || { echo "FAIL: oha is missing (cargo install oha)" >&2; exit 2; }
-if [[ ! -x target/release/bore || -n "$(find src Cargo.toml -newer target/release/bore -print -quit)" ]]; then
-  echo "FAIL: target/release/bore is missing or older than the source: cargo build --release" >&2
+BORE="${BORE:-target/release/bore}"
+if [[ ! -x "$BORE" || -n "$(find src Cargo.toml -newer "$BORE" -print -quit)" ]]; then
+  echo "FAIL: $BORE is missing or older than the source: cargo build --release" >&2
   exit 2
 fi
 
 work="$(mktemp -d)"
 pids=()
-stop() { for pid in "${pids[@]}"; do kill -9 "$pid" 2> /dev/null || true; done; pids=(); }
+stop() { for pid in "${pids[@]}"; do { kill -9 "$pid" && wait "$pid"; } 2> /dev/null || true; done; pids=(); }
 trap 'stop; rm -rf "$work"' EXIT
 
 # An origin that is never the bottleneck: a thread for each connection.
@@ -104,7 +124,7 @@ fn main() {
 }
 RUST
 rustc -O -o "$work/origin" "$work/origin.rs"
-"$work/origin" "127.0.0.1:$ORIGIN" &
+"${for_origin[@]}" "$work/origin" "127.0.0.1:$ORIGIN" &
 origin=$!
 trap 'stop; kill "$origin" 2> /dev/null; rm -rf "$work"' EXIT
 
@@ -137,7 +157,7 @@ headers=(-H "User-Agent: $agent" -H 'Accept: text/html,application/xhtml+xml,app
 url="http://bench.lo.test:$HTTP"
 
 run() {
-  local arm=$1 bore=target/release/bore flags=()
+  local arm=$1 bore="$BORE" flags=()
   case "$arm" in
     base) bore="$BASE" ;;
     off) ;;
@@ -149,11 +169,11 @@ run() {
     serve=(--min-port "$HTTP" --max-port "$HTTP")
     offer=(local "127.0.0.1:$ORIGIN" --port "$HTTP")
   fi
-  "$bore" server --control-port "$CONTROL" "${serve[@]}" --max-conns 1024 "${flags[@]}" > "$work/server.log" 2>&1 &
+  "${for_server[@]}" "$bore" server --control-port "$CONTROL" "${serve[@]}" --max-conns 1024 "${flags[@]}" > "$work/server.log" 2>&1 &
   local server=$!
   pids+=("$server")
   for _ in $(seq 100); do sleep 0.05; (exec 3<> "/dev/tcp/127.0.0.1/$CONTROL") 2> /dev/null && break; done
-  "$bore" "${offer[@]}" --to "127.0.0.1:$CONTROL" > "$work/client.log" 2>&1 &
+  "${for_client[@]}" "$bore" "${offer[@]}" --to "127.0.0.1:$CONTROL" > "$work/client.log" 2>&1 &
   pids+=("$!")
   local resolve=(--connect-to "bench.lo.test:$HTTP:127.0.0.1:$HTTP")
   for _ in $(seq 100); do
@@ -163,11 +183,12 @@ run() {
   curl -fsS -o /dev/null "${resolve[@]}" -A x "$url/" || { echo "FAILED: $arm" >&2; cat "$work"/*.log >&2; exit 1; }
 
   local load c before after more
-  for load in 1 32 32-new; do
+  for load in $LOADS; do
+    [[ "$load" != bulk ]] || continue
     c="${load%-new}" more=()
     [[ "$load" == "$c" ]] || more=(--disable-keepalive)
     before="$(cpu "$server")"
-    oha --no-tui --output-format json -z "${SECS}s" -c "$c" "${more[@]}" "${headers[@]}" "${resolve[@]}" \
+    "${for_visitor[@]}" oha --no-tui --output-format json -z "${SECS}s" -c "$c" "${more[@]}" "${headers[@]}" "${resolve[@]}" \
       "$url/products/list?category=garden&page=2&sort=price" > "$work/oha.json"
     after="$(cpu "$server")"
     python3 - "$work/oha.json" "$arm" "$load" "$((after - before))" <<'PY' | tee -a "$work/samples"
@@ -183,35 +204,49 @@ print(f"{arm} c={c} p99_us {times['p99'] * 1e6:.1f}")
 print(f"{arm} c={c} server_cpu_us/req {int(cpu) * 1000 / count:.2f}")
 PY
   done
-  local bytes=$((GB << 30)) speed
-  speed="$(curl -fsS -o /dev/null -w '%{speed_download}' "${resolve[@]}" -A x "$url/bulk/$bytes")"
-  awk -v arm="$arm" -v speed="$speed" 'BEGIN { printf "%s bulk download_MB/s %.0f\n", arm, speed / 1e6 }' | tee -a "$work/samples"
-  speed="$(head -c "$bytes" /dev/zero | curl -fsS -o /dev/null -w '%{speed_upload}' "${resolve[@]}" -A x \
-    -H "Content-Length: $bytes" -H 'Transfer-Encoding:' -H 'Expect:' -T - "$url/upload")"
-  awk -v arm="$arm" -v speed="$speed" 'BEGIN { printf "%s bulk upload_MB/s %.0f\n", arm, speed / 1e6 }' | tee -a "$work/samples"
+  if [[ " $LOADS " == *" bulk "* ]]; then bulk "$arm" "$server" "${resolve[@]}"; fi
   stop
   sleep 0.3
 }
 
+# One large file from the origin, and one to it.
+bulk() {
+  local arm=$1 server=$2 resolve=("${@:3}") bytes=$((GB << 30)) speed before
+  before="$(cpu "$server")"
+  speed="$("${for_visitor[@]}" curl -fsS -o /dev/null -w '%{speed_download}' "${resolve[@]}" -A x "$url/bulk/$bytes")"
+  moved download
+  before="$(cpu "$server")"
+  speed="$(head -c "$bytes" /dev/zero | "${for_visitor[@]}" curl -fsS -o /dev/null -w '%{speed_upload}' "${resolve[@]}" -A x \
+    -H "Content-Length: $bytes" -H 'Transfer-Encoding:' -H 'Expect:' -T - "$url/upload")"
+  moved upload
+}
+
+# The speed of a large file, and what each GB of it cost the server.
+moved() {
+  awk -v at="$arm bulk $1" -v speed="$speed" -v cpu="$(($(cpu "$server") - before))" -v gb="$GB" 'BEGIN {
+    printf "%s_MB/s %.0f\n%s_server_cpu_ms/GB %.1f\n", at, speed / 1e6, at, cpu / gb }' | tee -a "$work/samples"
+}
+
 echo "$KIND on $(uname -sr), $(nproc) threads, $(date -Is); reps=$REPS secs=$SECS gb=$GB"
-for rep in $(seq "$REPS"); do
-  echo "── round $rep"
-  for arm in ${ARMS//,/ }; do run "$arm"; done
+IFS=, read -ra order <<< "$ARMS"
+for rep in $(seq 0 "$REPS"); do
+  if [[ "$rep" == 1 ]]; then rm "$work/samples"; fi
+  if [[ "$rep" == 0 ]]; then echo "── to warm up, not counted"; else echo "── round $rep"; fi
+  for arm in "${order[@]}"; do run "$arm"; done
+  mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
 done
-python3 - "$work/samples" <<'PY'
+python3 - "$work/samples" "$ARMS" <<'PY'
 import statistics, sys
-samples, arms = {}, []
+samples, arms = {}, sys.argv[2].split(",")
 for line in open(sys.argv[1]):
     arm, load, what, value = line.split()
     samples.setdefault((load, what), {}).setdefault(arm, []).append(float(value))
-    if arm not in arms:
-        arms.append(arm)
-print("\nmedians, and the difference from the first arm")
+print(f"\nmedians, and the difference from '{arms[0]}' in the same round: average, smallest and largest")
 for (load, what), found in samples.items():
-    first = statistics.median(found[arms[0]])
-    cells = []
+    print(f"{load} {what}")
     for arm in arms:
-        middle = statistics.median(found[arm])
-        cells.append(f"{arm} {middle:.1f} ({(middle / first - 1) * 100:+.1f}%)" if arm != arms[0] else f"{arm} {middle:.1f}")
-    print(f"{load} {what}: " + ", ".join(cells))
+        ratios = [one / first for one, first in zip(found[arm], found[arms[0]])]
+        mean, low, high = ((r - 1) * 100 for r in (statistics.geometric_mean(ratios), min(ratios), max(ratios)))
+        spread = "" if arm == arms[0] else f"{mean:+7.1f}%   ({low:+.1f} .. {high:+.1f})"
+        print(f"    {arm:6} {statistics.median(found[arm]):10.1f} {spread}")
 PY

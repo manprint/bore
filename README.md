@@ -1653,8 +1653,9 @@ yourself is never overwritten. The attack patterns are from the
 [OWASP Core Rule Set](https://coreruleset.org) (Apache 2.0) and are part of bore: see
 [licenses/](licenses/README.md).
 
-**What it costs.** Nothing without `--firewall-dir`; transfers run at the same speed with it. Per
-request, on one PC: about 1 µs for addresses, countries and paths, 4 µs with the whole WAF.
+**What it costs.** Nothing without `--firewall-dir`; transfers run at the same speed with it. For
+each request, on one PC: less than 1 µs for addresses, countries and paths, 3 µs with the whole WAF.
+A server at the limit of its CPU serves 7% fewer small requests with the whole WAF.
 
 ## SSH jump hosts
 

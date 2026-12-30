@@ -21,7 +21,7 @@ Rule: start Sonnet. Drop to Haiku for bulk/mechanical. Escalate to Opus only whe
 
 `bore` — async Rust TCP/UDP tunnel/proxy/transfer (`#![forbid(unsafe_code)]`). Exposes a local port through a remote server, bypassing NAT/firewalls. Ships `bore_cli` lib + `bore` binary.
 
-**Six subcommands:** `bore local <port>` (public tunnel: server assigns public port → local `<port>`); `bore proxy` (secret consumer: connect named provider → relay to local port); `bore server` (relay server); `bore transfer listener|sender` (file transfer: resume, BLAKE3 verify, parallel streams); `bore test-udp` (NAT/UDP diag; `--tcp-secret-id` → two-peer latency/bandwidth test); `bore vpn listen|connect` (Linux L3 VPN, `--features vpn`, root/CAP_NET_ADMIN). Plus `bore vhost` (subdomain reverse proxy) and `bore hash-password` (argon2id line, `--features ssh-gateway`).
+**Six subcommands:** `bore local <port>` (public tunnel: server assigns public port → local `<port>`); `bore proxy` (secret consumer: connect named provider → relay to local port); `bore server` (relay server); `bore transfer listener|sender` (file transfer: resume, BLAKE3 verify, parallel streams); `bore test-udp` (NAT/UDP diag; `--tcp-secret-id` → two-peer latency/bandwidth test); `bore vpn listen|connect` (Linux L3 VPN, `--features vpn`, root/CAP_NET_ADMIN). Plus `bore vhost` (subdomain reverse proxy), `bore firewall check|update|rules` (the server's firewall and WAF) and `bore hash-password` (argon2id line, `--features ssh-gateway`).
 
 **Core transport:**
 - One long-lived yamux-muxed TCP conn per tunnel (control port 7835); plain TCP or TLS (`https://` URL).
@@ -102,6 +102,15 @@ Each line = the rule. `docs/INVARIANTS.md` = why, field measurements, gates, red
 - Fast link (`fast.<base>`): HTTPS only, never stored, label via `ReservedVhostLabel` (never a `VhostConfig` field), success = chunked terminator, two-task pump, `extract_host_from_head` parses the head only.
 
 - Access-log key = `<label>.<base_domain>` (`access_log_key`, inside `relay_vhost`), NEVER the request `Host` or other visitor data: one task + open file per key.
+
+### Firewall / WAF (`--firewall-dir`, `src/firewall/`; entries FW-1..16; user manual `docs/firewall/MANUALE.md`, Italian)
+- Off ⇒ no `Firewall`, nothing added. **Every new way into a tunnel asks the firewall and runs under `firewall::during`** (a struct, never an `async fn`), with a test in `tests/firewall_test.rs` / `firewall_ssh_test.rs`.
+- One decision function, `Policy::judge`, for server, dashboard test and `bore firewall check`. Paths are judged in every reading (`path::readings`); body types too, where backends disagree.
+- The head judged = the head forwarded: `first_head` ends where `take_line` does; never judge a whole read buffer.
+- Files strict; a bad edit keeps the last good rules; only deleting a file opens.
+- Held bodies (`RequestGate`): a refused request never reaches the backend whole; one answer per request.
+- WAF: no `RegexSet`, no Unicode regexes; `waf/crs.rs` is GENERATED (`scripts/firewall/update_crs.py`); after touching the search run `scripts/perf/firewall_bench.sh cost`; a reported false positive goes into `honest-requests.txt` first.
+- The manual is executed by tests (`cli/manual.rs`): keep the form of its blocks. Spamhaus data is never redistributed.
 
 ### Public `--udp`
 - Off ⇒ byte-identical TCP relay. ONE server QUIC endpoint for vhost + public + jump; auth keys bare label / `port:<N>` / `jump:<alias>`. Per-connection round-robin across N QUIC conns, never per-datagram. TCP pool stays warm, fallback in place. Shared `spawn_direct`/`DirectPool` — do not fork. Hole-punch flags secret-only (warn on public).

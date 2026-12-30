@@ -1330,21 +1330,24 @@ riavviare, aggiungi `mode: monitor` ai file.
 
 ## 15. Prestazioni
 
-Senza la cartella non c'è nessun controllo da fare: il codice è quello di prima. Con la
-cartella, misure su un PC (server, sito e client sulla stessa macchina, una richiesta alla
-volta):
+Senza la cartella non c'è nessun controllo da fare: il codice è quello di prima. Ecco le
+misure di un vhost, con i programmi delle immagini Docker, su un PC (server, sito e client
+sulla stessa macchina, una richiesta alla volta):
 
 | | Tempo per richiesta | CPU del server per richiesta |
 |---|---|---|
-| bore 1.7.1 | 28,3 µs | 11,9 µs |
-| 2.0.0, senza firewall | 27,9 µs | 11,4 µs |
-| indirizzi, paesi e path | 28,7 µs | 12,4 µs |
-| tutto il WAF in `block` | 31,7 µs | 15,7 µs |
+| bore 1.7.1 | 29,1 µs | 12,3 µs |
+| 2.0.0, senza firewall | 28,9 µs | 12,3 µs |
+| indirizzi, paesi e path | 29,4 µs | 12,9 µs |
+| tutto il WAF in `block` | 31,8 µs | 15,6 µs |
 
 - La **velocità dei trasferimenti** non cambia: si giudica l'inizio di una richiesta, non i
-  byte che seguono.
-- Un server con la CPU al limite, sommerso di piccole richieste, ne serve circa l'8% in meno
-  con tutto il WAF; in casi sfavorevoli fino al 30%.
+  byte che seguono. Con un file da 8 GB si va da 4,0 a 4,3 GB/s in tutti e tre i casi provati
+  (1.7.1, senza firewall, con le regole), con la stessa CPU per GB.
+- Su una **porta pubblica** le regole sugli indirizzi non hanno un costo misurabile. Con
+  `paths` ogni richiesta va letta: 2 µs in più.
+- Un server con la CPU al limite, sommerso di piccole richieste, ne serve il 7% in meno con
+  tutto il WAF; in casi sfavorevoli circa il 25%.
 - Anche una richiesta fatta apposta per far lavorare il WAF costa poco: circa 1 ms per il
   contenuto, 9 ms nel caso peggiore.
 - La reputazione e i paesi costano 0,1 µs per connessione, qualunque sia la lunghezza delle

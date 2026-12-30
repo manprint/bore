@@ -160,6 +160,8 @@ Agganci (tutti `Option`):
 2. Solo IP e paesi: nessuna perdita di banda.
 3. WAF: tetto per richiesta, provato con contenuti costruiti per rallentarlo.
 
+Rispettati il 2026-12-30, con i binari dell'immagine Docker; misure in `STATE.md`.
+
 ## Rischi
 
 | Rischio | Contromisura |

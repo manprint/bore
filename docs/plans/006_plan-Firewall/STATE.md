@@ -10,7 +10,7 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | F3 | fatto | "dashboard section" | API `firewall`, `/events`, `/summary`, `/check`; pannello `panels/firewall.js`; scudo nelle altre tabelle |
 | F4 | fatto | "web application firewall" | 46 regole in `src/firewall/waf/`; test del CRS, attacchi per regola, richieste oneste; body in `RequestGate`; `scripts/perf/firewall_bench.sh` |
 | F5 | fatto | "limits, bans and paths" | `limiter.rs`, `port.rs`; `RequestRules::of_port`; ban in dashboard |
-| F6 | da fare | | |
+| F6 | fatto | "the bore firewall command" | `update.rs`, `cli.rs`; `check_aws_rules.py`; `firewall_rules.yml`; dati nell'immagine e in `bore-firewall-data.tar.gz`; manuale provato da `cli/manual.rs` |
 | F7 | da fare | | |
 
 ## Fatti accertati (non ripetere la ricerca)
@@ -59,6 +59,13 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
   tranne quando il backend ha già risposto: allora la connessione si chiude e basta.
 - Porte con `paths` fatte con SSH: ogni visitatore ha la sua attività (chi non chiede
   nulla non ferma gli altri), ma i canali si aprono uno alla volta come prima.
+- `bore firewall update` non tocca mai un file che non ha scritto lui: né il DB di un
+  altro produttore, né una lista fatta a mano. Per farglielo gestire si cancella il file.
+- Il controllo delle regole WAF non ferma un rilascio: un tag non si può spostare, e un
+  CRS uscito quella mattina costerebbe un numero di versione. Ci pensa il workflow
+  settimanale, che propone le novità con una pull request.
+- Lista degli scanner: Maltrail (MIT). Il file `mass_scanner.txt` di Maltrail e IPsum
+  si possono ridistribuire; Spamhaus DROP no (`--to-share` lo lascia fuori).
 - `Retry-After` è arrotondato in su a uno di 16 valori: la riga di stato resta un
   testo statico in tutto il percorso dei vhost.
 - `waf: count` (tutti i set) senza nessuna lista di indirizzi è un errore, come

@@ -557,3 +557,15 @@ services:
     #   - ./ssh:/etc/bore/ssh
     #   # BORE_WEBSERVER_LOG access logs (read-write):
     #   - ./logs:/logs:rw
+    #   # BORE_FIREWALL_DIR: the folder, not its files one by one.
+    #   - ./firewall:/firewall:ro
+    #   - ./firewall-log:/firewall-log
+
+  # Keeps the countries and the address lists of the firewall up to date; the
+  # server takes the new files by itself. ./firewall must be writable by UID 1000.
+  # bore-firewall-update:
+  #   image: ${BORE_IMAGE:-ghcr.io/manprint/bore:dev}
+  #   command: ["firewall", "update", "/firewall", "--every", "1d"]
+  #   volumes:
+  #     - ./firewall:/firewall
+  #   restart: unless-stopped

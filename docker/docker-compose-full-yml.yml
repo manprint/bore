@@ -407,8 +407,19 @@ services:
       - ./config-full.example.yml:/vhost/config-full.example.yml:ro
       # - ./ssh:/etc/bore/ssh     # NOT :ro (host key is generated on first run)
       # - ./logs:/logs:rw         # BORE_WEBSERVER_LOG
+      # - ./firewall:/firewall:ro         # BORE_FIREWALL_DIR
+      # - ./firewall-log:/firewall-log    # BORE_FIREWALL_LOG
 
     # Linux production alternative when Docker bridge NAT breaks STUN/reflexive UDP:
     # network_mode: host
     # In that case comment out `networks:`, `sysctls:` (set those keys on the host
     # instead) and the whole `ports:` block.
+
+  # Keeps the countries and the address lists of the firewall up to date; the
+  # server takes the new files by itself. ./firewall must be writable by UID 1000.
+  # bore-firewall-update:
+  #   image: ${BORE_IMAGE:-ghcr.io/manprint/bore:dev}
+  #   command: ["firewall", "update", "/firewall", "--every", "1d"]
+  #   volumes:
+  #     - ./firewall:/firewall
+  #   restart: unless-stopped

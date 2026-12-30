@@ -7,7 +7,7 @@ use super::super::test_db;
 use super::*;
 
 const PLACES: [(&str, u8, &str, &str); 2] =
-    [("20.44.0.0", 16, "IT", "EU"), ("6.6.0.0", 16, "US", "NA")];
+    [("198.51.0.0", 16, "IT", "EU"), ("6.6.0.0", 16, "US", "NA")];
 
 fn firewall(dir: &Path, files: &[(&str, &str)]) -> Firewall {
     std::fs::write(dir.join("country.mmdb"), test_db::country_db(&PLACES)).unwrap();
@@ -37,14 +37,14 @@ fn json(value: impl Serialize) -> Value {
 const FILES: [(&str, &str); 6] = [
     (
         "lists.yml",
-        "office: [20.44.72.9, list:rest]\nrest: [10.0.0.0/8]",
+        "office: [198.51.100.9, list:rest]\nrest: [10.0.0.0/8]",
     ),
     (
         "vhosts/avic.yml",
         "\
 status: 404
 allow: [country:IT, list:office]
-deny: ['20.44.1.0/24']
+deny: ['198.51.1.0/24']
 paths:
   - { path: /Admin/, allow: [list:office], status: 403 }
   - { path: /login, rate-limit: { requests: 10, per: 60s } }
@@ -103,7 +103,7 @@ fn rules_are_shown_as_they_are_written() {
             "mode": "enforce",
             "status": 404,
             "allow": ["country:IT", "list:office"],
-            "deny": ["20.44.1.0/24"],
+            "deny": ["198.51.1.0/24"],
             "paths": [
                 { "path": "/Admin/", "allow": ["list:office"], "status": 403 },
                 { "path": "/login", "rate_limit": "10 per 1m" },
@@ -135,7 +135,7 @@ fn rules_are_shown_as_they_are_written() {
     assert_eq!(
         view["lists"],
         json!([
-            { "name": "office", "entries": ["20.44.72.9", "list:rest"] },
+            { "name": "office", "entries": ["198.51.100.9", "list:rest"] },
             { "name": "rest", "entries": ["10.0.0.0/8"] },
         ])
     );
@@ -193,7 +193,7 @@ fn events_are_filtered_by_what_is_asked() {
     }
     record(
         &firewall,
-        "20.44.72.9",
+        "198.51.100.9",
         vhost("rd"),
         "GET /x",
         Outcome::WouldBlock,
@@ -325,7 +325,7 @@ fn bans_are_shown_for_as_long_as_they_last() {
     };
     refuse("6.6.6.6", vhost("avic"));
     refuse("6.6.6.7", vhost("rd"));
-    refuse("20.44.72.9", vhost("avic"));
+    refuse("198.51.100.9", vhost("avic"));
     let mut bans = bans();
     for (at, lasts) in [(0, 7200), (1, 3600)] {
         let left = bans[at]["left"].take().as_u64().unwrap();
@@ -447,7 +447,7 @@ fn a_question_is_answered_with_the_rules_in_force() {
     let firewall = firewall(dir.path(), &FILES);
     let ask = |query: &str| json(firewall.answer(&Question::parse(query).unwrap()));
     assert_eq!(
-        ask("kind=vhost&name=AVIC&ip=20.44.72.8&path=/admin/x"),
+        ask("kind=vhost&name=AVIC&ip=198.51.100.8&path=/admin/x"),
         json!({
             "verdict": "refused",
             "file": "vhosts/avic.yml",
@@ -460,7 +460,7 @@ fn a_question_is_answered_with_the_rules_in_force() {
     );
     for (query, verdict, file, status) in [
         (
-            "kind=vhost&name=avic&ip=20.44.72.8",
+            "kind=vhost&name=avic&ip=198.51.100.8",
             "allowed",
             "vhosts/avic.yml",
             Value::Null,
@@ -472,7 +472,7 @@ fn a_question_is_answered_with_the_rules_in_force() {
             404.into(),
         ),
         (
-            "kind=vhost&name=avic&ip=20.44.1.1",
+            "kind=vhost&name=avic&ip=198.51.1.1",
             "refused",
             "vhosts/avic.yml",
             404.into(),
@@ -490,13 +490,13 @@ fn a_question_is_answered_with_the_rules_in_force() {
             403.into(),
         ),
         (
-            "kind=port&name=3500&ip=20.44.72.9",
+            "kind=port&name=3500&ip=198.51.100.9",
             "refused",
             "ports/3500.yml",
             Value::Null,
         ),
         (
-            "kind=secret&name=db&ip=20.44.72.9",
+            "kind=secret&name=db&ip=198.51.100.9",
             "refused",
             "secret/db.yml",
             Value::Null,

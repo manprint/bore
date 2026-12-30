@@ -56,8 +56,23 @@ ENV BORE_GIT_SHA=${BORE_GIT_SHA}
 COPY . .
 RUN cargo build --release --locked --features vpn,ssh-gateway
 
-# ── runtime ──────────────────────────────────────────────────────────────────
-FROM scratch
+# ── binary ───────────────────────────────────────────────────────────────────
+# Only the program, for who wants it out of the image (`--target binary`).
+FROM scratch AS binary
 COPY --from=builder /home/rust/src/target/release/bore .
+
+# ── firewall data ────────────────────────────────────────────────────────────
+# What the firewall refers to (countries, addresses of attackers), as it is on
+# the day of the build: it runs again whenever the program is built again. Only
+# what may be given to others.
+FROM builder AS firewall-data
+RUN mkdir /firewall-data \
+    && target/release/bore firewall update /firewall-data --to-share
+COPY licenses /firewall-data/licenses
+
+# ── runtime ──────────────────────────────────────────────────────────────────
+FROM binary
+COPY --from=firewall-data /firewall-data /usr/share/bore
+ENV BORE_FIREWALL_DATA=/usr/share/bore
 USER 1000:1000
 ENTRYPOINT ["./bore"]

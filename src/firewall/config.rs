@@ -686,8 +686,11 @@ fn path(text: &str) -> Result<String, String> {
 
 /// A duration as `30s`, `5m`, `2h` or `1d`.
 fn duration(text: &Spanned<String>, max: Duration) -> Parsed<Duration> {
-    let fail = |why: String| Err(ConfigError::at(line_of(text), why));
-    let value = text.value.as_str();
+    time_span(&text.value, max).map_err(|why| ConfigError::at(line_of(text), why))
+}
+
+/// `30s`, `5m`, `2h` or `1d`.
+pub(super) fn time_span(value: &str, max: Duration) -> Result<Duration, String> {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = value.split_at(digits);
     let seconds = match unit {
@@ -695,23 +698,25 @@ fn duration(text: &Spanned<String>, max: Duration) -> Parsed<Duration> {
         "m" => 60,
         "h" => 3600,
         "d" => 86_400,
-        _ => {
-            return fail(format!(
-                "'{value}' is not a duration: write a number and s, m, h or d, as in 5m"
-            ))
-        }
+        _ => 0,
     };
+    let is_text = || {
+        Err(format!(
+            "'{value}' is not a duration: write a number and s, m, h or d, as in 5m"
+        ))
+    };
+    if seconds == 0 {
+        return is_text();
+    }
     match number
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(seconds))
     {
-        Some(0) => fail(format!("'{value}' is no time at all")),
+        Some(0) => Err(format!("'{value}' is no time at all")),
         Some(total) if total <= max.as_secs() => Ok(Duration::from_secs(total)),
-        Some(_) => fail(format!("'{value}' is too long: at most {}", human(max))),
-        None => fail(format!(
-            "'{value}' is not a duration: write a number and s, m, h or d, as in 5m"
-        )),
+        Some(_) => Err(format!("'{value}' is too long: at most {}", human(max))),
+        None => is_text(),
     }
 }
 

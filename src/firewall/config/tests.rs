@@ -33,7 +33,7 @@ fn a_file_says_who_enters_and_who_does_not() {
     let yaml = "\
 # Italia e Spagna, tranne una rete
 mode: monitor
-allow: [country:it, continent:EU, \"20.63.209.173\", 10.1.2.3/8, list:Ufficio, private]
+allow: [country:it, continent:EU, \"203.0.113.173\", 10.1.2.3/8, list:Ufficio, private]
 deny:
   - 203.0.113.0/24
   - 2001:db8::/32   # commento
@@ -48,7 +48,7 @@ deny:
             [
                 "country:IT",
                 "continent:EU",
-                "20.63.209.173",
+                "203.0.113.173",
                 "10.0.0.0/8",
                 "list:ufficio",
                 "private",
@@ -615,7 +615,7 @@ fn durations_have_a_unit() {
 #[test]
 fn lists_are_named_groups_that_may_hold_others() {
     let lists = parse_lists(
-        "Miei: [20.63.209.173, 20.44.72.9]\nufficio-1: 10.0.0.0/8\ntutti:\n  - list:miei\n  \
+        "Miei: [203.0.113.173, 198.51.100.9]\nufficio-1: 10.0.0.0/8\ntutti:\n  - list:miei\n  \
          - list:UFFICIO-1\n  - country:IT\n",
     )
     .unwrap();

@@ -20,9 +20,9 @@ use crate::http_framing::request_line;
 pub(crate) const BODY_WINDOW: usize = 8 * 1024;
 
 /// The sizes of the `SizeRestrictions` rules.
-const MAX_PATH: usize = 1024;
-const MAX_QUERY: usize = 2048;
-const MAX_COOKIE: usize = 10_240;
+pub(super) const MAX_PATH: usize = 1024;
+pub(super) const MAX_QUERY: usize = 2048;
+pub(super) const MAX_COOKIE: usize = 10_240;
 
 /// Looked for by the rules on every header. The one on scripts leaves out the
 /// cookies, which have a rule of their own.

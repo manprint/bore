@@ -419,6 +419,7 @@ dependencies = [
  "clap",
  "dashmap",
  "fastrand",
+ "flate2",
  "futures-lite",
  "futures-util",
  "hex",

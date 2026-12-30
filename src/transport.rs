@@ -304,6 +304,13 @@ pub(crate) fn client_config_with_extra_roots(ca_pem: Option<&[u8]>) -> Result<Cl
     Ok(Arc::new(config))
 }
 
+/// To download from a public web server, whose certificate is verified.
+pub(crate) fn web_client_config() -> Result<ClientTlsConfig> {
+    let mut config = client_config(false)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
 fn default_root_store(ca_pem: Option<&[u8]>) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

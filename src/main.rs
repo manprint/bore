@@ -69,6 +69,9 @@ use tracing::{info, warn};
 /// Owned by the library so that the binary's `--version` and the admin API's
 /// `server_version` can never disagree about which build is running.
 use bore_cli::FULL_VERSION;
+
+use bore_cli::firewall::cli::FirewallCommand;
+
 /// The server every client subcommand points at when `--to` / `BORE_SERVER` is
 /// omitted: `bore local`, `proxy`, `vhost`, `transfer listener`/`sender`,
 /// `test-udp`, `vpn listen`/`connect` and `sshjhost` all take their
@@ -1197,6 +1200,12 @@ enum Command {
         /// Skip the TCP relay benchmark and only test the direct UDP path.
         #[clap(long)]
         udp_only: bool,
+    },
+
+    /// Check the rules of the server's firewall, and update what they refer to.
+    Firewall {
+        #[clap(subcommand)]
+        command: FirewallCommand,
     },
 
     /// Generate an argon2id hash line for --ssh-passwords-file; reads the password from stdin.
@@ -3501,6 +3510,12 @@ async fn dispatch(command: Command) -> Result<()> {
                     nat_udp_preferred_port,
                 )
                 .await?;
+            }
+        }
+
+        Command::Firewall { command } => {
+            if !bore_cli::firewall::cli::run(command).await? {
+                std::process::exit(1);
             }
         }
 

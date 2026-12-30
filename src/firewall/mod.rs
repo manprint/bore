@@ -9,6 +9,7 @@
 //! - [`Pass`] is one connection that was let in, [`http::Visit`] one that is
 //!   asked about request by request. Both are asked again when the rules change.
 
+pub mod cli;
 mod config;
 mod events;
 mod geo;
@@ -20,6 +21,7 @@ mod path;
 mod policy;
 mod port;
 mod store;
+pub mod update;
 mod view;
 pub mod waf;
 

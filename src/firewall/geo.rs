@@ -163,9 +163,9 @@ mod tests {
     use super::*;
 
     const PLACES: &[(&str, u8, &str, &str)] = &[
-        ("82.0.0.0", 8, "IT", "EU"),
-        ("20.63.0.0", 16, "ES", "EU"),
-        ("20.63.209.173", 32, "FR", "EU"),
+        ("203.0.0.0", 8, "IT", "EU"),
+        ("203.0.0.0", 16, "ES", "EU"),
+        ("203.0.113.173", 32, "FR", "EU"),
         ("2001:db8::", 32, "US", "NA"),
     ];
 
@@ -179,13 +179,13 @@ mod tests {
     fn an_address_is_where_the_most_specific_network_says() {
         let db = CountryDb::new(country_db(PLACES)).unwrap();
         for (ip, expected) in [
-            ("82.1.2.3", "IT/EU"),
-            ("20.63.0.0", "ES/EU"),
-            ("20.63.209.172", "ES/EU"),
-            ("20.63.209.173", "FR/EU"),
-            ("::ffff:20.63.209.173", "FR/EU"),
-            ("20.63.209.174", "ES/EU"),
-            ("83.0.0.0", "-/-"),
+            ("203.1.2.3", "IT/EU"),
+            ("203.0.0.0", "ES/EU"),
+            ("203.0.113.172", "ES/EU"),
+            ("203.0.113.173", "FR/EU"),
+            ("::ffff:203.0.113.173", "FR/EU"),
+            ("203.0.113.174", "ES/EU"),
+            ("204.0.0.0", "-/-"),
             ("10.0.0.1", "-/-"),
             ("2001:db8:1::1", "US/NA"),
             ("2001:db9::", "-/-"),
@@ -218,7 +218,7 @@ mod tests {
             // The end alone keeps the metadata.
             if length > 0 {
                 if let Ok(db) = CountryDb::new(good[length..].to_vec()) {
-                    place(&db, "20.63.209.173");
+                    place(&db, "203.0.113.173");
                 }
             }
         }
@@ -230,7 +230,7 @@ mod tests {
                 bytes[at] = random.u8(..);
             }
             if let Ok(db) = CountryDb::new(bytes) {
-                for ip in ["20.63.209.173", "1.1.1.1", "2001:db8::1", "::"] {
+                for ip in ["203.0.113.173", "1.1.1.1", "2001:db8::1", "::"] {
                     place(&db, ip);
                 }
             }

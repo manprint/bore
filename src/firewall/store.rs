@@ -28,9 +28,9 @@ use crate::vhost::is_label;
 
 /// A rule file is written by hand: a larger one is a mistake.
 const MAX_FILE: u64 = 1024 * 1024;
-const MAX_DATA: u64 = 256 * 1024 * 1024;
-const COUNTRY_DB: &str = "country.mmdb";
-const REPUTATION_FOLDER: &str = "reputation";
+pub(super) const MAX_DATA: u64 = 256 * 1024 * 1024;
+pub(super) const COUNTRY_DB: &str = "country.mmdb";
+pub(super) const REPUTATION_FOLDER: &str = "reputation";
 
 /// Files at the top of the directory, next to `lists.yml`.
 const SINGLE: [(&str, Kind); 4] = [
@@ -500,17 +500,23 @@ fn is_of_attackers(network: &Network) -> bool {
 
 /// An address or a network on each line. What follows it is not read, as in the
 /// lists that count how many others have an address; comments start with `#` or
-/// `;`.
-fn read_addresses(bytes: Vec<u8>) -> Result<(NetworkSet, DataReport), String> {
+/// `;`. Spamhaus makes a JSON object of each line.
+pub(super) fn networks_in(bytes: &[u8]) -> Result<Vec<Network>, String> {
     let (mut networks, mut others) = (Vec::new(), 0usize);
     for line in bytes.split(|b| *b == b'\n') {
-        let end = line.iter().position(|b| matches!(b, b'#' | b';'));
-        let line = String::from_utf8_lossy(&line[..end.unwrap_or(line.len())]);
-        let Some(entry) = line.split([' ', '\t', ',', '\r']).find(|e| !e.is_empty()) else {
+        let line = String::from_utf8_lossy(line);
+        let object = Some(&line).filter(|line| line.starts_with('{'));
+        let object = object.and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+        let text = match &object {
+            // One of them says who made the list.
+            Some(object) => object["cidr"].as_str().unwrap_or(""),
+            None => line.split(['#', ';']).next().unwrap_or(""),
+        };
+        let Some(entry) = text.split([' ', '\t', ',', '\r']).find(|e| !e.is_empty()) else {
             continue;
         };
         match Network::parse(entry) {
-            Ok(network) if is_of_attackers(&network) => networks.push((network, 0)),
+            Ok(network) if is_of_attackers(&network) => networks.push(network),
             Ok(_) => {}
             Err(_) => others += 1,
         }
@@ -518,7 +524,12 @@ fn read_addresses(bytes: Vec<u8>) -> Result<(NetworkSet, DataReport), String> {
     if networks.is_empty() || others > networks.len() {
         return Err("this is not a list of addresses, one on each line".to_string());
     }
-    let networks = NetworkSet::new(networks);
+    Ok(networks)
+}
+
+fn read_addresses(bytes: Vec<u8>) -> Result<(NetworkSet, DataReport), String> {
+    let networks = networks_in(&bytes)?.into_iter();
+    let networks = NetworkSet::new(networks.map(|network| (network, 0)));
     let report = DataReport {
         kind: format!("{} networks", networks.len()),
         ..DataReport::default()

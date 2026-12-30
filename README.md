@@ -51,6 +51,8 @@ frills attached.
   - [Serving over HTTPS/HTTP](#serving-over-httpshttp)
   - [Basic auth on tunnels](#basic-auth-on-tunnels)
   - [Admin status page](#admin-status-page)
+- [Firewall and WAF (`--firewall-dir`)](#firewall-and-waf)
+  - [Manuale italiano completo](docs/firewall/MANUALE.md)
 - [SSH jump hosts (`bore sshjhost` / OpenSSH provider)](#ssh-jump-hosts)
 - [SSH ingress gateway (no `bore` client needed)](#ssh-ingress-gateway)
 - [Secret tunnels (no public port)](#secret-tunnels-no-public-port)
@@ -255,6 +257,20 @@ Only then do the three publishing workflows run, as called workflows: the GHCR i
 `bore-ssh-client` image, and the GitHub Release with every Linux, Windows and Android binary
 attached.
 
+**The data of the firewall is always that of the day.** The countries and the address lists are
+downloaded while the image is built and for `bore-firewall-data.tar.gz`; if that fails, so does the
+publication, and running the failed jobs again is enough. The **rules** of the WAF are in the
+repository, and `.github/workflows/firewall_rules.yml` looks after them: every Monday it takes the
+latest OWASP CRS and the rule list of AWS and, if something is new and passes the tests of the WAF,
+opens a pull request on `dev`. A release also says if they are not the latest ones ("Advisory / WAF
+rules up to date"), without stopping: a tag cannot be moved. To know before tagging:
+
+```shell
+python3 scripts/firewall/check_aws_rules.py      # names and actions of the rules, against the AWS documentation
+python3 scripts/firewall/update_crs.py --check   # attack patterns, against the latest CRS (needs PyYAML)
+python3 scripts/firewall/update_crs.py           # take them; then: cargo test --lib firewall::
+```
+
 **The macOS legs run separately, in `.github/workflows/release-macos.yml`.** Hosted arm64
 macOS runners are routinely unavailable (jobs cancelled with zero steps: "The job was not
 acquired by Runner of type hosted even after multiple attempts"), and a release that waits for
@@ -393,6 +409,7 @@ variable shown in each table — handy for Docker/systemd.
 | `bore transfer web` | Open a browser-to-browser end-to-end encrypted transfer room and hold it | [Browser-to-browser transfer](#browser-to-browser-transfer-bore-transfer-web) |
 | `bore test-udp` | NAT/UDP diagnostic; two-peer latency/bandwidth test with `--tcp-secret-id` | [Diagnosing UDP/NAT](#diagnosing-udp--nat-bore-test-udp) |
 | `bore vpn listen` / `bore vpn connect` | Point-to-point L3 VPN (`--features vpn`, root/`CAP_NET_ADMIN`) | [VPN](#vpn--point-to-point-l3-tunnel) |
+| `bore firewall check` / `update` / `rules` | Check the files of the server's firewall and try them on a visitor, download countries and address lists, list the WAF rules | [Firewall and WAF](#firewall-and-waf) |
 | `bore hash-password` | Generate an Argon2id hash line for `--ssh-passwords-file` (`--features ssh-gateway`) | [SSH ingress gateway](#ssh-ingress-gateway) |
 
 The default server for every client/proxy/transfer/test-udp command, if `--to`/`BORE_SERVER`
@@ -1414,6 +1431,11 @@ Access logging (always available):
       --webserver-log <DIR>                   Write access logs in nginx-combined format to <DIR> (off by default) [env: BORE_WEBSERVER_LOG=]
       --webserver-log-max-files <N>            Max rotated log files retained per target [env: BORE_WEBSERVER_LOG_MAX_FILES=] [default: 4]
       --webserver-log-max-file-size <MB>       Max MiB per log file before rotation [env: BORE_WEBSERVER_LOG_MAX_FILE_SIZE=] [default: 100]
+
+Firewall (always available; see "Firewall and WAF" below):
+      --firewall-dir <DIR>       Directory with the rules: one YAML file for each vhost, port, dashboard, ... to protect. Not set: nothing is restricted [env: BORE_FIREWALL_DIR=]
+      --firewall-log <DIR>       Directory for firewall.log, with what was refused; it brings the events of the dashboard back after a restart. Requires --firewall-dir [env: BORE_FIREWALL_LOG=]
+      --firewall-data <DIR>      Country database and address lists to use when --firewall-dir has none; the Docker image sets it to its own [env: BORE_FIREWALL_DATA=]
 ```
 
 ### Serving over HTTPS/HTTP
@@ -1539,6 +1561,100 @@ key, and the payload is ciphertext it never stores.
 
 Annotate any tunnel with `--notes "..."` (on `bore local`/`bore proxy`/`bore vhost`, or
 `notes=` via the SSH gateway) to label it on this page.
+
+## Firewall and WAF
+
+Decide **who may reach what**, with files on the server: a vhost, a public port, the dashboard,
+a secret tunnel, a VPN, a jump host, the server itself. Block by address, network, country and
+path, with exceptions; limit requests, ban who insists; stop common attacks on vhosts with the
+three rule groups that AWS WAF turns on by default. Clients, native or SSH, need no change and no
+update.
+
+> **The complete manual is in Italian: [docs/firewall/MANUALE.md](docs/firewall/MANUALE.md)**
+> — every key, every case, all 46 WAF rules, recipes ready for production. Its examples are run
+> by the test suite. What follows is the short version.
+
+**Everything is optional.** Without `--firewall-dir` nothing changes. With it, whatever has no
+file has no restriction.
+
+```text
+firewall/
+├── lists.yml              names for groups of addresses
+├── control.yml            who may use the server: bore and SSH clients
+├── admin.yml              the dashboard and its API
+├── fastlink.yml           fast links
+├── webtransfer.yml        browser-to-browser transfer
+├── vhosts/<label>.yml     one vhost             vhosts/_default.yml: all the others
+├── ports/<port>.yml       one public port       ports/_default.yml
+├── secret/<id>.yml        who uses a secret tunnel
+├── vpn/<id>.yml           who connects to a VPN
+├── jump/<alias>.yml       who uses an SSH jump host
+├── country.mmdb           countries             (the Docker image has its own)
+└── reputation/*.txt       addresses of attackers, for the WAF (idem)
+```
+
+```yaml
+# firewall/vhosts/shop.yml: protects shop.<base domain>
+mode: monitor                  # refuse nobody, show who would be: remove it when it is right
+allow: [country:IT, list:office, private]
+deny: [203.0.113.66]           # wins over allow, on every path
+paths:                         # the longest one applies
+  - path: /admin
+    allow: [list:office]       # replaces the general one
+    status: 404
+  - path: /login
+    rate-limit: { requests: 10, per: 1m }
+waf:                           # vhosts only
+  ip-reputation: block         # block, count (only tell) or disabled
+  known-bad-inputs: block
+  core:
+    action: block
+    rules: { SizeRestrictions_BODY: count }   # or every upload over 8 KB is refused
+ban: { after: 20, within: 10m, for: 1h }
+```
+
+```shell
+bore server ... --firewall-dir /etc/bore/firewall --firewall-log /var/log/bore-firewall
+```
+
+| | |
+|---|---|
+| An edit | is in force within two seconds, no restart; open connections that are no longer allowed are closed |
+| A mistake in a file | keeps the rules it had before; a file that was never right closes its service only (unless it says `mode: monitor`). Errors have a line number, in the log, in the dashboard and in `bore firewall check` |
+| Who is refused | gets `403` (or `404`, or `429` past a limit) where there is HTTP; elsewhere the connection is closed |
+| `_default.yml` | is **replaced** by the file of a single vhost or port, never added to it |
+| A port with `paths` | takes HTTP only, and every request is judged. A port with its own file is never handed out at random |
+| Behind a proxy or a CDN | list it in [`trusted_proxies`](#server-configuration-vhostyml): the visitor is then the one in `X-Forwarded-For` |
+| The dashboard | has a **Firewall** section: rules, events with country and rule, summary, bans and a "Who gets in?" test. Read-only. `GET /admin/api/v1/firewall`, `/events`, `/summary`, `/check` give the same as JSON |
+
+**Before publishing, ask.** The command uses the same function as the server:
+
+```shell
+bore firewall check ./firewall                                                  # are the files right?
+bore firewall check ./firewall --vhost shop --ip 203.0.113.9 --path /admin      # would this visitor get in?
+bore firewall check ./firewall --vhost shop --ip 203.0.113.9 --path '/?q=<script>' -H 'User-Agent: curl'
+bore firewall rules                                                             # the WAF, rule by rule
+```
+
+**Countries and address lists.** The Docker image carries those of the day it was built, in
+`/usr/share/bore` (`BORE_FIREWALL_DATA`), and every release has them in
+`bore-firewall-data.tar.gz`. To keep them fresh, a server that is running takes the new files by
+itself:
+
+```shell
+bore firewall update /etc/bore/firewall               # once; or from cron
+bore firewall update /etc/bore/firewall --every 1d    # for ever: see the sidecar in docker/docker-compose.server.yml
+```
+
+Sources: [IP Geolocation by DB-IP](https://db-ip.com) (CC BY 4.0), [IPsum](https://github.com/stamparm/ipsum),
+[Maltrail](https://github.com/stamparm/maltrail) and [Spamhaus DROP](https://www.spamhaus.org/drop/),
+which may not be redistributed and is only downloaded by your server. A file that you put there
+yourself is never overwritten. The attack patterns are from the
+[OWASP Core Rule Set](https://coreruleset.org) (Apache 2.0) and are part of bore: see
+[licenses/](licenses/README.md).
+
+**What it costs.** Nothing without `--firewall-dir`; transfers run at the same speed with it. Per
+request, on one PC: about 1 µs for addresses, countries and paths, 4 µs with the whole WAF.
 
 ## SSH jump hosts
 

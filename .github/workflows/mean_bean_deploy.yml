@@ -273,3 +273,39 @@ jobs:
           files: |
             ${{ env.BIN }}-${{ steps.ver.outputs.name }}-aarch64-linux-android.tar.gz
             ${{ env.BIN }}-aarch64-linux-android
+
+  # What the firewall refers to, for who installs a binary: the countries and the
+  # address lists of today, which the Docker image has inside. One archive for all
+  # platforms, always with the same name. See docs/firewall/MANUALE.md.
+  firewall-data:
+    if: inputs.platforms != 'macos-only'
+    runs-on: ubuntu-latest
+    needs: create-release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup | Version
+        id: ver
+        run: bash ci/version.bash
+
+      - name: Setup | Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build | Download the data
+        run: |
+          mkdir bore-firewall-data
+          cargo run --locked -- firewall update bore-firewall-data --to-share
+          cp -r licenses bore-firewall-data/
+
+      - name: Package | Compressed archive
+        run: tar -czvf bore-firewall-data.tar.gz bore-firewall-data
+
+      - name: Upload | Release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          # As in the other jobs: the default would claim "latest".
+          make_latest: ${{ steps.ver.outputs.is_latest }}
+          prerelease: ${{ steps.ver.outputs.is_prerelease }}
+          files: bore-firewall-data.tar.gz

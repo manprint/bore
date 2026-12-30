@@ -1,0 +1,85 @@
+# The rules of the WAF come from two places that change without anyone telling us:
+# the attack patterns of the OWASP Core Rule Set, and the list of rules in the
+# documentation of AWS. Once a week this takes what is new and, if there is
+# something, proposes it with a pull request.
+#
+# The patterns go through all the tests of the WAF first: the attacks they must
+# find, the honest requests they must leave alone, and the time they take. When a
+# choice made in update_crs.py does not fit the new release, the job fails and
+# says which one: that needs a person.
+#
+# The addresses and the countries are not here: they change every day, and are
+# downloaded when an image is built (Dockerfile) and by `bore firewall update`.
+name: Firewall rules
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the branch of the proposal
+  pull-requests: write
+
+concurrency:
+  group: firewall-rules
+
+jobs:
+  update:
+    name: Take the latest rules
+    runs-on: ubuntu-latest
+    env:
+      # Where the work is done, and what the proposal is for.
+      BASE: dev
+      BRANCH: firewall-rules-update
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE }}
+
+      - name: Setup | YAML for the script
+        run: sudo apt-get install -y python3-yaml
+
+      - name: Take | Attack patterns, from the OWASP CRS
+        run: python3 scripts/firewall/update_crs.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Take | Names and actions of the rules, from AWS
+        run: python3 scripts/firewall/check_aws_rules.py --write | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Is there anything new?
+        id: new
+        run: |
+          if git diff --quiet; then
+            echo "Nothing new." >>"$GITHUB_STEP_SUMMARY"
+          else
+            git diff --stat >>"$GITHUB_STEP_SUMMARY"
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup | Rust
+        if: steps.new.outputs.found
+        uses: dtolnay/rust-toolchain@stable
+
+      # A rule that AWS added or changed makes these fail until catalog.rs has it.
+      - name: Test
+        if: steps.new.outputs.found
+        run: "cargo test --locked --lib firewall::"
+
+      - name: Propose
+        if: steps.new.outputs.found
+        run: |
+          version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' src/firewall/waf/crs.rs)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "Update the rules of the WAF ($version)"
+          git push --force origin "$BRANCH"
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            echo "The open pull request now has these rules."
+            exit 0
+          fi
+          gh pr create --head "$BRANCH" --base "$BASE" \
+            --title "Update the rules of the WAF ($version)" \
+            --body "Written by firewall_rules.yml, whose tests of the WAF passed. The full CI does not start by itself on a pull request made by a workflow: close it and open it again." \
+            || { echo "::error::branch $BRANCH is pushed, but this repository does not let a workflow open a pull request (Settings > Actions > General): open it by hand"; exit 1; }

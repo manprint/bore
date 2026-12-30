@@ -214,6 +214,23 @@ jobs:
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
 
+  # ── Are the rules of the WAF the latest? Only told, never a gate: a tag cannot
+  #    be moved, and a CRS published this morning must not cost a version. Every
+  #    week firewall_rules.yml proposes what is new; the data that changes every
+  #    day is downloaded while the image and the archives are built.
+  firewall-rules:
+    name: Advisory / WAF rules up to date
+    needs: preflight
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y python3-yaml
+      - run: python3 scripts/firewall/check_aws_rules.py
+      - run: python3 scripts/firewall/update_crs.py --check
+
   # ── The gates. Reused, never copied: a duplicated gate drifts from the CI it
   #    was copied from, and the drift is only discovered by shipping.
   gate-ci:

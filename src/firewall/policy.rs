@@ -655,7 +655,7 @@ mod tests {
     use super::*;
 
     const LISTS: &str = "\
-miei: [20.63.209.173, 20.44.72.9]
+miei: [203.0.113.173, 198.51.100.9]
 rete: [10.0.0.0/8, '2001:db8::/32', country:SM]
 tutti: [list:miei, list:rete]
 ";
@@ -872,14 +872,14 @@ tutti: [list:miei, list:rete]
                 "deny continent:AS",
             ),
             // Lists, and lists of lists.
-            ("allow: [list:miei]", "20.44.72.9 IT EU", ""),
-            ("allow: [list:miei]", "20.44.72.8 IT EU", "not in allow"),
+            ("allow: [list:miei]", "198.51.100.9 IT EU", ""),
+            ("allow: [list:miei]", "198.51.100.8 IT EU", "not in allow"),
             ("allow: [list:tutti]", "2001:db8:1::1", ""),
             ("allow: [list:tutti]", "5.5.5.5 SM EU", ""),
             (
                 "deny: [list:miei]",
-                "20.44.72.9",
-                "deny list:miei (20.44.72.9)",
+                "198.51.100.9",
+                "deny list:miei (198.51.100.9)",
             ),
             (
                 "deny: [list:tutti]",
@@ -907,7 +907,7 @@ deny: [6.6.6.6]
 status: 404
 paths:
   - {path: /admin, allow: [list:miei], status: 403}
-  - {path: /admin/api, deny: [20.63.209.173]}
+  - {path: /admin/api, deny: [203.0.113.173]}
   - {path: /webhook, allow: [any]}
   - {path: /webhook/old, deny: [any]}
 ";
@@ -923,9 +923,9 @@ paths:
             ("6.6.6.6 IT EU", "/", "deny 6.6.6.6"),
             // `allow` of a path takes the place of the general one, both ways.
             ("1.1.1.1 IT EU", "/admin", "/admin not in allow"),
-            ("20.44.72.9 FR EU", "/admin", ""),
-            ("20.44.72.9 FR EU", "/admin/users", ""),
-            ("20.44.72.9 FR EU", "/administrator", "not in allow"),
+            ("198.51.100.9 FR EU", "/admin", ""),
+            ("198.51.100.9 FR EU", "/admin/users", ""),
+            ("198.51.100.9 FR EU", "/administrator", "not in allow"),
             ("1.1.1.1 FR EU", "/webhook", ""),
             ("1.1.1.1", "/webhook/stripe", ""),
             // The general `deny` holds everywhere.
@@ -933,20 +933,20 @@ paths:
             // A path without `allow` keeps the one of the path above, not the
             // general one.
             ("1.1.1.1 IT EU", "/admin/api", "/admin not in allow"),
-            ("20.44.72.9 FR EU", "/admin/api", ""),
+            ("198.51.100.9 FR EU", "/admin/api", ""),
             (
-                "20.63.209.173",
+                "203.0.113.173",
                 "/admin/api/x",
-                "/admin/api deny 20.63.209.173",
+                "/admin/api deny 203.0.113.173",
             ),
-            ("20.63.209.173", "/admin/apis", ""),
+            ("203.0.113.173", "/admin/apis", ""),
             ("1.1.1.1", "/webhook/old", "/webhook/old deny any"),
             ("1.1.1.1", "/webhook/older", ""),
             // Every reading must pass.
             ("1.1.1.1", "/webhook/../admin", "/admin not in allow"),
             ("1.1.1.1", "/webhook/%2e%2e/", "not in allow"),
             ("1.1.1.1 IT EU", "/x/..;/admin", "/admin not in allow"),
-            ("20.44.72.9 FR EU", "/admin//../", "not in allow"),
+            ("198.51.100.9 FR EU", "/admin//../", "not in allow"),
         ] {
             assert_eq!(outcome(&policy, who, path), rule, "{who} {path}");
         }
@@ -977,7 +977,7 @@ paths:
              - {path: /open, allow: [any]}\n",
         );
         assert_eq!(outcome(&policy, "1.1.1.1 IT", "/x"), "/ not in allow");
-        assert_eq!(outcome(&policy, "20.44.72.9", "/x"), "");
+        assert_eq!(outcome(&policy, "198.51.100.9", "/x"), "");
         assert_eq!(outcome(&policy, "1.1.1.1", "/open"), "");
     }
 
@@ -991,18 +991,18 @@ paths:
         };
         let long = format!("/{}", "a".repeat(9000));
         assert_eq!(
-            judged(&policy, "20.44.72.9 IT", "/admin/%00").unwrap().0,
+            judged(&policy, "198.51.100.9 IT", "/admin/%00").unwrap().0,
             400
         );
-        assert_eq!(judged(&policy, "20.44.72.9 IT", &long).unwrap().0, 414);
+        assert_eq!(judged(&policy, "198.51.100.9 IT", &long).unwrap().0, 414);
         assert_eq!(
             judged(&policy, "6.6.6.6 IT", "/%00"),
             Some((404, "deny 6.6.6.6".into()))
         );
         let simple = compiled("allow: [country:IT]");
-        assert_eq!(judged(&simple, "20.44.72.9 IT", "/%00"), None);
-        assert_eq!(judged(&simple, "20.44.72.9 IT", &long), None);
-        assert_eq!(judged(&simple, "20.44.72.9 FR", "/%00").unwrap().0, 403);
+        assert_eq!(judged(&simple, "198.51.100.9 IT", "/%00"), None);
+        assert_eq!(judged(&simple, "198.51.100.9 IT", &long), None);
+        assert_eq!(judged(&simple, "198.51.100.9 FR", "/%00").unwrap().0, 403);
     }
 
     #[test]
@@ -1054,7 +1054,7 @@ paths:
              - {path: /a, waf: {core: count}}\n  \
              - {path: /b, waf: {except: [2.2.2.2]}}\n",
         );
-        let (mine, other) = ("20.44.72.9", "2.2.2.2");
+        let (mine, other) = ("198.51.100.9", "2.2.2.2");
         for (who, path, expected) in [
             (mine, "/", Action::Disabled),
             (other, "/", Action::Block),
@@ -1311,7 +1311,7 @@ paths:
             "1.2.3.4 IT EU",
             "10.1.2.3",
             "10.2.2.3 FR EU",
-            "20.44.72.9 IT EU",
+            "198.51.100.9 IT EU",
             "8.8.8.8 US NA",
             "2001:db8::7",
             "5.5.5.5 SM EU",

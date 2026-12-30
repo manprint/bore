@@ -40,7 +40,7 @@ function rules(change = {}) {
             },
             { file: 'lists.yml', kind: null, name: null, state: 'active', in_use: true, last_24h: NOTHING },
         ],
-        lists: [{ name: 'office', entries: ['20.44.72.9'] }],
+        lists: [{ name: 'office', entries: ['198.51.100.9'] }],
         unused: [],
         data: [
             { what: 'countries', file: '/data/country.mmdb', kind: 'DBIP', made: Math.floor(Date.now() / 1000) },
@@ -107,7 +107,7 @@ test('the rules are shown with what they did', async () => {
     assert.match(said, /only country:IT, list:office · 1 path · WAF/);
     assert.match(said, /12 blocked, 1 closed/);
     assert.match(said, /everyone · not country:US/);
-    assert.match(said, /office 20\.44\.72\.9/);
+    assert.match(said, /office 198\.51\.100\.9/);
     assert.doesNotMatch(said, /lists\.yml/, 'its lists have a table of their own');
     const idle = all(root).filter((e) => e.classList.contains('fw-idle'));
     assert.equal(words(idle[0]), 'every other vhost');

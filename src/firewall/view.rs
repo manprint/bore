@@ -631,7 +631,10 @@ impl Ruleset {
             return answer;
         };
         let banned = policy.banned(&question.target.name, &source, Instant::now());
-        let refusal = match &question.path {
+        // Where paths have rules of their own, one is always asked for.
+        let path = question.path.as_deref();
+        let path = path.or_else(|| policy.has_paths().then_some("/"));
+        let refusal = match path {
             _ if banned.is_some() => banned,
             Some(path) => match policy.judge(&source, path.as_bytes()) {
                 Ok(applying) => {
@@ -734,7 +737,6 @@ impl Question {
         Ok(Question {
             target: Target::new(kind, &name),
             ip,
-            // Where requests have a path, one is always asked for.
             path: path.or_else(|| (kind == Kind::Vhost).then(|| "/".to_string())),
             method: "GET".to_string(),
             headers: Vec::new(),

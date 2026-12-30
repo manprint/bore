@@ -7,6 +7,9 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+use super::inspect::{BODY_WINDOW, MAX_COOKIE, MAX_PATH, MAX_QUERY};
+use crate::firewall::policy::REPUTATION;
+
 /// One of the three rule groups, by its name in a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RuleSet {
@@ -32,6 +35,15 @@ impl RuleSet {
             RuleSet::IpReputation => "ip-reputation",
             RuleSet::Core => "core",
             RuleSet::KnownBadInputs => "known-bad-inputs",
+        }
+    }
+
+    /// The name AWS gives it.
+    pub fn aws_name(self) -> &'static str {
+        match self {
+            RuleSet::IpReputation => "AWSManagedRulesAmazonIpReputationList",
+            RuleSet::Core => "AWSManagedRulesCommonRuleSet",
+            RuleSet::KnownBadInputs => "AWSManagedRulesKnownBadInputsRuleSet",
         }
     }
 }
@@ -123,6 +135,57 @@ pub struct Rule {
     pub count_by_default: bool,
     pub(crate) family: Family,
     pub(crate) part: Part,
+}
+
+impl Rule {
+    /// Where it looks.
+    pub fn place(&self) -> &'static str {
+        match self.part {
+            Part::Address => "address",
+            Part::Method => "method",
+            Part::Path => "path",
+            Part::Query => "query",
+            Part::Cookie => "cookies",
+            Part::Header | Part::Authorization => "headers",
+            Part::Body => "body",
+        }
+    }
+
+    /// What it looks for.
+    pub fn about(&self) -> String {
+        let text = match self.family {
+            Family::Listed(list) => return format!("one of reputation/{}", REPUTATION[list]),
+            Family::TooLarge => {
+                let most = match self.part {
+                    Part::Path => MAX_PATH,
+                    Part::Query => MAX_QUERY,
+                    Part::Cookie => MAX_COOKIE,
+                    _ => BODY_WINDOW,
+                };
+                return format!("more than {most} bytes");
+            }
+            Family::Covered(why) => return format!("never met: {why}"),
+            Family::NoUserAgent => "no User-Agent, or an empty one",
+            Family::BadBot => "the User-Agent of a tool that looks for holes",
+            Family::CloudMetadata => "the metadata service of a cloud, as 169.254.169.254",
+            Family::LocalFile => "a file of the system, as ../../etc/passwd",
+            Family::RestrictedExtension => "a file that is not for visitors, as .log or .ini",
+            Family::RemoteFile => "a URL whose host is an IP address",
+            Family::Xss => "a script for the browser of someone else",
+            Family::JavaRce => "a Java object that runs commands, as CVE-2022-22965",
+            Family::Propfind => "PROPFIND, of WebDAV",
+            Family::ExploitablePath => "what only attackers ask for, as /WEB-INF",
+            Family::Log4j => "a lookup of Log4j, as ${jndi:...}: CVE-2021-44228",
+            Family::React2Shell => "commands for a React server: CVE-2025-55182",
+            Family::Java4Shell if self.part == Part::Authorization => {
+                "the same, in Authorization: CVE-2026-114938"
+            }
+            Family::Java4Shell => "Base64 that breaks the decoder of Java: CVE-2026-114938",
+            Family::Ruby2Shell => "a method that breaks Ruby: CVE-2026-132825",
+            Family::Ruby2ShellInParts => "the same, in a form made of parts: CVE-2026-132825",
+        };
+        text.to_string()
+    }
 }
 
 const fn rule(set: RuleSet, name: &'static str, family: Family, part: Part) -> Rule {

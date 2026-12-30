@@ -35,7 +35,7 @@ setup-qemu:
 build-amd64: _builder
     mkdir -p bin
     docker buildx build --builder {{builder}} --platform linux/amd64 \
-        -f Dockerfile --output type=local,dest=bin \
+        -f Dockerfile --target binary --output type=local,dest=bin \
         --build-arg BORE_GIT_BRANCH="$$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)" \
         --build-arg BORE_GIT_SHA="$$(git rev-parse HEAD 2>/dev/null || echo unknown)" .
     mv bin/bore bin/bore-amd64
@@ -45,7 +45,7 @@ build-amd64: _builder
 build-arm64: _builder
     mkdir -p bin
     docker buildx build --builder {{builder}} --platform linux/arm64 \
-        -f Dockerfile --output type=local,dest=bin \
+        -f Dockerfile --target binary --output type=local,dest=bin \
         --build-arg BORE_GIT_BRANCH="$$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)" \
         --build-arg BORE_GIT_SHA="$$(git rev-parse HEAD 2>/dev/null || echo unknown)" .
     mv bin/bore bin/bore-arm64

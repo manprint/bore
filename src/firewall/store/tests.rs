@@ -598,6 +598,11 @@ fn a_list_of_addresses_is_read_whoever_wrote_it() {
         ("5.6.7.0/24,2026-11-20,x\n", "5.6.7.8"),
         ("  5.6.7.8  # a comment\n", "5.6.7.8"),
         ("2a00:1:2::/48\n5.6.7.8\n", "2a00:1:2::9"),
+        (
+            "{\"cidr\":\"5.6.0.0/16\",\"sblid\":\"SBL1; SBL2\"}\n\
+             {\"type\":\"metadata\",\"copyright\":\"Spamhaus\"}\n",
+            "5.6.7.8",
+        ),
         // Some mistakes among the good ones.
         ("5.6.7.8\n6.6.6.6\nnobody.example\n", "5.6.7.8"),
     ] {
@@ -612,7 +617,9 @@ fn a_list_of_addresses_is_read_whoever_wrote_it() {
         "",
         "# nothing yet\n",
         "<!DOCTYPE html>\n<html>\n<title>404</title>\n",
-        "{\"cidr\":\"5.6.0.0/16\",\"sblid\":\"SBL1\"}\n",
+        "{\"error\":\"too many requests\"}\n",
+        "{\"cidr\":[\"5.6.0.0/16\"]}\n",
+        "{\"cidr\":\"5.6.0.0/16\"\n",
         "5.6.7.8\nnobody.example\nnothing.example\n",
         "\u{0}\u{1}\u{2}",
         // Only what is left out.

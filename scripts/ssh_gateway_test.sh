@@ -406,7 +406,8 @@ spawn_http_service "$SVC1_PORT" "n1-ok" >/dev/null
 sleep 0.3
 ssh_cmd -N -R "vhost/n1:0:127.0.0.1:$SVC1_PORT" >"$TMPDIR/n1_ssh.log" 2>&1 &
 N1_SSH_PID=$!
-if wait_for_log "$SERVER_LOG" "vhost tunnel provider ready\|secret tunnel provider ready\|n1" 10; then :; fi
+# The whole of it: a bare `n1` is now and then in the host key's fingerprint.
+if wait_for_log "$SERVER_LOG" 'Some("n1")' 10; then :; fi
 sleep 1
 if [ "$(count_rows '"secret_id":"n1"')" = "1" ]; then
     pass "T-SSH-N1 initial registration (1 row)"

@@ -11,7 +11,7 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | F4 | fatto | "web application firewall" | 46 regole in `src/firewall/waf/`; test del CRS, attacchi per regola, richieste oneste; body in `RequestGate`; `scripts/perf/firewall_bench.sh` |
 | F5 | fatto | "limits, bans and paths" | `limiter.rs`, `port.rs`; `RequestRules::of_port`; ban in dashboard |
 | F6 | fatto | "the bore firewall command" | `update.rs`, `cli.rs`; `check_aws_rules.py`; `firewall_rules.yml`; dati nell'immagine e in `bore-firewall-data.tar.gz`; manuale provato da `cli/manual.rs` |
-| F7 | da fare | | |
+| F7 | fatto | "judge a request head", "final measurements", "release: 2.0.0" | revisione avversaria, misure con i binari dell'immagine, 12 script netns, testo del rilascio in `RELEASE_2.0.0.md` |
 
 ## Fatti accertati (non ripetere la ricerca)
 
@@ -62,6 +62,33 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
   Linux pubblicati usano mimalloc. Per questo il confronto va fatto con quelli.
 - Da guardare in futuro, non riguarda il firewall: una connessione nuova a una porta pubblica
   costa 47 µs di CPU in più di una che passa dal percorso HTTP (`paths`).
+
+## Che cosa ha trovato la revisione finale
+
+Rilettura di tutta la differenza con la 1.7.1 come la leggerebbe chi vuole entrare. Ogni
+punto ha un test, visto fallire prima della correzione.
+
+- La prima testa era giudicata **insieme ai byte letti dopo**. Dietro un proxy fidato, un
+  contenuto con dentro una riga `X-Forwarded-For` parlava per un altro visitatore: `200` al
+  posto di `403`. Ora la testa finisce dove la fa finire il `RequestGate`, e un giudizio dato
+  in anticipo vale solo per la testa identica (FW-5 in `INVARIANTS.md`).
+- Una riga vuota prima della prima richiesta a una porta con `paths` dava `400`.
+- Con due `Content-Type`, o con uno che i server leggono in modo diverso, un form passava per
+  XML, di cui non si guarda tutto.
+- Due rifiuti contati da thread diversi con gli orologi scambiati facevano andare sotto zero
+  il conto di un ban.
+- Un panico durante la rilettura dei file avrebbe fermato l'aggiornamento in silenzio.
+- `ssh_gateway_test.sh` falliva una volta su cento: cercava `n1` nel log, e ogni tanto c'è
+  nell'impronta della chiave.
+
+Prove di durata: 340.000 connessioni, regole cambiate 24 volte sotto carico: descrittori fermi
+a 15, memoria stabile a 76 MB come la 1.7.1. Client 1.7.1 contro server 2.0.0: tutto funziona.
+
+## Per il futuro
+
+- Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso
+  l'applicazione. Se il contenuto è già arrivato con la testa si potrebbe giudicarlo prima. Chi
+  insiste è comunque fermato da `ban`.
 
 ## Scelte fatte durante il lavoro
 

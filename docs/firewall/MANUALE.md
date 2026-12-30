@@ -1312,8 +1312,9 @@ non è leggibile dall'utente del server (1000 nel container).
 **`cannot write the firewall log`.** La cartella dei log non è scrivibile:
 `sudo chown 1000:1000 firewall-log`.
 
-**Un client bore non si collega più, e il server non dice niente.** `control.yml` chiude la
-connessione prima di qualsiasi messaggio. Guarda gli eventi di `control`.
+**Un client bore non si collega più, e il server non gli dice perché.** `control.yml` chiude
+la connessione prima di qualsiasi messaggio: il client scrive `connection closed before
+authentication`. Guarda gli eventi di `control`.
 
 **Tutti i visitatori hanno lo stesso indirizzo.** C'è un proxy davanti, o Docker lo
 nasconde: [sezione 9](#9-dietro-un-proxy-o-una-cdn).

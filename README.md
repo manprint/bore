@@ -5043,6 +5043,7 @@ matching credential label; existing gateway modes remain username-agnostic. See
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | `connection closed before authentication — wrong --to scheme?` | `--to host:port` (plain) against a TLS server | Use `https://host[:port]`. |
+| The same, with the right address | `control.yml` of the server's [firewall](#firewall-and-waf) does not let this machine in: it closes before saying anything | Look at the events of `control` in the dashboard, and add the address to its `allow`. |
 | Client connects but the tunnel doesn't respond from outside | Tunnel port not open on the server's firewall | Open the `--min-port..--max-port` range (or the chosen `--port`). |
 | `https://bore.tld` won't connect | The control port isn't 443 | Start the server with `--control-port 443`, forward `443->7835`, or use `https://bore.tld:7835`. |
 | Certificate error on a self-signed cert | Cert not trusted | Add `--insecure` on client/proxy. |

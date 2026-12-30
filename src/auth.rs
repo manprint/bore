@@ -73,7 +73,8 @@ impl Authenticator {
             Some(_) => bail!("expected authentication challenge, but no secret was required"),
             None => bail!(
                 "connection closed before authentication — wrong --to scheme? \
-                 a TLS control server needs an https:// address (plain host:port won't work)"
+                 a TLS control server needs an https:// address (plain host:port won't work). \
+                 If the address is right, the server's firewall may not let this machine in"
             ),
         };
         let tag = self.answer(&challenge);

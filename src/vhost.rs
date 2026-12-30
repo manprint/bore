@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::admin::{AdminRegistry, NewEntry, Role};
 use crate::basicauth::{self, BasicAuth};
 use crate::edge;
+use crate::firewall::{self, Firewall, Kind, Target, Visit};
 use crate::http_inject::ResponseInjector;
 pub use crate::http_requests::Forwarding;
 use crate::http_requests::{End, Exchange, RequestGate, RequestRules, Verdict};
@@ -95,12 +96,14 @@ impl VhostConfig {
     pub fn forwarding(&self, peer: IpAddr, https: bool) -> Forwarding {
         Forwarding {
             https,
-            trusted: self
-                .trusted_proxies
-                .iter()
-                .any(|proxy| proxy.contains(peer)),
+            trusted: self.trusts(peer),
             enabled: self.forwarded_headers,
         }
+    }
+
+    /// Whether `ip` is one of the `trusted_proxies`.
+    pub(crate) fn trusts(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|proxy| proxy.contains(ip))
     }
 }
 
@@ -366,7 +369,7 @@ pub fn extract_subdomain(host: &str, base_domain: &str) -> Option<String> {
 
 /// Whether `label` is a name a visitor can reach: one DNS label, `[a-z0-9-]`, no
 /// hyphen at either end.
-fn is_label(label: &str) -> bool {
+pub(crate) fn is_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
         && !label.starts_with('-')
         && !label.ends_with('-')
@@ -1505,9 +1508,10 @@ fn access_log_key(subdomain: &str, base_domain: &str) -> String {
 /// any configured) before the bidirectional splice begins. `addr` is the remote
 /// caller's address (for logging); `subdomain` (the registered label) and
 /// `base_domain` name the access log and are the only host requests may name;
-/// `forwarding` says what the backend is told about the caller.
+/// `forwarding` says what the backend is told about the caller. `visit` is what
+/// the firewall let in.
 #[allow(clippy::too_many_arguments)]
-pub async fn relay_vhost(
+pub(crate) async fn relay_vhost(
     mut public: impl AsyncRead + AsyncWrite + Unpin + Send,
     addr: SocketAddr,
     entry: &VhostEntry,
@@ -1519,6 +1523,7 @@ pub async fn relay_vhost(
     base_domain: &str,
     log_ctx: LogContext,
     forwarding: Forwarding,
+    visit: Option<Arc<Visit>>,
 ) -> Result<()> {
     let fqdn = access_log_key(subdomain, base_domain);
     // Server-side Basic auth (SSH ingress only, see `VhostEntry::gateway_basic_auth`).
@@ -1542,7 +1547,8 @@ pub async fn relay_vhost(
         &entry.request_headers,
         addr.ip(),
         forwarding,
-    );
+    )
+    .guarded_by(visit);
     if let Some(end) = head_len(&head) {
         if let Some(status) = rules.refusal(&head[..end]) {
             debug!(subdomain, %addr, status, "vhost request refused");
@@ -2105,6 +2111,7 @@ pub async fn handle_http(
     log_ctx: LogContext,
     fast_link: Option<Arc<crate::fast_link::FastLink>>,
     admission: crate::limits::Admission,
+    firewall: Option<Arc<Firewall>>,
 ) -> Result<()> {
     use tokio::time::timeout;
 
@@ -2113,20 +2120,27 @@ pub async fn handle_http(
         .context("timed out reading HTTP request head")??;
 
     let host = extract_host_from_head(&head);
+    let cfg = vhost_config.as_ref().map(|c| c.read().unwrap().clone());
+    let ask = |kind, name: &str| {
+        let target = Target::new(kind, name);
+        firewall::admit(firewall.as_ref(), target, addr, cfg.as_ref(), &head)
+    };
     // Fast link transfer (D17): only when enabled, on the head already read.
     // Plain HTTP: `serve` answers 308/403 itself (D9, HTTPS only).
     if let (Some(fast), Some(h)) = (fast_link.as_ref(), host) {
         if fast.matches_host(h) {
+            let visit = match ask(Kind::FastLink, "") {
+                Ok(visit) => visit,
+                Err(status) => return send_refusal(stream, status).await,
+            };
             let Some(permit) = admission.admit() else {
                 return send_service_unavailable(stream).await;
             };
-            fast.serve(stream, head, Some(addr), false, Some(permit))
-                .await;
+            serve_fast_link(fast, stream, head, addr, false, permit, visit).await;
             return Ok(());
         }
     }
 
-    let cfg = vhost_config.as_ref().map(|c| c.read().unwrap().clone());
     let base_domain = cfg.as_deref().map(|c| c.base_domain.as_str()).unwrap_or("");
     let sub = match host.and_then(|h| extract_subdomain(h, base_domain)) {
         Some(s) => s,
@@ -2164,6 +2178,10 @@ pub async fn handle_http(
         return Ok(());
     }
 
+    let visit = match ask(Kind::Vhost, &sub) {
+        Ok(visit) => visit,
+        Err(status) => return send_refusal(stream, status).await,
+    };
     let Some(_permit) = admission.admit() else {
         debug!(%sub, "vhost 503: max-conns reached");
         return send_service_unavailable(stream).await;
@@ -2176,20 +2194,45 @@ pub async fn handle_http(
         },
         |cfg| cfg.forwarding(addr.ip(), false),
     );
-    relay_vhost(
-        stream,
-        addr,
-        &entry,
-        head,
-        grx,
-        gtx,
-        Arc::clone(&entry.active),
-        &sub,
-        base_domain,
-        log_ctx,
-        forwarding,
-    )
-    .await
+    let relay = firewall::during(
+        visit.clone().map(Visit::revoked),
+        relay_vhost(
+            stream,
+            addr,
+            &entry,
+            head,
+            grx,
+            gtx,
+            Arc::clone(&entry.active),
+            &sub,
+            base_domain,
+            log_ctx,
+            forwarding,
+            visit,
+        ),
+    );
+    relay.await.unwrap_or(Ok(()))
+}
+
+/// Hand a connection to the fast link service, which may pass it on to the task
+/// of an upload: the firewall follows it there.
+pub(crate) async fn serve_fast_link(
+    fast: &Arc<crate::fast_link::FastLink>,
+    stream: impl mux::Transport,
+    head: Vec<u8>,
+    peer: SocketAddr,
+    secure: bool,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    visit: Option<Arc<Visit>>,
+) {
+    let (peer, permit) = (Some(peer), Some(permit));
+    match visit {
+        Some(visit) => {
+            let stream = visit.guard(stream);
+            fast.serve(stream, head, peer, secure, permit).await
+        }
+        None => fast.serve(stream, head, peer, secure, permit).await,
+    }
 }
 
 /// Handle one inbound HTTPS connection on the vhost frontend port.
@@ -2209,6 +2252,7 @@ pub async fn handle_https(
     log_ctx: LogContext,
     fast_link: Option<Arc<crate::fast_link::FastLink>>,
     admission: crate::limits::Admission,
+    firewall: Option<Arc<Firewall>>,
 ) -> Result<()> {
     use tokio::time::timeout;
 
@@ -2236,19 +2280,26 @@ pub async fn handle_https(
         .context("timed out reading HTTPS request head")??;
 
     let host = extract_host_from_head(&head);
+    let cfg = vhost_config.as_ref().map(|c| c.read().unwrap().clone());
+    let ask = |kind, name: &str| {
+        let target = Target::new(kind, name);
+        firewall::admit(firewall.as_ref(), target, addr, cfg.as_ref(), &head)
+    };
     // Fast link transfer (D17): only when enabled, on the head already read.
     if let (Some(fast), Some(h)) = (fast_link.as_ref(), host) {
         if fast.matches_host(h) {
+            let visit = match ask(Kind::FastLink, "") {
+                Ok(visit) => visit,
+                Err(status) => return send_refusal(tls_stream, status).await,
+            };
             let Some(permit) = admission.admit() else {
                 return send_service_unavailable(tls_stream).await;
             };
-            fast.serve(tls_stream, head, Some(addr), true, Some(permit))
-                .await;
+            serve_fast_link(fast, tls_stream, head, addr, true, permit, visit).await;
             return Ok(());
         }
     }
 
-    let cfg = vhost_config.as_ref().map(|c| c.read().unwrap().clone());
     let base_domain = cfg.as_deref().map(|c| c.base_domain.as_str()).unwrap_or("");
     let sub = match host.and_then(|h| extract_subdomain(h, base_domain)) {
         Some(s) => s,
@@ -2266,6 +2317,10 @@ pub async fn handle_https(
         return send_bad_gateway(tls_stream).await;
     };
 
+    let visit = match ask(Kind::Vhost, &sub) {
+        Ok(visit) => visit,
+        Err(status) => return send_refusal(tls_stream, status).await,
+    };
     let Some(_permit) = admission.admit() else {
         debug!(%sub, "vhost 503: max-conns reached");
         return send_service_unavailable(tls_stream).await;
@@ -2278,20 +2333,24 @@ pub async fn handle_https(
         },
         |cfg| cfg.forwarding(addr.ip(), true),
     );
-    relay_vhost(
-        tls_stream,
-        addr,
-        &entry,
-        head,
-        grx,
-        gtx,
-        Arc::clone(&entry.active),
-        &sub,
-        base_domain,
-        log_ctx,
-        forwarding,
-    )
-    .await
+    let relay = firewall::during(
+        visit.clone().map(Visit::revoked),
+        relay_vhost(
+            tls_stream,
+            addr,
+            &entry,
+            head,
+            grx,
+            gtx,
+            Arc::clone(&entry.active),
+            &sub,
+            base_domain,
+            log_ctx,
+            forwarding,
+            visit,
+        ),
+    );
+    relay.await.unwrap_or(Ok(()))
 }
 
 /// Read up to `\r\n\r\n` from any `AsyncRead + Unpin` stream, capped at 16 KiB.
@@ -2317,7 +2376,7 @@ pub(crate) async fn read_head_async<S: AsyncRead + Unpin>(stream: &mut S) -> Res
 }
 
 /// Length of the first head in `buf`, terminator included, if it is complete.
-fn head_len(buf: &[u8]) -> Option<usize> {
+pub(crate) fn head_len(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| at + 4)
@@ -2325,7 +2384,7 @@ fn head_len(buf: &[u8]) -> Option<usize> {
 
 /// Refuse a request with `status` and close. The peer may still be sending its
 /// body, so close with a FIN and drain: a reset would discard the answer.
-async fn send_refusal<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn send_refusal<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     status: &str,
 ) -> Result<()> {
@@ -3327,6 +3386,7 @@ reservations:
                 dropped: Arc::new(AtomicU64::new(0)),
             },
             DIRECT,
+            None,
         )
         .await;
 
@@ -3364,6 +3424,7 @@ reservations:
                 dropped: Arc::new(AtomicU64::new(0)),
             },
             DIRECT,
+            None,
         )
         .await;
 
@@ -3491,6 +3552,7 @@ reservations:
                 dropped: Arc::new(AtomicU64::new(0)),
             },
             DIRECT,
+            None,
         );
         let read = async {
             // Signal no browser body so the relay's public→provider half EOFs.

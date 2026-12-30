@@ -124,6 +124,28 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             "/admin/api/v1/certs" => serde_json::to_vec(&crate::admin_api::certs(srv))?,
             "/admin/api/v1/config" => serde_json::to_vec(&crate::admin_api::config(srv))?,
             "/admin/api/v1/metrics" => serde_json::to_vec(&crate::admin_api::metrics(srv))?,
+            _ if path_only.starts_with("/admin/api/v1/firewall") => {
+                let query = path.split_once('?').map_or("", |(_, query)| query);
+                let page = path_only.trim_start_matches("/admin/api/v1/firewall");
+                match crate::admin_api::firewall(srv, page, query) {
+                    Ok(Some(value)) => serde_json::to_vec(&value)?,
+                    outcome => {
+                        let (code, body) = match outcome {
+                            Err(why) => (400, why),
+                            _ => (404, "not found".to_string()),
+                        };
+                        return respond_with_csp(
+                            &mut stream,
+                            code,
+                            "text/plain",
+                            body.as_bytes(),
+                            control_hsts,
+                            csp,
+                        )
+                        .await;
+                    }
+                }
+            }
             _ => {
                 return respond_with_csp(
                     &mut stream,
@@ -318,6 +340,7 @@ async fn respond_with_csp<S: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let reason = match code {
         200 => "OK",
+        400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",

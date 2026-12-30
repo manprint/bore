@@ -1,0 +1,928 @@
+//! A file made ready to decide.
+//!
+//! Decisions are pure, without clock or I/O: the server, `bore firewall check`
+//! and the test in the dashboard ask the same functions, so what a test says is
+//! what happens.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use super::config::{
+    unknown_list, BanConfig, ConfigError, Entry, FileConfig, Lists, Mode, PathConfig, RateConfig,
+    Status, WafConfig, Who,
+};
+use super::geo::{Code, Place};
+use super::net::{Network, NetworkSet, PRIVATE};
+use super::path::{covers, readings, Unreadable};
+use super::waf::catalog::Actions;
+
+/// Who is at the other end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub(crate) ip: IpAddr,
+    pub(crate) place: Place,
+}
+
+/// Why someone is not let in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// The rule, in the words of the file.
+    pub(crate) rule: Arc<str>,
+    /// Of the HTTP answer, where there is one.
+    pub(crate) status: u16,
+}
+
+/// What the files refer to without holding it.
+pub(crate) struct Data<'a> {
+    pub(crate) lists: &'a Lists,
+    /// There is a country database.
+    pub(crate) countries: bool,
+}
+
+/// The rules of one component.
+#[derive(Debug)]
+pub(crate) struct Policy {
+    pub(crate) mode: Mode,
+    #[allow(dead_code)] // F5
+    pub(crate) ban: Option<(BanConfig, Matcher)>,
+    /// Longest path first; the last one is the rest of the component.
+    zones: Vec<Zone>,
+}
+
+/// Everything that applies to one path and to what is under it.
+#[derive(Debug, Default)]
+pub(crate) struct Zone {
+    /// Folded, without the final slash; empty for the whole component.
+    path: String,
+    /// From the nearest path that has one.
+    allow: Option<(Arc<Matcher>, Arc<str>)>,
+    /// From every path above, and the general one.
+    deny: Vec<Arc<Matcher>>,
+    status: Status,
+    pub(crate) waf: Actions,
+    /// Limits that count here, by their place in the file.
+    pub(crate) rates: Vec<Arc<Rate>>,
+}
+
+/// A limit, counted on its own.
+#[derive(Debug)]
+#[allow(dead_code)] // F5
+pub(crate) struct Rate {
+    /// Which one it is in the file.
+    pub(crate) id: usize,
+    pub(crate) config: RateConfig,
+    pub(crate) except: Matcher,
+    pub(crate) rule: Arc<str>,
+    pub(crate) status: Status,
+}
+
+impl Policy {
+    pub(crate) fn new(config: &FileConfig, data: &Data<'_>) -> Result<Self, ConfigError> {
+        let general = Scope {
+            path: "",
+            status: Some(config.status),
+            allow: config.allow.as_deref(),
+            deny: &config.deny,
+            waf: &config.waf,
+            rate: config.rate_limit.as_ref(),
+        }
+        .compile(0, data)?;
+        let mut scopes = vec![general];
+        let mut paths: Vec<_> = config.paths.iter().collect();
+        paths.sort_by_key(|path| path.path.len());
+        for (at, path) in paths.into_iter().enumerate() {
+            scopes.push(Scope::from(path).compile(at + 1, data)?);
+        }
+        // Shortest first: what is above comes before what is below.
+        let mut zones: Vec<Zone> = Vec::with_capacity(scopes.len());
+        for scope in &scopes {
+            let mut zone = Zone {
+                path: scope.path.clone(),
+                ..Zone::default()
+            };
+            for above in scopes
+                .iter()
+                .filter(|above| covers(&above.path, &scope.path))
+            {
+                above.apply(&mut zone);
+            }
+            zones.push(zone);
+        }
+        zones.reverse();
+        let ban = config
+            .ban
+            .as_ref()
+            .map(|ban| Ok((ban.clone(), Matcher::new(&ban.except, "", data)?)))
+            .transpose()?;
+        Ok(Policy {
+            mode: config.mode,
+            ban,
+            zones,
+        })
+    }
+
+    /// For a file that has never been right: a protection that is only believed
+    /// to be there is worse than a service that is down.
+    pub(crate) fn closed() -> Self {
+        let everyone = Matcher {
+            any: Some(0),
+            labels: vec!["the file of its rules is not valid".into()],
+            ..Matcher::default()
+        };
+        Policy::with(vec![Arc::new(everyone)])
+    }
+
+    /// For a file that has never been right, but asks to refuse nothing.
+    pub(crate) fn open() -> Self {
+        Policy::with(Vec::new())
+    }
+
+    fn with(deny: Vec<Arc<Matcher>>) -> Self {
+        Policy {
+            mode: Mode::Enforce,
+            ban: None,
+            zones: vec![Zone {
+                deny,
+                ..Zone::default()
+            }],
+        }
+    }
+
+    /// Different paths have different rules.
+    pub(crate) fn has_paths(&self) -> bool {
+        self.zones.len() > 1
+    }
+
+    /// Why `source` may not ask for `target`, a request target as received.
+    pub(crate) fn judge(&self, source: &Source, target: &[u8]) -> Option<Refusal> {
+        if !self.has_paths() {
+            return self.general().refuses(source);
+        }
+        let found = match readings(target) {
+            Ok(found) => found,
+            Err(why) => {
+                // Who gets nowhere is told so.
+                let refusal = self.refuses_everywhere(source);
+                return Some(refusal.unwrap_or_else(|| match why {
+                    Unreadable::TooLong => Refusal {
+                        rule: "the path is too long".into(),
+                        status: 414,
+                    },
+                    Unreadable::Ambiguous => Refusal {
+                        rule: "the path can be read in too many ways".into(),
+                        status: 400,
+                    },
+                }));
+            }
+        };
+        let mut zones = self.zones(&found).into_iter();
+        zones.find_map(|zone| zone.refuses(source))
+    }
+
+    /// What applies to the component as a whole.
+    pub(crate) fn general(&self) -> &Zone {
+        &self.zones[self.zones.len() - 1]
+    }
+
+    /// What applies to each reading of a path, once.
+    pub(crate) fn zones(&self, readings: &[String]) -> Vec<&Zone> {
+        let mut found: Vec<&Zone> = Vec::with_capacity(1);
+        for reading in readings {
+            let zone = self
+                .zones
+                .iter()
+                .find(|zone| covers(&zone.path, reading))
+                .unwrap_or_else(|| self.general());
+            if !found.iter().any(|other| std::ptr::eq(*other, zone)) {
+                found.push(zone);
+            }
+        }
+        found
+    }
+
+    /// Why `source` cannot reach any path, if it cannot.
+    pub(crate) fn refuses_everywhere(&self, source: &Source) -> Option<Refusal> {
+        let mut refusals = self.zones.iter().map(|zone| zone.refuses(source));
+        // The general one is the last: it says best why.
+        let mut last = refusals.next().flatten()?;
+        for refusal in refusals {
+            last = refusal?;
+        }
+        Some(last)
+    }
+}
+
+impl Zone {
+    /// Why `source` is not let in here, if it is not.
+    pub(crate) fn refuses(&self, source: &Source) -> Option<Refusal> {
+        let rule = match self.deny.iter().find_map(|deny| deny.find(source)) {
+            Some(rule) => rule,
+            None => match &self.allow {
+                Some((allow, missing)) if allow.find(source).is_none() => missing,
+                _ => return None,
+            },
+        };
+        Some(Refusal {
+            rule: rule.clone(),
+            status: self.status.code(),
+        })
+    }
+}
+
+/// The keys that the top of a file and each of its paths have in common.
+struct Scope<'a> {
+    path: &'a str,
+    status: Option<Status>,
+    allow: Option<&'a [Entry]>,
+    deny: &'a [Entry],
+    waf: &'a WafConfig,
+    rate: Option<&'a RateConfig>,
+}
+
+impl<'a> From<&'a PathConfig> for Scope<'a> {
+    fn from(path: &'a PathConfig) -> Self {
+        Scope {
+            path: &path.path,
+            status: path.status,
+            allow: path.allow.as_deref(),
+            deny: &path.deny,
+            waf: &path.waf,
+            rate: path.rate_limit.as_ref(),
+        }
+    }
+}
+
+struct Compiled<'a> {
+    path: String,
+    status: Option<Status>,
+    allow: Option<(Arc<Matcher>, Arc<str>)>,
+    deny: Option<Arc<Matcher>>,
+    waf: &'a WafConfig,
+    rate: Option<(RateConfig, Matcher, Arc<str>, usize)>,
+}
+
+impl<'a> Scope<'a> {
+    fn compile(self, id: usize, data: &Data<'_>) -> Result<Compiled<'a>, ConfigError> {
+        // `/admin ` before the rule; nothing for the general ones.
+        let at = match (id, self.path) {
+            (0, _) => String::new(),
+            (_, "") => "/ ".to_string(),
+            (_, path) => format!("{path} "),
+        };
+        let rule = |text: &str| Arc::<str>::from(format!("{at}{text}"));
+        Ok(Compiled {
+            path: self.path.to_string(),
+            status: self.status,
+            allow: self
+                .allow
+                .map(|allow| {
+                    let matcher = Matcher::new(allow, "", data)?;
+                    Ok((Arc::new(matcher), rule("not in allow")))
+                })
+                .transpose()?,
+            deny: match self.deny {
+                [] => None,
+                deny => Some(Arc::new(Matcher::new(deny, &format!("{at}deny "), data)?)),
+            },
+            waf: self.waf,
+            rate: self
+                .rate
+                .map(|rate| {
+                    let except = Matcher::new(&rate.except, "", data)?;
+                    let text = format!(
+                        "rate-limit {} per {}",
+                        rate.requests,
+                        super::config::human(rate.per)
+                    );
+                    Ok((rate.clone(), except, rule(&text), id))
+                })
+                .transpose()?,
+        })
+    }
+}
+
+impl Compiled<'_> {
+    /// Make `zone`, which is here or below, follow this one.
+    fn apply(&self, zone: &mut Zone) {
+        if let Some(status) = self.status {
+            zone.status = status;
+        }
+        if self.allow.is_some() {
+            zone.allow.clone_from(&self.allow);
+        }
+        zone.deny.extend(self.deny.clone());
+        for (set, config) in &self.waf.sets {
+            if let Some(action) = config.action {
+                zone.waf.set_group(*set, action);
+            }
+            for (rule, action, _) in &config.rules {
+                zone.waf.set(*rule, *action);
+            }
+        }
+        if let Some((config, except, rule, id)) = &self.rate {
+            zone.rates.push(Arc::new(Rate {
+                id: *id,
+                config: config.clone(),
+                except: except.clone(),
+                rule: rule.clone(),
+                status: zone.status,
+            }));
+        }
+    }
+}
+
+/// The entries of one `allow`, `deny` or `except`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Matcher {
+    any: Option<u32>,
+    networks: NetworkSet,
+    countries: Vec<(Code, u32)>,
+    continents: Vec<(Code, u32)>,
+    /// How each entry is reported, by its number.
+    labels: Vec<Arc<str>>,
+}
+
+impl Matcher {
+    fn new(entries: &[Entry], prefix: &str, data: &Data<'_>) -> Result<Self, ConfigError> {
+        let mut matcher = Matcher::default();
+        let mut networks = Vec::new();
+        matcher.add(entries, prefix, "", data, &mut networks)?;
+        matcher.networks = NetworkSet::new(networks);
+        Ok(matcher)
+    }
+
+    /// `list`: the name of the list the entries are in, with its prefix.
+    fn add(
+        &mut self,
+        entries: &[Entry],
+        prefix: &str,
+        list: &str,
+        data: &Data<'_>,
+        networks: &mut Vec<(Network, u32)>,
+    ) -> Result<(), ConfigError> {
+        for entry in entries {
+            let tag = self.labels.len() as u32;
+            let label = |what: &dyn std::fmt::Display| {
+                Arc::<str>::from(if list.is_empty() {
+                    format!("{prefix}{what}")
+                } else {
+                    format!("{prefix}{list} ({what})")
+                })
+            };
+            let needs_countries = |what: &str| {
+                if data.countries {
+                    return Ok(());
+                }
+                Err(ConfigError::at(
+                    entry.line,
+                    format!(
+                        "{what} needs the country database, and there is none: \
+                         `bore firewall update` downloads it"
+                    ),
+                ))
+            };
+            match &entry.who {
+                Who::Any => {
+                    self.any = self.any.or(Some(tag));
+                    self.labels.push(label(&"any"));
+                }
+                Who::Private => {
+                    let all = PRIVATE.into_iter().filter_map(|n| Network::parse(n).ok());
+                    networks.extend(all.map(|network| (network, tag)));
+                    self.labels.push(label(&"private"));
+                }
+                Who::Network(network) => {
+                    networks.push((*network, tag));
+                    self.labels.push(label(network));
+                }
+                Who::Country(code) => {
+                    let text = format!("country:{code}");
+                    needs_countries(&text)?;
+                    self.countries.push((*code, tag));
+                    self.labels.push(label(&text));
+                }
+                Who::Continent(code) => {
+                    let text = format!("continent:{code}");
+                    needs_countries(&text)?;
+                    self.continents.push((*code, tag));
+                    self.labels.push(label(&text));
+                }
+                Who::List(name) => {
+                    let inner = data
+                        .lists
+                        .get(name)
+                        .ok_or_else(|| unknown_list(data.lists, name, entry.line))?;
+                    let text = format!("list:{name}");
+                    let list = if list.is_empty() { &text } else { list };
+                    self.add(inner, prefix, list, data, networks)
+                        // The line is of the other file.
+                        .map_err(|err| ConfigError::at(entry.line, format!("{text}: {err}")))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry `source` belongs to.
+    pub(crate) fn find(&self, source: &Source) -> Option<&Arc<str>> {
+        let by_code = |codes: &[(Code, u32)], code: Option<Code>| {
+            let code = code?;
+            codes.iter().find(|(c, _)| *c == code).map(|(_, tag)| *tag)
+        };
+        self.networks
+            .find(source.ip)
+            .or_else(|| by_code(&self.countries, source.place.country))
+            .or_else(|| by_code(&self.continents, source.place.continent))
+            .or(self.any)
+            .and_then(|tag| self.labels.get(tag as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::{parse_file, parse_lists, Kind};
+    use super::super::waf::catalog::{Action, RuleId};
+    use super::*;
+
+    const LISTS: &str = "\
+miei: [20.63.209.173, 20.44.72.9]
+rete: [10.0.0.0/8, '2001:db8::/32', country:SM]
+tutti: [list:miei, list:rete]
+";
+
+    fn compiled(yaml: &str) -> Policy {
+        let config = parse_file(Kind::Vhost, yaml).unwrap_or_else(|err| panic!("{err}\n{yaml}"));
+        let lists = parse_lists(LISTS).unwrap();
+        let data = Data {
+            lists: &lists,
+            countries: true,
+        };
+        Policy::new(&config, &data).unwrap_or_else(|err| panic!("{err}\n{yaml}"))
+    }
+
+    /// `1.2.3.4`, or `1.2.3.4 IT EU` for one that is somewhere.
+    fn source(text: &str) -> Source {
+        let mut parts = text.split(' ');
+        Source {
+            ip: parts.next().unwrap().parse().unwrap(),
+            place: Place {
+                country: parts.next().map(|code| Code::country(code).unwrap()),
+                continent: parts.next().map(|code| Code::continent(code).unwrap()),
+            },
+        }
+    }
+
+    /// The rule that refuses, or "" when it passes.
+    fn outcome(policy: &Policy, who: &str, path: &str) -> String {
+        let source = source(who);
+        policy
+            .zones(&readings(path.as_bytes()).unwrap())
+            .into_iter()
+            .find_map(|zone| zone.refuses(&source))
+            .map_or(String::new(), |refusal| refusal.rule.to_string())
+    }
+
+    #[test]
+    fn who_enters_the_whole_component() {
+        for (yaml, who, rule) in [
+            // Nothing but a deny: everyone else enters.
+            ("deny: [1.2.3.4]", "1.2.3.4", "deny 1.2.3.4"),
+            ("deny: [1.2.3.4]", "1.2.3.5", ""),
+            ("deny: [1.2.3.0/24]", "1.2.3.5", "deny 1.2.3.0/24"),
+            ("deny: [any]", "1.2.3.4", "deny any"),
+            ("deny: [any]", "::1", "deny any"),
+            ("deny: [private]", "192.168.1.4", "deny private"),
+            ("deny: [private]", "192.169.1.4", ""),
+            // An allow: only who is in it.
+            ("allow: [country:IT]", "1.1.1.1 IT EU", ""),
+            ("allow: [country:IT]", "1.1.1.1 FR EU", "not in allow"),
+            ("allow: [continent:EU]", "1.1.1.1 FR EU", ""),
+            ("allow: [continent:EU]", "1.1.1.1 US NA", "not in allow"),
+            ("allow: [any]", "1.1.1.1", ""),
+            // An unknown country is no country.
+            ("allow: [country:IT]", "1.1.1.1", "not in allow"),
+            ("deny: [country:IT]", "1.1.1.1", ""),
+            ("allow: [country:IT, private]", "10.0.0.1", ""),
+            ("allow: [country:IT, 8.8.8.8]", "8.8.8.8 US NA", ""),
+            // Both: deny wins, however wide the allow.
+            (
+                "allow: [country:IT]\ndeny: [1.2.3.4]",
+                "1.2.3.4 IT EU",
+                "deny 1.2.3.4",
+            ),
+            ("allow: [1.2.3.4]\ndeny: [any]", "1.2.3.4", "deny any"),
+            (
+                "allow: [1.2.3.4]\ndeny: [country:IT]",
+                "1.2.3.4 IT EU",
+                "deny country:IT",
+            ),
+            (
+                "allow: [any]\ndeny: [continent:AS]",
+                "1.2.3.4 CN AS",
+                "deny continent:AS",
+            ),
+            // Lists, and lists of lists.
+            ("allow: [list:miei]", "20.44.72.9 IT EU", ""),
+            ("allow: [list:miei]", "20.44.72.8 IT EU", "not in allow"),
+            ("allow: [list:tutti]", "2001:db8:1::1", ""),
+            ("allow: [list:tutti]", "5.5.5.5 SM EU", ""),
+            (
+                "deny: [list:miei]",
+                "20.44.72.9",
+                "deny list:miei (20.44.72.9)",
+            ),
+            (
+                "deny: [list:tutti]",
+                "10.9.9.9",
+                "deny list:tutti (10.0.0.0/8)",
+            ),
+            // The families do not mix, and an IPv4 address is one however it
+            // arrives.
+            ("deny: ['::/0']", "1.2.3.4", ""),
+            ("deny: [0.0.0.0/0]", "::1", ""),
+            ("deny: [1.2.3.4]", "::ffff:1.2.3.4", "deny 1.2.3.4"),
+        ] {
+            let policy = compiled(yaml);
+            assert_eq!(outcome(&policy, who, "/"), rule, "{yaml} | {who}");
+            assert_eq!(outcome(&policy, who, "/x/y"), rule, "{yaml} | {who}");
+            assert!(!policy.has_paths());
+            let general = policy.general().refuses(&source(who));
+            assert_eq!(general.map_or(String::new(), |r| r.rule.to_string()), rule);
+        }
+    }
+
+    const PATHS: &str = "\
+allow: [country:IT]
+deny: [6.6.6.6]
+status: 404
+paths:
+  - {path: /admin, allow: [list:miei], status: 403}
+  - {path: /admin/api, deny: [20.63.209.173]}
+  - {path: /webhook, allow: [any]}
+  - {path: /webhook/old, deny: [any]}
+";
+
+    #[test]
+    fn a_path_changes_what_it_says_and_inherits_the_rest() {
+        let policy = compiled(PATHS);
+        assert!(policy.has_paths());
+        for (who, path, rule) in [
+            // The general rules.
+            ("1.1.1.1 IT EU", "/", ""),
+            ("1.1.1.1 FR EU", "/", "not in allow"),
+            ("6.6.6.6 IT EU", "/", "deny 6.6.6.6"),
+            // `allow` of a path takes the place of the general one, both ways.
+            ("1.1.1.1 IT EU", "/admin", "/admin not in allow"),
+            ("20.44.72.9 FR EU", "/admin", ""),
+            ("20.44.72.9 FR EU", "/admin/users", ""),
+            ("20.44.72.9 FR EU", "/administrator", "not in allow"),
+            ("1.1.1.1 FR EU", "/webhook", ""),
+            ("1.1.1.1", "/webhook/stripe", ""),
+            // The general `deny` holds everywhere.
+            ("6.6.6.6", "/webhook", "deny 6.6.6.6"),
+            // A path without `allow` keeps the one of the path above, not the
+            // general one.
+            ("1.1.1.1 IT EU", "/admin/api", "/admin not in allow"),
+            ("20.44.72.9 FR EU", "/admin/api", ""),
+            (
+                "20.63.209.173",
+                "/admin/api/x",
+                "/admin/api deny 20.63.209.173",
+            ),
+            ("20.63.209.173", "/admin/apis", ""),
+            ("1.1.1.1", "/webhook/old", "/webhook/old deny any"),
+            ("1.1.1.1", "/webhook/older", ""),
+            // Every reading must pass.
+            ("1.1.1.1", "/webhook/../admin", "/admin not in allow"),
+            ("1.1.1.1", "/webhook/%2e%2e/", "not in allow"),
+            ("1.1.1.1 IT EU", "/x/..;/admin", "/admin not in allow"),
+            ("20.44.72.9 FR EU", "/admin//../", "not in allow"),
+        ] {
+            assert_eq!(outcome(&policy, who, path), rule, "{who} {path}");
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_one_of_the_nearest_path() {
+        let policy = compiled(PATHS);
+        let status = |who, path: &str| {
+            let zones = policy.zones(&readings(path.as_bytes()).unwrap());
+            zones
+                .into_iter()
+                .find_map(|zone| zone.refuses(&source(who)))
+                .unwrap()
+                .status
+        };
+        assert_eq!(status("1.1.1.1", "/"), 404);
+        assert_eq!(status("1.1.1.1", "/admin"), 403);
+        assert_eq!(status("1.1.1.1", "/admin/api"), 403);
+        assert_eq!(status("6.6.6.6", "/webhook"), 404);
+    }
+
+    /// A rule on `/` is about every path, and stronger than the general one.
+    #[test]
+    fn the_root_is_a_path_like_the_others() {
+        let policy = compiled(
+            "allow: [country:IT]\npaths:\n  - {path: /, allow: [list:miei]}\n  \
+             - {path: /open, allow: [any]}\n",
+        );
+        assert_eq!(outcome(&policy, "1.1.1.1 IT", "/x"), "/ not in allow");
+        assert_eq!(outcome(&policy, "20.44.72.9", "/x"), "");
+        assert_eq!(outcome(&policy, "1.1.1.1", "/open"), "");
+    }
+
+    /// A path that cannot be judged is refused, but only where paths matter.
+    #[test]
+    fn a_path_that_cannot_be_read_is_refused_where_there_are_paths() {
+        let policy = compiled(PATHS);
+        let judged = |policy: &Policy, who, target: &str| {
+            let refusal = policy.judge(&source(who), target.as_bytes());
+            refusal.map(|refusal| (refusal.status, refusal.rule.to_string()))
+        };
+        let long = format!("/{}", "a".repeat(9000));
+        assert_eq!(
+            judged(&policy, "20.44.72.9 IT", "/admin/%00").unwrap().0,
+            400
+        );
+        assert_eq!(judged(&policy, "20.44.72.9 IT", &long).unwrap().0, 414);
+        assert_eq!(
+            judged(&policy, "6.6.6.6 IT", "/%00"),
+            Some((404, "deny 6.6.6.6".into()))
+        );
+        let simple = compiled("allow: [country:IT]");
+        assert_eq!(judged(&simple, "20.44.72.9 IT", "/%00"), None);
+        assert_eq!(judged(&simple, "20.44.72.9 IT", &long), None);
+        assert_eq!(judged(&simple, "20.44.72.9 FR", "/%00").unwrap().0, 403);
+    }
+
+    #[test]
+    fn who_can_reach_nothing_is_known_before_any_request() {
+        let policy = compiled(PATHS);
+        let everywhere = |who| {
+            let refusal = policy.refuses_everywhere(&source(who));
+            refusal.map(|refusal| refusal.rule.to_string())
+        };
+        assert_eq!(everywhere("6.6.6.6 IT EU").as_deref(), Some("deny 6.6.6.6"));
+        assert_eq!(everywhere("1.1.1.1 FR EU"), None, "/webhook is open");
+        let closed = compiled("allow: [1.1.1.1]\npaths:\n  - {path: /a, deny: [2.2.2.2]}\n");
+        let refusal = closed.refuses_everywhere(&source("3.3.3.3")).unwrap();
+        assert_eq!(&*refusal.rule, "not in allow");
+        assert!(closed.refuses_everywhere(&source("1.1.1.1")).is_none());
+    }
+
+    #[test]
+    fn the_waf_of_a_path_changes_only_the_rules_it_names() {
+        let policy = compiled(
+            "waf:\n  core: {action: block, rules: {NoUserAgent_HEADER: disabled}}\n  \
+             known-bad-inputs: count\npaths:\n  - path: /upload\n    \
+             waf: {core: {rules: {SizeRestrictions_BODY: count}}}\n  - path: /upload/raw\n    \
+             waf: {core: disabled}\n  - path: /strict\n    waf: block\n",
+        );
+        let action = |path: &str, rule: &str| {
+            let zones = policy.zones(&[path.to_string()]);
+            zones[0].waf.of(RuleId::named(rule).unwrap())
+        };
+        use Action::*;
+        for (path, rule, expected) in [
+            ("/", "SizeRestrictions_BODY", Block),
+            ("/", "NoUserAgent_HEADER", Disabled),
+            ("/", "Log4JRCE_BODY", Count),
+            ("/", "AWSManagedIPReputationList", Disabled),
+            ("/upload", "SizeRestrictions_BODY", Count),
+            ("/upload", "GenericLFI_BODY", Block),
+            ("/upload", "NoUserAgent_HEADER", Disabled),
+            ("/upload", "Log4JRCE_BODY", Count),
+            ("/upload/raw", "GenericLFI_BODY", Disabled),
+            ("/upload/raw", "Log4JRCE_BODY", Count),
+            ("/strict", "NoUserAgent_HEADER", Block),
+            ("/strict", "Log4JRCE_BODY", Block),
+            ("/strict", "Java4Shell_BODY", Count),
+            ("/strict", "AWSManagedIPReputationList", Block),
+            ("/strict", "AWSManagedIPDDoSList", Count),
+        ] {
+            assert_eq!(action(path, rule), expected, "{path} {rule}");
+        }
+    }
+
+    #[test]
+    fn limits_add_up_from_the_general_one_down() {
+        let policy = compiled(
+            "rate-limit: {requests: 100, per: 1m}\npaths:\n  \
+             - {path: /login, rate-limit: {requests: 5, per: 10m}, deny: [9.9.9.9]}\n  \
+             - {path: /login/x, deny: [any]}\n",
+        );
+        let rules = |path: &str| -> Vec<String> {
+            let zones = policy.zones(&[path.to_string()]);
+            zones[0].rates.iter().map(|r| r.rule.to_string()).collect()
+        };
+        assert_eq!(rules("/"), ["rate-limit 100 per 1m"]);
+        assert_eq!(
+            rules("/login"),
+            ["rate-limit 100 per 1m", "/login rate-limit 5 per 10m"]
+        );
+        assert_eq!(rules("/login/x"), rules("/login"));
+        // The same limit is counted once wherever it applies.
+        let ids = |path: &str| -> Vec<usize> {
+            let zones = policy.zones(&[path.to_string()]);
+            zones[0].rates.iter().map(|rate| rate.id).collect()
+        };
+        assert_eq!(ids("/login"), ids("/login/x"));
+    }
+
+    #[test]
+    fn what_a_file_refers_to_must_be_there() {
+        let lists = parse_lists("paesi: [country:IT]\n").unwrap();
+        let compile = |yaml: &str, countries| {
+            let config = parse_file(Kind::Vhost, yaml).unwrap();
+            let data = Data {
+                lists: &lists,
+                countries,
+            };
+            Policy::new(&config, &data).map(|_| ())
+        };
+        assert_eq!(compile("allow: [country:IT]", true), Ok(()));
+        for (yaml, countries, line, message) in [
+            (
+                "allow:\n  - 1.2.3.4\n  - list:miei\n",
+                true,
+                3,
+                "there is no list 'miei': lists.yml has paesi",
+            ),
+            (
+                "deny: [any]\npaths:\n  - path: /a\n    allow: [list:x]\n",
+                true,
+                4,
+                "there is no list 'x'",
+            ),
+            (
+                "allow: [1.1.1.1]\ndeny: [country:FR]\n",
+                false,
+                2,
+                "country:FR needs the country database",
+            ),
+            (
+                "allow: [continent:EU]\n",
+                false,
+                1,
+                "continent:EU needs the country database",
+            ),
+            (
+                "allow: [1.1.1.1,\n  list:paesi]\n",
+                false,
+                2,
+                "list:paesi: line 1: country:IT needs the country database",
+            ),
+            (
+                "ban: {after: 1, within: 1m, for: 1m, except: [list:x]}\nallow: [any]\n",
+                true,
+                1,
+                "there is no list 'x'",
+            ),
+        ] {
+            let err = compile(yaml, countries).expect_err(yaml);
+            assert!(err.message.contains(message), "{yaml}: {err}");
+            assert_eq!(err.line, Some(line), "{yaml}: {err}");
+        }
+    }
+
+    // ─── Against the words of the manual ─────────────────────────────────────
+
+    fn is_one_of(entries: &[Entry], who: &Source, lists: &Lists) -> bool {
+        entries.iter().any(|entry| match &entry.who {
+            Who::Any => true,
+            Who::Private => PRIVATE
+                .iter()
+                .any(|net| Network::parse(net).unwrap().contains(who.ip)),
+            Who::Network(network) => network.contains(who.ip),
+            Who::Country(code) => who.place.country == Some(*code),
+            Who::Continent(code) => who.place.continent == Some(*code),
+            Who::List(name) => is_one_of(&lists[name], who, lists),
+        })
+    }
+
+    /// The rules as the manual tells them, one after the other.
+    fn by_the_book(config: &FileConfig, who: &Source, readings: &[String], lists: &Lists) -> bool {
+        let is = |entries: &[Entry]| is_one_of(entries, who, lists);
+        // Deny always wins, and the general one is about every path.
+        if is(&config.deny) {
+            return false;
+        }
+        readings.iter().all(|reading| {
+            let mut above: Vec<_> = config
+                .paths
+                .iter()
+                .filter(|path| format!("{reading}/").starts_with(&format!("{}/", path.path)))
+                .collect();
+            above.sort_by_key(|path| path.path.len());
+            if above.iter().any(|path| is(&path.deny)) {
+                return false;
+            }
+            // The nearest `allow` counts.
+            let nearest = above.iter().rev().find_map(|path| path.allow.as_ref());
+            nearest
+                .or(config.allow.as_ref())
+                .is_none_or(|allow| is(allow))
+        })
+    }
+
+    #[test]
+    fn decisions_are_those_of_the_manual() {
+        const WHO: &[&str] = &[
+            "any",
+            "private",
+            "country:IT",
+            "country:FR",
+            "continent:EU",
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "1.2.3.4",
+            "'2001:db8::/32'",
+            "list:miei",
+            "list:tutti",
+        ];
+        const SOURCES: &[&str] = &[
+            "1.2.3.4",
+            "1.2.3.4 IT EU",
+            "10.1.2.3",
+            "10.2.2.3 FR EU",
+            "20.44.72.9 IT EU",
+            "8.8.8.8 US NA",
+            "2001:db8::7",
+            "5.5.5.5 SM EU",
+        ];
+        const PATHS: &[&str] = &["/", "/a", "/a/b", "/a/b/c", "/ab", "/d"];
+        const TARGETS: &[&str] = &[
+            "/",
+            "/a",
+            "/A/B",
+            "/a/b/c/d",
+            "/ab",
+            "/abc",
+            "/d/../a",
+            "/a/b/..",
+            "/a%2fb",
+            "/x",
+            "//a",
+            "/a;x/b",
+            "/d/%2e%2e/ab",
+        ];
+        let lists = parse_lists(LISTS).unwrap();
+        let data = Data {
+            lists: &lists,
+            countries: true,
+        };
+        let mut random = fastrand::Rng::with_seed(0x5afe);
+        let entries = |random: &mut fastrand::Rng, key: &str| -> String {
+            let some: Vec<_> = (0..random.usize(1..4))
+                .map(|_| WHO[random.usize(..WHO.len())])
+                .collect();
+            format!("{key}: [{}]", some.join(", "))
+        };
+        let (mut passed, mut refused) = (0, 0);
+        for _ in 0..4000 {
+            let mut yaml = String::from("status: 403\n");
+            for key in ["allow", "deny"] {
+                if random.bool() {
+                    yaml.push_str(&format!("{}\n", entries(&mut random, key)));
+                }
+            }
+            let mut paths = PATHS.to_vec();
+            random.shuffle(&mut paths);
+            paths.truncate(random.usize(..4));
+            if !paths.is_empty() {
+                yaml.push_str("paths:\n");
+            }
+            for path in paths {
+                let which = random.usize(1..4);
+                let mut keys = vec![format!("path: {path}")];
+                if which & 1 != 0 {
+                    keys.push(entries(&mut random, "allow"));
+                }
+                if which & 2 != 0 {
+                    keys.push(entries(&mut random, "deny"));
+                }
+                yaml.push_str(&format!("  - {{{}}}\n", keys.join(", ")));
+            }
+            let Ok(config) = parse_file(Kind::Vhost, &yaml) else {
+                continue; // Nothing drawn: a file that restricts nothing.
+            };
+            let policy = Policy::new(&config, &data).unwrap();
+            for who in SOURCES.iter().map(|who| source(who)) {
+                let mut somewhere = false;
+                for target in TARGETS {
+                    let found = readings(target.as_bytes()).unwrap();
+                    let zones = policy.zones(&found);
+                    let passes = zones.iter().all(|zone| zone.refuses(&who).is_none());
+                    let expected = by_the_book(&config, &who, &found, &lists);
+                    assert_eq!(passes, expected, "{yaml}{who:?} {target}");
+                    somewhere |= passes;
+                    *if passes { &mut passed } else { &mut refused } += 1;
+                }
+                if somewhere {
+                    assert!(policy.refuses_everywhere(&who).is_none(), "{yaml}{who:?}");
+                }
+            }
+        }
+        assert!(passed > 50_000 && refused > 50_000, "{passed} {refused}");
+    }
+}

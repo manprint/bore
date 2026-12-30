@@ -42,6 +42,7 @@ pub mod client;
 pub mod edge;
 pub mod fast_link;
 pub mod fdlimit;
+pub mod firewall;
 pub mod holepunch;
 mod http_framing;
 mod http_inject;

@@ -86,7 +86,7 @@ unicode-normalization = "0.1"
 # CSPRNG for the direct-path session nonce and STUN transaction id. `ring` is
 # already compiled (tokio-rustls/quinn ring provider), so this adds no build cost.
 ring = "0.17"
-serde = { version = "1.0.136", features = ["derive"] }
+serde = { version = "1.0.136", features = ["derive", "rc"] }
 serde_json = "1.0.79"
 # YAML for `vhost.yml` (deserialize only). Replaces serde_yaml (unmaintained,
 # pulled unsafe-libyaml, RUSTSEC-2024-0449); pure Rust, forbids unsafe.
@@ -97,6 +97,14 @@ blake3 = "1.5.5"
 httparse = "1.8"
 # SIMD byte search for the response-header rewrite (already in the tree).
 memchr = "2.7"
+# A future that holds another one without keeping two copies of it (already in
+# the tree: tokio).
+pin-project-lite = "0.2"
+# Firewall: country lookups (MaxMind DB format, pure Rust, no mmap) and the WAF
+# patterns. `regex` without Unicode tables: patterns run on bytes (D18).
+maxminddb = { version = "0.35", default-features = false }
+regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
+aho-corasick = "1.1"
 hyper = { version = "1.10.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.3"
@@ -111,7 +119,7 @@ yamux = "0.14.1"
 x509-parser = "0.18"
 # `time` is already pulled transitively by x509-parser/rustls; named directly here
 # to format certificate validity timestamps (RFC3339) without a separate dep.
-time = { version = "0.3.48", features = ["formatting", "local-offset"] }
+time = { version = "0.3.48", features = ["formatting", "local-offset", "serde-well-known"] }
 # Web-transfer browser control/relay surface (Phase 0, `src/web_transfer*`).
 # `url` reuses the lockfile's 2.5.x resolution; named directly because server
 # config parsing (`WebTransferBaseUrl`) needs a stable public type.

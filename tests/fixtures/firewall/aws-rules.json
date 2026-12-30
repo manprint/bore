@@ -1,0 +1,232 @@
+[
+ {
+  "set": "ip-reputation",
+  "name": "AWSManagedIPReputationList",
+  "action": "Block"
+ },
+ {
+  "set": "ip-reputation",
+  "name": "AWSManagedReconnaissanceList",
+  "action": "Block"
+ },
+ {
+  "set": "ip-reputation",
+  "name": "AWSManagedIPDDoSList",
+  "action": "Count"
+ },
+ {
+  "set": "core",
+  "name": "NoUserAgent_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "UserAgent_BadBots_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "SizeRestrictions_QUERYSTRING",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "SizeRestrictions_Cookie_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "SizeRestrictions_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "SizeRestrictions_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "EC2MetaDataSSRF_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "EC2MetaDataSSRF_COOKIE",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "EC2MetaDataSSRF_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "EC2MetaDataSSRF_QUERYARGUMENTS",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericLFI_QUERYARGUMENTS",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericLFI_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericLFI_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "RestrictedExtensions_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "RestrictedExtensions_QUERYARGUMENTS",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericRFI_QUERYARGUMENTS",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericRFI_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "GenericRFI_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "CrossSiteScripting_COOKIE",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "CrossSiteScripting_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "CrossSiteScripting_QUERYARGUMENTS",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "CrossSiteScripting_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "core",
+  "name": "CrossSiteScripting_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "JavaDeserializationRCE_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "JavaDeserializationRCE_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "JavaDeserializationRCE_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "JavaDeserializationRCE_QUERYSTRING",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Host_localhost_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "PROPFIND_METHOD",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "ExploitablePaths_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Log4JRCE_HEADER",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Log4JRCE_QUERYSTRING",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Log4JRCE_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Log4JRCE_URIPATH",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "ReactJSRCE_BODY",
+  "action": "Block"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "ApacheMod_HTTP2",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Java4Shell_BODY",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Java4Shell_QUERYARGUMENTS",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Java4Shell_HEADER",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Java4Shell_AUTHORIZATION_HEADER",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Ruby2Shell_METHODOVERRIDE_HEADER",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Ruby2Shell_MethodOverride_BODY",
+  "action": "Count"
+ },
+ {
+  "set": "known-bad-inputs",
+  "name": "Ruby2Shell_MULTIPARTMETHOD",
+  "action": "Count"
+ }
+]

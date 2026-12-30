@@ -24,6 +24,7 @@ use crate::admin::{ActiveGuard, AdminRegistry, NewEntry, Role};
 use crate::admin_http::{self, ServerStatus};
 use crate::auth::Authenticator;
 use crate::edge;
+use crate::firewall::{self, Firewall, Kind, Pass, Target, Visit};
 use crate::holepunch;
 use crate::limits::{Admission, ConnLimits};
 use crate::mux;
@@ -42,6 +43,36 @@ use crate::vhost::{self, VhostRegistry};
 #[cfg(feature = "vpn")]
 use crate::vpn_server;
 use crate::web_transfer_http;
+
+/// What a client asks for, for the operator who only watches (`mode: monitor`).
+fn wanted(request: &ClientMessage) -> String {
+    match request {
+        ClientMessage::Hello(0, _) => "bore local".into(),
+        ClientMessage::Hello(port, _) => format!("bore local, port {port}"),
+        ClientMessage::HelloVhost { subdomain, .. } => format!("bore vhost, '{subdomain}'"),
+        ClientMessage::HelloSecret { id, .. } => format!("bore local, secret '{id}'"),
+        ClientMessage::ConnectSecret { id, .. } => format!("bore proxy, secret '{id}'"),
+        ClientMessage::HelloVpn { id, .. } => format!("bore vpn listen, '{id}'"),
+        ClientMessage::ConnectVpn { id, .. } => format!("bore vpn connect, '{id}'"),
+        ClientMessage::HelloSshJump { .. } => "bore ssh-jump".into(),
+        ClientMessage::TestUdpJoin { .. } => "bore test-udp".into(),
+        ClientMessage::JoinCarrier { .. } => "bore, one more connection of a tunnel".into(),
+        ClientMessage::CreateWebTransferRoom { .. }
+        | ClientMessage::ResumeWebTransferRoom { .. }
+        | ClientMessage::CloseWebTransferRoom { .. } => "bore transfer web".into(),
+        _ => "bore client".into(),
+    }
+}
+
+/// What a bore client's connection `ended` with. `None`: the firewall no longer
+/// allows it, and everything that runs over it ends too.
+fn cut_unless_done(ended: Option<Result<()>>, connection: &mux::ConnActivity) -> Result<()> {
+    ended.unwrap_or_else(|| {
+        info!("closing a connection that the firewall no longer allows");
+        connection.terminate();
+        Ok(())
+    })
+}
 
 /// Compute transmitted/received bytes per second from byte counters and time delta.
 /// Returns 0 if dt_ms is 0 or if the current bytes is less than previous (saturation).
@@ -254,10 +285,14 @@ async fn bind_startup_listener(role: &str, addr: IpAddr, port: u16) -> Result<Tc
 /// when `port == 0`. Shared by the native public accept loop
 /// (`Server::create_listener`) and the SSH gateway's `tcpip-forward` handling,
 /// so port allocation semantics never drift between the two ingress paths.
+///
+/// A port with firewall rules of its own is meant for one tunnel: it is given
+/// only to who asks for it.
 pub(crate) async fn bind_public_listener(
     bind_tunnels: IpAddr,
     port_range: &RangeInclusive<u16>,
     port: u16,
+    firewall: Option<&Arc<Firewall>>,
 ) -> Result<TcpListener, &'static str> {
     let try_bind = |port: u16| async move {
         TcpListener::bind((bind_tunnels, port))
@@ -286,6 +321,9 @@ pub(crate) async fn bind_public_listener(
         // conditions, when ε=0.15 and δ=0.00001.
         for _ in 0..150 {
             let port = fastrand::u16(port_range.clone());
+            if firewall.is_some_and(|f| f.has_own_file(Kind::Port, &port.to_string())) {
+                continue;
+            }
             match try_bind(port).await {
                 Ok(listener) => return Ok(listener),
                 Err(_) => continue,
@@ -718,6 +756,9 @@ pub struct Server {
     /// [`crate::liveness::TRANSPORT_REAP_FLOOR`]; lowered by tests.
     transport_reap_floor: std::time::Duration,
 
+    /// Who may reach what. `None` without `--firewall-dir`: nothing is asked.
+    firewall: Option<Arc<Firewall>>,
+
     /// Web-transfer owner control receive deadline. Defaults to
     /// [`crate::web_transfer::WEB_TRANSFER_CTRL_TIMEOUT`]; lowered by tests
     /// to reap fast. Separate from the other four so a focused liveness test
@@ -899,6 +940,7 @@ impl Server {
             public_ctrl_timeout: crate::secret::SECRET_CTRL_TIMEOUT,
             transport_reap_floor: crate::liveness::TRANSPORT_REAP_FLOOR,
             web_transfer_ctrl_timeout: crate::web_transfer::WEB_TRANSFER_CTRL_TIMEOUT,
+            firewall: None,
             #[cfg(feature = "ssh-gateway")]
             ssh_gateway: None,
         }
@@ -1003,6 +1045,19 @@ impl Server {
     /// vhosts and public tunnels (`0` = no cap, the default).
     pub fn set_max_conns_per_ip(&mut self, cap: usize) {
         self.limits.set_per_ip(cap);
+    }
+
+    /// Restrict who may reach what (`--firewall-dir`).
+    pub fn set_firewall(&mut self, firewall: Arc<Firewall>) {
+        #[cfg(feature = "ssh-gateway")]
+        if let Some(gateway) = &self.ssh_gateway {
+            gateway.set_firewall(Arc::clone(&firewall));
+        }
+        self.firewall = Some(firewall);
+    }
+
+    pub(crate) fn firewall(&self) -> Option<&Arc<Firewall>> {
+        self.firewall.as_ref()
     }
 
     /// Override how many control connections may be unidentified at once. The
@@ -1629,7 +1684,11 @@ impl Server {
             self.bind_domain.clone(),
             Arc::clone(&self.reserved_vhost_label),
         )?;
-        self.ssh_gateway = Some(Arc::new(gateway.with_limits(Arc::clone(&self.limits))));
+        let gateway = gateway.with_limits(Arc::clone(&self.limits));
+        if let Some(firewall) = &self.firewall {
+            gateway.set_firewall(Arc::clone(firewall));
+        }
+        self.ssh_gateway = Some(Arc::new(gateway));
         let view = Arc::make_mut(&mut self.config_view);
         view.ssh_gateway = true;
         view.ssh_port = view_port;
@@ -1759,6 +1818,7 @@ impl Server {
                                         },
                                         this3.fast_link.clone(),
                                         this3.admission(),
+                                        this3.firewall.clone(),
                                     )
                                     .await
                                     {
@@ -1814,6 +1874,7 @@ impl Server {
                                         },
                                         this3.fast_link.clone(),
                                         this3.admission(),
+                                        this3.firewall.clone(),
                                     )
                                     .await
                                     {
@@ -2414,7 +2475,8 @@ impl Server {
     }
 
     async fn create_listener(&self, port: u16) -> Result<TcpListener, &'static str> {
-        bind_public_listener(self.bind_tunnels, &self.port_range, port).await
+        let firewall = self.firewall.as_ref();
+        bind_public_listener(self.bind_tunnels, &self.port_range, port, firewall).await
     }
 
     /// [`Server::create_listener`] for a client that accepts any port (`port`
@@ -2552,16 +2614,43 @@ impl Server {
             } else {
                 None
             };
-            match web_transfer_http::try_serve(stream, head, &registry, control_hsts, peer).await {
-                web_transfer_http::TryServeOutcome::Handled => return Ok(()),
-                web_transfer_http::TryServeOutcome::Fallthrough(stream, head) => {
-                    return self
-                        .serve_control_http_after_web(stream, peer, Some(head))
-                        .await;
+            let visit = if web_transfer_http::is_web_request(&head, &registry) {
+                match self.ask_http(Kind::WebTransfer, "", peer, &head) {
+                    Ok(visit) => visit,
+                    Err(status) => return vhost::send_refusal(stream, status).await,
                 }
-            }
+            } else {
+                None
+            };
+            let served = firewall::during(
+                visit.map(Visit::revoked),
+                web_transfer_http::try_serve(stream, head, &registry, control_hsts, peer),
+            );
+            return match served.await {
+                Some(web_transfer_http::TryServeOutcome::Fallthrough(stream, head)) => {
+                    self.serve_control_http_after_web(stream, peer, Some(head))
+                        .await
+                }
+                Some(web_transfer_http::TryServeOutcome::Handled) | None => Ok(()),
+            };
         }
         self.serve_control_http_after_web(stream, peer, None).await
+    }
+
+    /// The firewall's say on an HTTP request to the control port.
+    fn ask_http(
+        &self,
+        kind: Kind,
+        name: &str,
+        peer: SocketAddr,
+        head: &[u8],
+    ) -> Result<Option<Arc<Visit>>, &'static str> {
+        let proxies = self
+            .vhost_config
+            .as_ref()
+            .map(|config| config.read().unwrap().clone());
+        let target = Target::new(kind, name);
+        firewall::admit(self.firewall.as_ref(), target, peer, proxies.as_ref(), head)
     }
 
     /// Vhost-first/admin-fallback chain shared by the legacy path (no
@@ -2592,12 +2681,15 @@ impl Server {
             // downloader handed to its uploader's task keeps holding it.
             if let Some(fast) = &self.fast_link {
                 if vhost::extract_host_from_head(&head).is_some_and(|h| fast.matches_host(h)) {
+                    let visit = match self.ask_http(Kind::FastLink, "", peer, &head) {
+                        Ok(visit) => visit,
+                        Err(status) => return vhost::send_refusal(stream, status).await,
+                    };
                     let Some(permit) = self.admission().admit() else {
                         debug!("fast link connection on control port refused: max-conns reached");
                         return vhost::send_service_unavailable(stream).await;
                     };
-                    fast.serve(stream, head, Some(peer), S::TLS, Some(permit))
-                        .await;
+                    vhost::serve_fast_link(fast, stream, head, peer, S::TLS, permit, visit).await;
                     return Ok(());
                 }
             }
@@ -2606,6 +2698,10 @@ impl Server {
                 .and_then(|h| vhost::extract_subdomain(h, &cfg.base_domain));
             if let Some(sub) = sub {
                 if let Some(entry) = self.vhost_registry.get(&sub).map(|e| Arc::clone(e.value())) {
+                    let visit = match self.ask_http(Kind::Vhost, &sub, peer, &head) {
+                        Ok(visit) => visit,
+                        Err(status) => return vhost::send_refusal(stream, status).await,
+                    };
                     // Meter unified-port vhost relays against `--max-conns`, exactly
                     // like the dedicated frontend listeners do (VH-1: this path used
                     // to bypass the semaphore entirely, so the default single-port
@@ -2618,41 +2714,65 @@ impl Server {
                     // The real caller, as on the dedicated listeners: it is
                     // what the access log and the address forwarded to the
                     // provider record.
-                    return vhost::relay_vhost(
-                        stream,
-                        peer,
-                        &entry,
-                        head,
-                        Arc::clone(&self.total_rx_bytes),
-                        Arc::clone(&self.total_tx_bytes),
-                        Arc::clone(&entry.active),
-                        &sub,
-                        &cfg.base_domain,
-                        vhost::LogContext {
-                            logger: self.access_logger.clone(),
-                            dropped: Arc::clone(&self.access_logger_dropped),
-                        },
-                        cfg.forwarding(peer.ip(), S::TLS),
-                    )
-                    .await;
+                    let relay = firewall::during(
+                        visit.clone().map(Visit::revoked),
+                        vhost::relay_vhost(
+                            stream,
+                            peer,
+                            &entry,
+                            head,
+                            Arc::clone(&self.total_rx_bytes),
+                            Arc::clone(&self.total_tx_bytes),
+                            Arc::clone(&entry.active),
+                            &sub,
+                            &cfg.base_domain,
+                            vhost::LogContext {
+                                logger: self.access_logger.clone(),
+                                dropped: Arc::clone(&self.access_logger_dropped),
+                            },
+                            cfg.forwarding(peer.ip(), S::TLS),
+                            visit,
+                        ),
+                    );
+                    return relay.await.unwrap_or(Ok(()));
                 }
             }
             // Not a vhost route: replay the already-read head for the admin / 404 path.
-            let replayed = Prefixed::new(head, stream);
-            return self.serve_admin_http(replayed).await;
+            return self.serve_admin_http(stream, head, peer).await;
         }
         // No vhost frontend. A web-transfer fallthrough still replays its exact
         // head so the admin reader sees the same bytes as the legacy path.
         if let Some(head) = pre_read {
-            let replayed = Prefixed::new(head, stream);
-            return self.serve_admin_http(replayed).await;
+            return self.serve_admin_http(stream, head, peer).await;
         }
-        self.serve_admin_http(stream).await
+        if self.firewall.is_some() {
+            return match timeout(NETWORK_TIMEOUT, vhost::read_head_async(&mut stream)).await {
+                Ok(Ok(head)) => self.serve_admin_http(stream, head, peer).await,
+                _ => Ok(()),
+            };
+        }
+        self.serve_admin_page(stream).await
+    }
+
+    /// [`Server::serve_admin_page`] for a request whose `head` has been read.
+    async fn serve_admin_http<S: mux::Transport>(
+        &self,
+        stream: S,
+        head: Vec<u8>,
+        peer: SocketAddr,
+    ) -> Result<()> {
+        // Without a dashboard there is only a 404, and nothing to protect.
+        if self.admin_token.is_some() {
+            if let Err(status) = self.ask_http(Kind::Admin, "", peer, &head) {
+                return vhost::send_refusal(stream, status).await;
+            }
+        }
+        self.serve_admin_page(Prefixed::new(head, stream)).await
     }
 
     /// Serve the admin status page when an admin token is configured, otherwise a
     /// minimal 404 (the request reached the control port but matched no vhost route).
-    async fn serve_admin_http<S: mux::Transport>(&self, mut stream: S) -> Result<()> {
+    async fn serve_admin_page<S: mux::Transport>(&self, mut stream: S) -> Result<()> {
         let control_hsts = if self.tls.is_some() {
             self.control_hsts.as_deref()
         } else {
@@ -2691,6 +2811,17 @@ impl Server {
         socket: S,
         peer: SocketAddr,
     ) -> Result<()> {
+        // `control.yml`: nothing is read from who may not use bore. Who is only
+        // watched is taken note of once it has said what it wants.
+        let mut asked = self
+            .firewall
+            .as_ref()
+            .map(|firewall| firewall.enter(Target::new(Kind::Control, ""), peer.ip()));
+        if let Some(refused) = asked.take_if(|asked| asked.is_refused()) {
+            info!(%peer, "bore client refused by the firewall (control.yml)");
+            refused.settle("bore client");
+            return Ok(());
+        }
         // Multiplex everything over this single connection. The client opens the
         // control substream first; what it requests on it selects the role.
         let (opener, mut acceptor) = mux::server(socket);
@@ -2704,18 +2835,12 @@ impl Server {
                 return Ok(());
             }
         };
-        // The transport reaper for a client that declared its heartbeat
-        // (plan 005, D3); `None` for a client that declared nothing.
-        let activity = opener.activity();
-        let transport_floor = self.transport_reap_floor;
-        let reaper = move |declared_ms: u32| {
-            crate::liveness::TransportReaper::new(activity.clone(), declared_ms, transport_floor)
-        };
-
         // The client sends its first message before authenticating (it must write
         // to announce the lazily-opened substream; the server speaks first during
         // auth). The request is only acted on once auth succeeds.
         let request = control.recv_timeout().await?;
+        let pass = asked
+            .and_then(|asked| asked.settle(&request.as_ref().map_or_else(String::new, wanted)));
 
         if let Some(auth) = &self.auth {
             if let Err(err) = auth.server_handshake(&mut control).await {
@@ -2727,6 +2852,56 @@ impl Server {
             }
         }
         preauth::identified();
+
+        let connection = opener.activity();
+        let ended = firewall::during(
+            pass.map(Pass::revoked),
+            self.serve_request(request, control, opener, acceptor, peer),
+        );
+        cut_unless_done(ended.await, &connection)
+    }
+
+    /// Ask the firewall whether a bore client may enter a tunnel. The error has
+    /// been sent to nobody yet.
+    fn ask_tunnel(
+        &self,
+        kind: Kind,
+        id: &str,
+        peer: SocketAddr,
+        what: &str,
+    ) -> Result<Option<Pass>, String> {
+        let Some(firewall) = &self.firewall else {
+            return Ok(None);
+        };
+        let asked = firewall.enter(Target::new(kind, id), peer.ip());
+        match asked.settle(what) {
+            Some(pass) => Ok(Some(pass)),
+            None => {
+                info!(%id, %peer, ?kind, "refused by the firewall");
+                Err(format!(
+                    "the firewall of this server does not let you reach '{id}'"
+                ))
+            }
+        }
+    }
+
+    /// Serve what an authenticated client asked for.
+    async fn serve_request(
+        &self,
+        request: Option<ClientMessage>,
+        mut control: Delimited<mux::Stream>,
+        opener: mux::Opener,
+        acceptor: mux::Acceptor,
+        peer: SocketAddr,
+    ) -> Result<()> {
+        // The transport reaper for a client that declared its heartbeat
+        // (plan 005, D3); `None` for a client that declared nothing.
+        let connection = opener.activity();
+        let activity = connection.clone();
+        let transport_floor = self.transport_reap_floor;
+        let reaper = move |declared_ms: u32| {
+            crate::liveness::TransportReaper::new(activity.clone(), declared_ms, transport_floor)
+        };
 
         match request {
             Some(ClientMessage::Hello(port, opts)) => {
@@ -2809,47 +2984,54 @@ impl Server {
                 try_port_prediction,
                 carrier,
             }) => {
-                secret::serve_consumer(
-                    control,
-                    acceptor,
-                    self.providers.clone(),
-                    self.udp_providers.clone(),
-                    self.conn_permits.clone(),
-                    id,
-                    self.admin.clone(),
-                    peer,
-                    notes,
-                    self.udp_tuning,
-                    self.udp_adaptive_plan,
-                    Arc::clone(&self.total_rx_bytes),
-                    Arc::clone(&self.total_tx_bytes),
-                    secret::SecretDisplay {
-                        udp,
-                        auto_reconnect,
-                        webserver_log: false,
-                        nat_udp_preferred_port,
-                        nat_udp_release_timeout,
-                        stun_server,
-                        upnp,
-                        try_port_prediction,
-                        max_conns: 0,
-                        local_host: None,
-                        local_port: 0,
-                        local_proxy_port,
-                        carriers,
-                        client_version,
-                    },
-                    self.secret_ctrl_timeout,
-                    carrier,
-                    // A carrier never beats and is never reaped (BUG-S2), even
-                    // if a confused client declared an interval for it.
-                    if carrier {
-                        None
-                    } else {
-                        reaper(ctrl_heartbeat_ms)
-                    },
-                )
-                .await
+                let pass = match self.ask_tunnel(Kind::Secret, &id, peer, "bore proxy") {
+                    Ok(pass) => pass,
+                    Err(why) => return control.send(ServerMessage::Error(why)).await,
+                };
+                let ended = firewall::during(
+                    pass.map(Pass::revoked),
+                    secret::serve_consumer(
+                        control,
+                        acceptor,
+                        self.providers.clone(),
+                        self.udp_providers.clone(),
+                        self.conn_permits.clone(),
+                        id,
+                        self.admin.clone(),
+                        peer,
+                        notes,
+                        self.udp_tuning,
+                        self.udp_adaptive_plan,
+                        Arc::clone(&self.total_rx_bytes),
+                        Arc::clone(&self.total_tx_bytes),
+                        secret::SecretDisplay {
+                            udp,
+                            auto_reconnect,
+                            webserver_log: false,
+                            nat_udp_preferred_port,
+                            nat_udp_release_timeout,
+                            stun_server,
+                            upnp,
+                            try_port_prediction,
+                            max_conns: 0,
+                            local_host: None,
+                            local_port: 0,
+                            local_proxy_port,
+                            carriers,
+                            client_version,
+                        },
+                        self.secret_ctrl_timeout,
+                        carrier,
+                        // A carrier never beats and is never reaped (BUG-S2), even
+                        // if a confused client declared an interval for it.
+                        if carrier {
+                            None
+                        } else {
+                            reaper(ctrl_heartbeat_ms)
+                        },
+                    ),
+                );
+                cut_unless_done(ended.await, &connection)
             }
             Some(ClientMessage::HelloVhost {
                 ctrl_heartbeat_ms,
@@ -3189,37 +3371,44 @@ impl Server {
             }) => {
                 #[cfg(feature = "vpn")]
                 if self.vpn_enabled {
-                    return vpn_server::serve_vpn_connector(
-                        control,
-                        acceptor,
-                        self.vpn_providers.clone(),
-                        self.vpn_pool.clone(),
-                        self.conn_permits.clone(),
-                        id,
-                        advertised,
-                        addr,
-                        notes,
-                        self.admin.clone(),
-                        peer,
-                        self.udp_providers.clone(),
-                        self.udp_tuning,
-                        self.udp_adaptive_plan,
-                        self.vpn_punch_timeout,
-                        carriers,
-                        self.max_carriers,
-                        Arc::clone(&self.total_rx_bytes),
-                        Arc::clone(&self.total_tx_bytes),
-                        relay_only,
-                        pin_mtu,
-                        mtu,
-                        forward_accept,
-                        nat_masquerade,
-                        route_policy,
-                        nat_udp_preferred_port,
-                        reaper(ctrl_heartbeat_ms),
-                        crate::admin::sanitize_client_version(&client_version),
-                    )
-                    .await;
+                    let pass = match self.ask_tunnel(Kind::Vpn, &id, peer, "bore vpn connect") {
+                        Ok(pass) => pass,
+                        Err(why) => return control.send(ServerMessage::VpnError(why)).await,
+                    };
+                    let ended = firewall::during(
+                        pass.map(Pass::revoked),
+                        vpn_server::serve_vpn_connector(
+                            control,
+                            acceptor,
+                            self.vpn_providers.clone(),
+                            self.vpn_pool.clone(),
+                            self.conn_permits.clone(),
+                            id,
+                            advertised,
+                            addr,
+                            notes,
+                            self.admin.clone(),
+                            peer,
+                            self.udp_providers.clone(),
+                            self.udp_tuning,
+                            self.udp_adaptive_plan,
+                            self.vpn_punch_timeout,
+                            carriers,
+                            self.max_carriers,
+                            Arc::clone(&self.total_rx_bytes),
+                            Arc::clone(&self.total_tx_bytes),
+                            relay_only,
+                            pin_mtu,
+                            mtu,
+                            forward_accept,
+                            nat_masquerade,
+                            route_policy,
+                            nat_udp_preferred_port,
+                            reaper(ctrl_heartbeat_ms),
+                            crate::admin::sanitize_client_version(&client_version),
+                        ),
+                    );
+                    return cut_unless_done(ended.await, &connection);
                 }
                 #[cfg(not(feature = "vpn"))]
                 let _ = (
@@ -3594,6 +3783,17 @@ impl Server {
                     };
                     tune_tcp(&stream2);
 
+                    let pass = match &self.firewall {
+                        Some(firewall) => {
+                            let target = Target::new(Kind::Port, &port.to_string());
+                            match firewall.enter(target, addr.ip()).settle("") {
+                                Some(pass) => Some(pass),
+                                None => continue,
+                            }
+                        }
+                        None => None,
+                    };
+
                     // Bound the number of concurrently proxied connections. At
                     // capacity, drop the connection rather than exhausting memory
                     // and file descriptors under a flood. The permit is released
@@ -3655,7 +3855,7 @@ impl Server {
                     let direct_fallbacks = Arc::clone(&self.direct_fallbacks);
                     #[cfg(not(feature = "udp"))]
                     let _public_direct_entry: Option<Arc<()>> = None;
-                    tokio::spawn(async move {
+                    let connection = async move {
                         let _permit = permit;
                         let _tunnel_permit = tunnel_permit;
                         let _ip_slot = ip_slot;
@@ -3831,7 +4031,8 @@ impl Server {
                             }
                             Err(err) => warn!(%err, "failed to open multiplexed stream"),
                         }
-                    });
+                    };
+                    tokio::spawn(firewall::during(pass.map(Pass::revoked), connection));
                 }
             }
         }

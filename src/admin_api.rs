@@ -76,6 +76,63 @@ pub fn summary(server: &Server) -> SummaryView {
     }
 }
 
+/// The firewall section: `page` is empty for the rules, or `/events`,
+/// `/summary`, `/check`. `Ok(None)`: there is no such page. `Err`: the query
+/// makes no sense.
+pub(crate) fn firewall(
+    server: &Server,
+    page: &str,
+    query: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    use crate::firewall::{Filter, Question};
+    let Some(firewall) = server.firewall() else {
+        let known = matches!(page, "" | "/events" | "/summary" | "/check");
+        return Ok(known.then(|| serde_json::json!({ "enabled": false })));
+    };
+    let view = match page {
+        "" => serde_json::to_value(firewall.rules_view(&active(server))),
+        "/events" => serde_json::to_value(firewall.events_view(&Filter::parse(query)?)),
+        "/summary" => serde_json::to_value(firewall.summary_view(&Filter::parse(query)?)),
+        "/check" => serde_json::to_value(firewall.answer(&Question::parse(query)?)),
+        _ => return Ok(None),
+    };
+    view.map(Some).map_err(|err| err.to_string())
+}
+
+/// What there is now that a firewall file can be about.
+fn active(server: &Server) -> crate::firewall::Active {
+    use crate::firewall::Kind;
+    let mut active = crate::firewall::Active::new();
+    let mut add = |kind, name: String| active.entry(kind).or_default().push(name);
+    add(Kind::Control, String::new());
+    // This is read in the dashboard.
+    add(Kind::Admin, String::new());
+    if server.fast_link().is_some() {
+        add(Kind::FastLink, String::new());
+    }
+    if server.web_transfer().is_some() {
+        add(Kind::WebTransfer, String::new());
+    }
+    for entry in server.vhost_registry().iter() {
+        add(Kind::Vhost, entry.key().clone());
+    }
+    for entry in server.admin_registry().snapshot() {
+        let kind = match entry.role {
+            Role::Public => Kind::Port,
+            Role::SecretProvider => Kind::Secret,
+            Role::VpnListener => Kind::Vpn,
+            Role::SshJumpHost => Kind::Jump,
+            _ => continue,
+        };
+        let name = match entry.public_port {
+            Some(port) => port.to_string(),
+            None => entry.secret_id.unwrap_or_default(),
+        };
+        add(kind, name);
+    }
+    active
+}
+
 /// Build the dedicated SSH jump-host section without exposing credentials or
 /// classic gateway usernames.
 pub fn ssh_jump(server: &Server) -> Vec<SshJumpView> {

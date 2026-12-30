@@ -918,6 +918,27 @@ enum Command {
         )]
         webserver_log_max_file_size: u64,
 
+        /// Directory with the firewall rules: one YAML file for each vhost,
+        /// port, dashboard, ... to protect (docs/firewall/). Edits are taken
+        /// without a restart. Not set: nothing is restricted.
+        #[clap(long, value_name = "DIR", env = "BORE_FIREWALL_DIR")]
+        firewall_dir: Option<PathBuf>,
+
+        /// Directory for firewall.log, with what the firewall refused. It
+        /// brings the events of the dashboard back after a restart.
+        #[clap(
+            long,
+            value_name = "DIR",
+            env = "BORE_FIREWALL_LOG",
+            requires = "firewall_dir"
+        )]
+        firewall_log: Option<PathBuf>,
+
+        /// Directory with the country database and the address lists to use
+        /// when --firewall-dir has none. The Docker image sets it to its own.
+        #[clap(long, value_name = "DIR", env = "BORE_FIREWALL_DATA")]
+        firewall_data: Option<PathBuf>,
+
         /// Enable the embedded SSH ingress gateway (stock `ssh -R`/`-L`
         /// clients, no `bore` binary needed). Requires --ssh-authorized-keys-dir
         /// and/or --ssh-passwords-file.
@@ -2817,6 +2838,9 @@ async fn dispatch(command: Command) -> Result<()> {
             webserver_log,
             webserver_log_max_files,
             webserver_log_max_file_size,
+            firewall_dir,
+            firewall_log,
+            firewall_data,
             #[cfg(feature = "ssh-gateway")]
             ssh_gateway,
             #[cfg(feature = "ssh-gateway")]
@@ -3231,6 +3255,16 @@ async fn dispatch(command: Command) -> Result<()> {
                 ssh_host_key_file: None,
             };
             server.set_config_view(config_view);
+
+            // Before the first listener: nobody gets in ahead of the rules.
+            if let Some(dir) = firewall_dir {
+                let config = bore_cli::firewall::FirewallConfig {
+                    dir,
+                    data: firewall_data,
+                    log: firewall_log,
+                };
+                server.set_firewall(bore_cli::firewall::Firewall::start(config).await?);
+            }
 
             #[cfg(feature = "ssh-gateway")]
             {

@@ -35,6 +35,7 @@ use tracing::{debug, info, trace, warn};
 use crate::admin::{ActiveGuard, AdminRegistry, NewEntry, Registration, Role, Transport};
 use crate::basicauth::BasicAuth;
 use crate::edge;
+use crate::firewall::{self, Firewall, Kind, Pass, Target};
 use crate::mux;
 use crate::pool::CarrierPool;
 use crate::prefixed::Prefixed;
@@ -392,6 +393,8 @@ pub struct SshGateway {
     total_tx_bytes: Arc<AtomicU64>,
     /// Per-tunnel and per-address connection caps.
     limits: Arc<crate::limits::ConnLimits>,
+    /// Who may reach what; empty when nothing is restricted.
+    firewall: std::sync::OnceLock<Arc<Firewall>>,
     /// Global bounded-connection rejection counter shared with `Server`.
     conn_rejections: Arc<AtomicU64>,
     /// Server's TLS acceptor, if `--cert-file`/`--key-file` are configured —
@@ -417,6 +420,26 @@ impl SshGateway {
     pub(crate) fn with_limits(mut self, limits: Arc<crate::limits::ConnLimits>) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Share the server's firewall.
+    pub(crate) fn set_firewall(&self, firewall: Arc<Firewall>) {
+        let _ = self.firewall.set(firewall);
+    }
+
+    /// Ask the firewall about someone who wants to enter `name`. `Err`: refused.
+    fn ask(
+        &self,
+        kind: Kind,
+        name: &str,
+        peer: SocketAddr,
+        what: &str,
+    ) -> Result<Option<Pass>, ()> {
+        let Some(firewall) = self.firewall.get() else {
+            return Ok(None);
+        };
+        let asked = firewall.enter(Target::new(kind, name), peer.ip());
+        asked.settle(what).map(Some).ok_or(())
     }
 
     /// Build the gateway: validates `config`, loads/generates the host key,
@@ -480,6 +503,7 @@ impl SshGateway {
             total_tx_bytes,
             conn_rejections,
             limits: Default::default(),
+            firewall: std::sync::OnceLock::new(),
             tls,
             bind_domain,
             reserved_vhost_label,
@@ -643,6 +667,30 @@ impl SshGateway {
     /// With an `admission`, the session takes a `--max-conns` slot once it has
     /// authenticated.
     pub async fn serve_connection<S: mux::Transport>(
+        self: &Arc<Self>,
+        stream: S,
+        addr: SocketAddr,
+        admission: Option<crate::limits::Admission>,
+    ) -> Result<(), russh::Error> {
+        // `control.yml`, before the banner tells that there is a server here.
+        let Ok(pass) = self.ask(Kind::Control, "", addr, "ssh") else {
+            info!(%addr, "ssh-gateway: refused by the firewall (control.yml)");
+            return Ok(());
+        };
+        let session = firewall::during(
+            pass.map(Pass::revoked),
+            self.serve_session(stream, addr, admission),
+        );
+        match session.await {
+            Some(ended) => ended,
+            None => {
+                info!(%addr, "ssh-gateway: closing a session that the firewall no longer allows");
+                Ok(())
+            }
+        }
+    }
+
+    async fn serve_session<S: mux::Transport>(
         self: &Arc<Self>,
         stream: S,
         addr: SocketAddr,
@@ -2219,6 +2267,18 @@ impl Handler for GatewayHandler {
                 .await;
             return Ok(());
         }
+        let Ok(pass) = self.gateway.ask(Kind::Secret, &id, self.peer, "ssh -L") else {
+            info!(%id, peer = %self.peer, "ssh-gateway: secret consumer refused by the firewall");
+            let line = format!(
+                "bore ssh-gateway: the firewall of this server does not let you reach '{id}'"
+            );
+            let (state, handle) = (Arc::clone(&self.state), session.handle());
+            tokio::spawn(async move { state.deliver(&handle, line).await });
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
 
         let Some(pool) = self
             .gateway
@@ -2269,7 +2329,7 @@ impl Handler for GatewayHandler {
         }
 
         reply.accept().await;
-        tokio::spawn(async move {
+        let relay = async move {
             let _active_guard = ActiveGuard::new(Arc::clone(&consumer_entry.active));
             let provider = match timeout(
                 SSH_DIRECT_OPEN_TIMEOUT,
@@ -2303,7 +2363,8 @@ impl Handler for GatewayHandler {
             {
                 trace!(%id, %err, "ssh-gateway: secret consumer channel closed");
             }
-        });
+        };
+        tokio::spawn(firewall::during(pass.map(Pass::revoked), relay));
         Ok(())
     }
 
@@ -2502,6 +2563,7 @@ impl Handler for GatewayHandler {
             &self.gateway.port_range,
             &grant,
             requested_port,
+            self.gateway.firewall.get(),
         )
         .await
         {
@@ -2659,6 +2721,7 @@ impl Handler for GatewayHandler {
                 gateway.tls.clone(),
                 gateway.bind_domain.clone(),
                 state_weak,
+                Arc::clone(&gateway),
             )
             .await;
         });
@@ -2828,6 +2891,21 @@ async fn open_ssh_jump_channel(
             return Ok(());
         }
     };
+    let what = format!("ssh -J, user '{principal}'");
+    let Ok(pass) = handler.gateway.ask(Kind::Jump, &alias, handler.peer, &what) else {
+        info!(
+            event = "deny",
+            reason = "firewall",
+            %principal,
+            %alias,
+            outer_peer = %handler.peer,
+            "ssh-gateway: SSH jump connection denied"
+        );
+        // The same answer as for an alias that is not there.
+        reject(&handler.state);
+        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+        return Ok(());
+    };
     let provider_type = entry.provider_type();
     let provider_owner_class = match provider_type {
         "native" => "shared-secret",
@@ -2875,7 +2953,7 @@ async fn open_ssh_jump_channel(
     let alias_for_task = alias.clone();
     let principal_for_task = principal.clone();
     reply.accept().await;
-    tokio::spawn(async move {
+    let relay = async move {
         let _permit = permit;
         let _active_guard = ActiveGuard::new(active);
         #[cfg(feature = "udp")]
@@ -3009,7 +3087,8 @@ async fn open_ssh_jump_channel(
                 "ssh-gateway: SSH jump channel closed"
             ),
         }
-    });
+    };
+    tokio::spawn(firewall::during(pass.map(Pass::revoked), relay));
     Ok(())
 }
 
@@ -3374,6 +3453,7 @@ async fn bind_permitted(
     port_range: &RangeInclusive<u16>,
     grant: &KeyGrant,
     requested_port: u16,
+    firewall: Option<&Arc<Firewall>>,
 ) -> Result<TcpListener, String> {
     let allowed: Vec<RangeInclusive<u16>> = permitted_port_ranges(grant, port_range)
         .iter()
@@ -3391,7 +3471,7 @@ async fn bind_permitted(
                 "port {requested_port} is not permitted for this key"
             ));
         }
-        return bind_public_listener(bind_tunnels, port_range, requested_port)
+        return bind_public_listener(bind_tunnels, port_range, requested_port, firewall)
             .await
             .map_err(|err| err.to_string());
     }
@@ -3399,7 +3479,12 @@ async fn bind_permitted(
     for _ in 0..150 {
         let range = &allowed[fastrand::usize(..allowed.len())];
         let candidate = fastrand::u16(range.clone());
-        if let Ok(listener) = bind_public_listener(bind_tunnels, port_range, candidate).await {
+        // One with rules of its own is meant for who asks for it.
+        if firewall.is_some_and(|f| f.has_own_file(Kind::Port, &candidate.to_string())) {
+            continue;
+        }
+        let bound = bind_public_listener(bind_tunnels, port_range, candidate, firewall).await;
+        if let Ok(listener) = bound {
             return Ok(listener);
         }
     }
@@ -3471,8 +3556,10 @@ async fn run_public_forward(
     tls: Option<tokio_rustls::TlsAcceptor>,
     bind_domain: Option<String>,
     state: Weak<ConnState>,
+    gateway: Arc<SshGateway>,
 ) {
     let _registration = registration;
+    let port_name = connected_port.to_string();
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -3483,6 +3570,9 @@ async fn run_public_forward(
             }
         };
         tune_tcp(&stream);
+        let Ok(pass) = gateway.ask(Kind::Port, &port_name, addr, "") else {
+            continue;
+        };
 
         // Bound the number of concurrently proxied connections, both
         // globally (server `--max-conns`) and per-tunnel (grant/exec
@@ -3615,7 +3705,7 @@ async fn run_public_forward(
         let relay_tx = Arc::clone(&relay_tx);
         let total_rx_bytes = Arc::clone(&total_rx_bytes);
         let total_tx_bytes = Arc::clone(&total_tx_bytes);
-        tokio::spawn(async move {
+        let relay = async move {
             let _conn_permit = conn_permit;
             let _tunnel_permit = tunnel_permit;
             let _ip_slot = ip_slot;
@@ -3630,7 +3720,8 @@ async fn run_public_forward(
             {
                 trace!(%err, "ssh-gateway: proxied connection closed");
             }
-        });
+        };
+        tokio::spawn(firewall::during(pass.map(Pass::revoked), relay));
     }
 }
 
@@ -5056,6 +5147,7 @@ mod tests {
             &(20000..=20010),
             &g,
             9005,
+            None,
         )
         .await
         .unwrap_err();
@@ -5066,18 +5158,30 @@ mod tests {
     async fn bind_permitted_rejects_empty_intersection() {
         let mut g = grant("id");
         g.permit = Some(vec!["port/1-100".to_string()]);
-        let err = bind_permitted(IpAddr::V4(Ipv4Addr::UNSPECIFIED), &(20000..=20010), &g, 0)
-            .await
-            .unwrap_err();
+        let err = bind_permitted(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            &(20000..=20010),
+            &g,
+            0,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("allows no ports"), "got: {err}");
     }
 
     #[tokio::test]
     async fn bind_permitted_allows_requested_port_in_range() {
         let g = grant("id");
-        let listener = bind_permitted(IpAddr::V4(Ipv4Addr::LOCALHOST), &(20000..=20010), &g, 0)
-            .await
-            .expect("auto-assign within an unrestricted range must succeed");
+        let listener = bind_permitted(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &(20000..=20010),
+            &g,
+            0,
+            None,
+        )
+        .await
+        .expect("auto-assign within an unrestricted range must succeed");
         let port = listener.local_addr().unwrap().port();
         assert!((20000..=20010).contains(&port));
     }

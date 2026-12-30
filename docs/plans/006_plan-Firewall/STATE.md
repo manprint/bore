@@ -5,9 +5,9 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | Fase | Stato | Commit | Note |
 |---|---|---|---|
 | Piano | fatto | — | overview, phases |
-| F1 | da fare | | |
-| F2 | da fare | | |
-| F3 | da fare | | |
+| F1 | fatto | "server-side rules" | motore in `src/firewall/`, 90 test unitari |
+| F2 | fatto | "server-side rules" | `tests/firewall_test.rs` (18), `tests/firewall_ssh_test.rs` (5) |
+| F3 | in corso | | 3.1 e 3.2 scritti (`events.rs`, `view.rs`); mancano i test della 3.2 e il pannello |
 | F4 | da fare | | |
 | F5 | da fare | | |
 | F6 | da fare | | |
@@ -28,3 +28,14 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
   scaricamento l'ora.
 - DB-IP Lite: mensile, `dbip-country-lite-AAAA-MM.mmdb.gz`, CC BY 4.0.
 - I test possono usare `127.0.0.0/8` come sorgenti diverse senza privilegi.
+
+## Scelte fatte durante il lavoro
+
+- `guard::during` è una struct, non una `async fn`: una `async fn` teneva più copie
+  dello stato del tunnel (55 KB invece di 18 per connessione, overflow dello stack
+  nei test in debug). Chi la usa passa la chiamata direttamente come argomento,
+  senza una variabile in mezzo.
+- Fast link: chi scarica e non è più ammesso viene chiuso al primo byte successivo
+  (il suo stream è in mano all'attività di chi carica).
+- Le visite `http://` che bore rimanda a `https://` non passano dal firewall: il
+  rimando non dice nulla del sito, e la richiesta vera arriva subito dopo.

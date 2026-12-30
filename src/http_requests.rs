@@ -12,11 +12,12 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::firewall::Visit;
 use crate::http_framing::{
     framing, request_line, Framer, Framing, RequestLine, State, MAX_HEAD, MAX_WAITING,
 };
@@ -187,6 +188,8 @@ pub(crate) struct RequestRules {
     strip: bool,
     /// The address to append to a trusted proxy's `X-Forwarded-For`.
     chain: Option<String>,
+    /// The firewall's say on each request.
+    visit: Option<Arc<Visit>>,
 }
 
 const FORWARDED_FOR: &str = "X-Forwarded-For";
@@ -238,7 +241,13 @@ impl RequestRules {
             inject,
             strip: !forwarding.trusted,
             chain,
+            visit: None,
         }
+    }
+
+    pub(crate) fn guarded_by(mut self, visit: Option<Arc<Visit>>) -> Self {
+        self.visit = visit;
+        self
     }
 
     /// The status line this complete head is refused with, if it is.
@@ -356,7 +365,7 @@ fn about_the_visitor(name: &[u8]) -> bool {
 
 /// The header lines of `head`: name as written, and value unless the line has
 /// no colon.
-fn header_lines(head: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+pub(crate) fn header_lines(head: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
     head.split(|&b| b == b'\n')
         .skip(1)
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -490,6 +499,11 @@ impl<'a> RequestGate<'a> {
             Ok(checked) => checked,
             Err(status) => return Verdict::Refuse(status),
         };
+        if let Some(visit) = &self.rules.visit {
+            if let Err(status) = visit.request(&head) {
+                return Verdict::Refuse(status);
+            }
+        }
         self.switching = checked.switches;
         self.framer.state = match checked.framing {
             Framing::Length(n) if n > 0 => State::Body(n),

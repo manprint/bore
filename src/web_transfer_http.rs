@@ -501,6 +501,16 @@ fn reject_upgrade(value: Option<&str>) -> ErrorResponse {
         .expect("400 response builds")
 }
 
+/// Whether [`try_serve`] would answer this request itself.
+pub(crate) fn is_web_request(head: &[u8], registry: &WebTransferRegistry) -> bool {
+    let (Some((method, target)), Some(host)) = (parse_request_line(head), extract_host(head))
+    else {
+        return false;
+    };
+    host_matches_authority(&host, &registry.config().base_url)
+        && !matches!(classify(&method, &target), WebDecision::NotWeb)
+}
+
 /// Serves one already-read request head when the registry is enabled.
 /// Returns [`TryServeOutcome::Handled`] for every web-authority `/transfer/`
 /// path (including generic rejections) and [`TryServeOutcome::Fallthrough`]

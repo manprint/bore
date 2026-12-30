@@ -113,6 +113,16 @@ services:
       # all of BORE_MAX_CONNS. Unset or 0 = no cap.
       # - BORE_MAX_CONNS_PER_TUNNEL=256
       # - BORE_MAX_CONNS_PER_IP=200
+
+      # Firewall: who may reach what (docs/firewall/MANUALE.md). One YAML file
+      # for each vhost, port, dashboard, ... in ./firewall, mounted below as
+      # `- ./firewall:/firewall:ro`. Without BORE_FIREWALL_DIR nothing is
+      # restricted. The log keeps the dashboard events across restarts and needs
+      # a writable volume: `- ./firewall-log:/firewall-log`. BORE_FIREWALL_DATA
+      # (country database, address lists) is already set by the image.
+      # - BORE_FIREWALL_DIR=/firewall
+      # - BORE_FIREWALL_LOG=/firewall-log
+      # - BORE_FIREWALL_DATA=/usr/share/bore
       # Caps the TCP relay carrier pools (public / secret / vhost). Does NOT cap
       # the vhost `--udp` QUIC direct pool (provider-driven, 32/subdomain limit).
       - BORE_MAX_CARRIERS=128

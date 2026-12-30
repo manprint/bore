@@ -72,6 +72,7 @@ pub struct Bench {
 
 /// What a test may want different, before the server starts.
 pub struct Setup {
+    pub firewall: bool,
     pub vhost: Option<VhostConfig>,
     pub range: RangeInclusive<u16>,
     pub log: Option<PathBuf>,
@@ -110,6 +111,7 @@ impl Bench {
             bench.write(name, text)?;
         }
         let mut setup = Setup {
+            firewall: true,
             vhost: Some(VhostConfig {
                 base_domain: DOMAIN.to_string(),
                 mode: VhostModeCfg::Auto,
@@ -139,12 +141,14 @@ impl Bench {
             server.set_vhost(config)?;
         }
         (setup.server)(&mut server);
-        let firewall = Firewall::start(FirewallConfig {
-            dir: bench.rules(),
-            data: None,
-            log: setup.log,
-        });
-        server.set_firewall(firewall.await?);
+        if setup.firewall {
+            let firewall = Firewall::start(FirewallConfig {
+                dir: bench.rules(),
+                data: None,
+                log: setup.log,
+            });
+            server.set_firewall(firewall.await?);
+        }
         tokio::spawn(server.listen());
         web::wait_port(bench.control, true).await;
         if has_vhosts {

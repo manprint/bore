@@ -105,16 +105,18 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         };
 
+        let shields = crate::admin_api::Shields(srv);
+        let firewall_page = path_only.strip_prefix("/admin/api/v1/firewall");
         let body = match path_only {
             "/admin/api/v1/summary" => serde_json::to_vec(&crate::admin_api::summary(srv))?,
-            "/admin/api/v1/tunnels" => serde_json::to_vec(&crate::admin_api::tunnels(srv))?,
-            "/admin/api/v1/secret" => serde_json::to_vec(&crate::admin_api::secret(srv))?,
-            "/admin/api/v1/ssh-jump" => serde_json::to_vec(&crate::admin_api::ssh_jump(srv))?,
-            "/admin/api/v1/vhost" => serde_json::to_vec(&crate::admin_api::vhost(srv))?,
+            "/admin/api/v1/tunnels" => serde_json::to_vec(&shields.tunnels())?,
+            "/admin/api/v1/secret" => serde_json::to_vec(&shields.secret())?,
+            "/admin/api/v1/ssh-jump" => serde_json::to_vec(&shields.ssh_jump())?,
+            "/admin/api/v1/vhost" => serde_json::to_vec(&shields.vhost())?,
             "/admin/api/v1/vpn" => {
                 #[cfg(feature = "vpn")]
                 {
-                    serde_json::to_vec(&crate::admin_api::vpn(srv))?
+                    serde_json::to_vec(&serde_json::json!({ "links": shields.vpn() }))?
                 }
                 #[cfg(not(feature = "vpn"))]
                 {
@@ -124,27 +126,26 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             "/admin/api/v1/certs" => serde_json::to_vec(&crate::admin_api::certs(srv))?,
             "/admin/api/v1/config" => serde_json::to_vec(&crate::admin_api::config(srv))?,
             "/admin/api/v1/metrics" => serde_json::to_vec(&crate::admin_api::metrics(srv))?,
-            _ if path_only.starts_with("/admin/api/v1/firewall") => {
+            _ if firewall_page.is_some() => {
                 let query = path.split_once('?').map_or("", |(_, query)| query);
-                let page = path_only.trim_start_matches("/admin/api/v1/firewall");
-                match crate::admin_api::firewall(srv, page, query) {
-                    Ok(Some(value)) => serde_json::to_vec(&value)?,
-                    outcome => {
-                        let (code, body) = match outcome {
-                            Err(why) => (400, why),
-                            _ => (404, "not found".to_string()),
-                        };
-                        return respond_with_csp(
-                            &mut stream,
-                            code,
-                            "text/plain",
-                            body.as_bytes(),
-                            control_hsts,
-                            csp,
-                        )
-                        .await;
-                    }
+                let page = firewall_page.unwrap_or_default();
+                let (code, answer) = match crate::admin_api::firewall(srv, page, query) {
+                    Ok(Some(view)) => (200, serde_json::to_vec(&view)?),
+                    Ok(None) => (404, b"not found".to_vec()),
+                    Err(why) => (400, why.into_bytes()),
+                };
+                if code != 200 {
+                    return respond_with_csp(
+                        &mut stream,
+                        code,
+                        "text/plain",
+                        &answer,
+                        control_hsts,
+                        csp,
+                    )
+                    .await;
                 }
+                answer
             }
             _ => {
                 return respond_with_csp(

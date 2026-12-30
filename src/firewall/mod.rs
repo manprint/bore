@@ -35,7 +35,7 @@ pub(crate) use config::Kind;
 pub(crate) use events::Target;
 pub(crate) use guard::during;
 pub(crate) use http::{admit, Visit};
-pub(crate) use view::{Active, Filter, Question};
+pub(crate) use view::{Active, Filter, Question, Shielded};
 
 use config::Mode;
 use events::{Attempt, Events, Log, Outcome};
@@ -96,7 +96,7 @@ impl Firewall {
         Ok(firewall)
     }
 
-    fn rules(&self) -> Arc<Ruleset> {
+    pub(crate) fn rules(&self) -> Arc<Ruleset> {
         self.rules.borrow().clone()
     }
 

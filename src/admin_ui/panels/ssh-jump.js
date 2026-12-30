@@ -3,7 +3,7 @@
  * intentionally absent from the API backing this panel.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell, versionCell } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell, shieldBadges, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -28,7 +28,8 @@ export default {
             'Hostname': escapeHtml(entry.hostname ?? 'N/A'),
             'Port': escapeHtml(String(entry.ssh_port ?? 'N/A')),
             'Provider': badgeCell([
-                { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'secondary' }
+                { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'secondary' },
+                ...shieldBadges(entry)
             ]),
             'Peer': escapeHtml(entry.peer ?? 'N/A'),
             'Client Version': versionCell(entry),

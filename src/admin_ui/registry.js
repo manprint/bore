@@ -9,6 +9,7 @@
  *   route: string (hash route, e.g., 'tunnels'),
  *   endpoint: string (API endpoint, or null if no data fetch),
  *   refreshMs: number (polling interval, 0 = no polling),
+ *   keepsView: boolean (optional: a refresh does not clear the page first),
  *   render(el, data, ctx): void (async render function)
  * }
  */
@@ -19,6 +20,7 @@ import secret from './panels/secret.js';
 import sshJump from './panels/ssh-jump.js';
 import vhost from './panels/vhost.js';
 import vpn from './panels/vpn.js';
+import firewall from './panels/firewall.js';
 import certs from './panels/certs.js';
 import config from './panels/config.js';
 import metrics from './panels/metrics.js';
@@ -30,6 +32,7 @@ export default [
     sshJump,
     vhost,
     vpn,
+    firewall,
     certs,
     config,
     metrics,

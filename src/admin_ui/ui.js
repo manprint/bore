@@ -99,7 +99,24 @@ export function flagBadges(e) {
     if (e.nat_udp_preferred_port > 0) b.push({ label: `NAT:${e.nat_udp_preferred_port}`, kind: 'default' });
     if (e.max_conns && e.max_conns > 0) b.push({ label: `max-conns:${e.max_conns}`, kind: 'default' });
     if (e.stun_server) b.push({ label: `stun:${escapeHtml(e.stun_server)}`, kind: 'default' });
+    b.push(...shieldBadges(e));
     return b;
+}
+
+const SHIELDS = {
+    active: { label: '🛡 Firewall', kind: 'success' },
+    monitoring: { label: '🛡 monitor', kind: 'warning' },
+    outdated: { label: '🛡 old rules', kind: 'warning' },
+    closed: { label: '🛡 closed', kind: 'danger' },
+    ignored: { label: '🛡 not applied', kind: 'danger' },
+};
+
+/**
+ * The badge of an entry that a firewall file protects; none for the others. The
+ * file itself is in the detail modal (`firewall`).
+ */
+export function shieldBadges(e) {
+    return e.firewall ? [SHIELDS[e.firewall_state] ?? SHIELDS.active] : [];
 }
 
 /** `SSH-2.0-` — the protocol prefix of an SSH identification string (RFC 4253 §4.2). */

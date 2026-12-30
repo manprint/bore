@@ -659,6 +659,69 @@ async fn the_web_transfer_can_be_kept_for_a_few() -> Result<()> {
     Ok(())
 }
 
+/// What the firewall knows is for who has the token, like the rest.
+#[tokio::test]
+async fn the_dashboard_tells_about_the_firewall() -> Result<()> {
+    let files = [
+        ("vhosts/shop.yml", "allow: [country:IT]"),
+        ("ports/_default.yml", "mode: monitor\ndeny: [any]"),
+    ];
+    let bench = Bench::start(&files).await?;
+    bench.vhost("shop").await?;
+    let service = echo_service().await?;
+    tokio::spawn(bench.client(service, 0).await?.listen());
+    tokio::spawn(secret_provider(&bench, "db", service).await?.listen());
+    assert_eq!(bench.status(FRANCE, Door::Http, "shop", "/a").await?, 403);
+
+    let row = |rows: serde_json::Value| rows[0].clone();
+    let shop = row(bench.api("vhost").await?);
+    assert_eq!(shop["firewall"], "vhosts/shop.yml");
+    assert_eq!(shop["firewall_state"], "active");
+    let port = row(bench.api("tunnels").await?);
+    assert_eq!(port["firewall"], "ports/_default.yml");
+    assert_eq!(port["firewall_state"], "monitoring");
+    let secret = row(bench.api("secret").await?);
+    assert_eq!(secret["secret_id"], "db");
+    assert!(secret.get("firewall").is_none(), "{secret}");
+
+    for file in bench.api("firewall").await?["files"].as_array().unwrap() {
+        assert_eq!(file["in_use"], true, "{file}");
+    }
+    let summary = bench.api("firewall/summary?hours=1").await?;
+    assert_eq!(summary["totals"]["blocked"], 1);
+    assert_eq!(summary["ips"][0]["what"], FRANCE);
+    let check = format!("firewall/check?kind=vhost&name=shop&ip={FRANCE}&path=/");
+    assert_eq!(bench.api(&check).await?["verdict"], "refused");
+
+    for (path, status) in [
+        ("firewall/check?kind=vhost", 400),
+        ("firewall/events?hours=x", 400),
+        ("firewall/rules", 404),
+        ("firewalls", 404),
+    ] {
+        assert_eq!(bench.api_from(HOME, path).await?.status, status, "{path}");
+    }
+    for path in ["firewall", "firewall/events", "firewall/summary"] {
+        let mut stream = connect(HOME, bench.control).await?;
+        let request = get("dashboard", &format!("/admin/api/v1/{path}"));
+        assert_eq!(ask(&mut stream, &request).await?.status, 401, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_without_a_firewall_says_so() -> Result<()> {
+    let bench = Bench::start_with(&[], |setup| setup.firewall = false).await?;
+    bench.vhost("shop").await?;
+    for path in ["firewall", "firewall/events", "firewall/summary"] {
+        let view = bench.api(path).await?;
+        assert_eq!(view, serde_json::json!({ "enabled": false }), "{path}");
+    }
+    let rows = bench.api("vhost").await?;
+    assert!(rows[0].get("firewall").is_none(), "{rows}");
+    Ok(())
+}
+
 // ─── The files ───────────────────────────────────────────────────────────────
 
 #[tokio::test]

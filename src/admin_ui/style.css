@@ -709,3 +709,122 @@ tr:hover {
     padding: 0.25rem 0;
     word-break: break-word;
 }
+
+/* Firewall panel styles */
+.fw-tabs {
+    display: flex;
+    gap: 0.25rem;
+    margin-bottom: 1rem;
+    border-bottom: 2px solid #bdc3c7;
+}
+
+.fw-tab {
+    padding: 0.6rem 1.25rem;
+    border: none;
+    border-bottom: 3px solid transparent;
+    margin-bottom: -2px;
+    background: none;
+    color: #34495e;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+.fw-tab:hover {
+    background-color: #ecf0f1;
+}
+
+.fw-tab.active {
+    border-bottom-color: #3498db;
+    font-weight: 600;
+}
+
+.fw-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+}
+
+.fw-toolbar select,
+.fw-toolbar input {
+    padding: 0.5rem 0.75rem;
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    background-color: #fff;
+    font-size: 0.9rem;
+}
+
+.fw-toolbar input {
+    flex: 1;
+    min-width: 11rem;
+    max-width: 22rem;
+}
+
+.fw-button {
+    padding: 0.5rem 1.25rem;
+    border: none;
+    border-radius: 4px;
+    background-color: #3498db;
+    color: #fff;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+.fw-button:hover {
+    background-color: #2980b9;
+}
+
+.fw-problem {
+    border-left: 4px solid #e74c3c;
+    line-height: 1.6;
+}
+
+.fw-hint {
+    margin-bottom: 0.75rem;
+    font-size: 0.9rem;
+    color: #7f8c8d;
+}
+
+/* A file whose component is not there now. */
+.fw-idle {
+    color: #95a5a6;
+}
+
+/* Rules and paths can be long and have no spaces. */
+.fw-gist,
+.fw-lines {
+    overflow-wrap: anywhere;
+}
+
+.fw-lines > div {
+    margin-bottom: 0.25rem;
+}
+
+/* A bar for each hour, oldest first. */
+.fw-chart {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 9rem;
+}
+
+.fw-bar {
+    flex: 1;
+    background-color: #e67e22;
+    border-radius: 2px 2px 0 0;
+}
+
+.fw-tops {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 1rem;
+}
+
+.fw-top-title {
+    margin-top: 0;
+}
+
+.fw-answer {
+    min-height: 1.75rem;
+    line-height: 1.75;
+}

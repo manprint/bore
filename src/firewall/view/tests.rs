@@ -1,0 +1,413 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use super::super::events::{Attempt, Events};
+use super::super::store::Store;
+use super::super::{test_db, FirewallConfig};
+use super::*;
+
+const PLACES: [(&str, u8, &str, &str); 2] =
+    [("20.44.0.0", 16, "IT", "EU"), ("6.6.0.0", 16, "US", "NA")];
+
+/// A firewall that nobody keeps up to date.
+fn firewall(dir: &Path, files: &[(&str, &str)]) -> Firewall {
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::write(dir.join("country.mmdb"), test_db::country_db(&PLACES)).unwrap();
+    let (_, rules, _) = Store::open(dir, None).unwrap();
+    Firewall {
+        config: FirewallConfig {
+            dir: dir.to_path_buf(),
+            data: None,
+            log: None,
+        },
+        rules: watch::Sender::new(Arc::new(rules)),
+        events: Events::default(),
+    }
+}
+
+fn record(firewall: &Firewall, ip: &str, target: Target, request: &str, outcome: Outcome) {
+    let source = firewall.rules().source(ip.parse().unwrap());
+    firewall.events.record(Attempt {
+        ip: Some(source.ip),
+        country: source.place.country,
+        target,
+        request: request.into(),
+        rule: "not in allow".into(),
+        outcome,
+    });
+}
+
+fn vhost(name: &str) -> Target {
+    Target::new(Kind::Vhost, name)
+}
+
+fn json(value: impl Serialize) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+const FILES: [(&str, &str); 6] = [
+    (
+        "lists.yml",
+        "office: [20.44.72.9, list:rest]\nrest: [10.0.0.0/8]",
+    ),
+    (
+        "vhosts/avic.yml",
+        "\
+status: 404
+allow: [country:IT, list:office]
+deny: ['20.44.1.0/24']
+paths:
+  - { path: /Admin/, allow: [list:office], status: 403 }
+  - { path: /login, rate-limit: { requests: 10, per: 60s } }
+  - { path: /upload, waf: { core: count } }
+waf: { core: { action: block, rules: { NoUserAgent_HEADER: count } } }
+rate-limit: { requests: 600, per: 1m, except: [private] }
+ban: { after: 5, within: 1m, for: 1h, except: [list:office] }
+",
+    ),
+    ("vhosts/_default.yml", "mode: monitor\nallow: [country:IT]"),
+    ("ports/3500.yml", "alow: [any]"),
+    ("secret/db.yml", "deny: [any]"),
+    ("notes.txt", "hello"),
+];
+
+/// The dashboard shows the rules in the words of the files.
+#[test]
+fn rules_are_shown_as_they_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &FILES);
+    for _ in 0..3 {
+        record(
+            &firewall,
+            "6.6.6.6",
+            vhost("avic"),
+            "GET /",
+            Outcome::Blocked,
+        );
+    }
+    record(
+        &firewall,
+        "6.6.6.6",
+        vhost("other"),
+        "GET /",
+        Outcome::WouldBlock,
+    );
+    let mut active = Active::new();
+    active.insert(Kind::Vhost, vec!["avic".into()]);
+    let view = json(firewall.rules_view(&active));
+    assert_eq!(view["enabled"], true);
+    assert_eq!(view["dir"], dir.path().display().to_string());
+    assert_eq!(view["problem"], Value::Null);
+    let files = view["files"].as_array().unwrap();
+    let file = |name: &str| files.iter().find(|file| file["file"] == name).unwrap();
+
+    let avic = file("vhosts/avic.yml");
+    assert_eq!(avic["kind"], "vhost");
+    assert_eq!(avic["name"], "avic");
+    assert_eq!(avic["state"], "active");
+    assert_eq!(avic["in_use"], true);
+    assert_eq!(avic["last_24h"]["blocked"], 3);
+    assert!(avic["loaded"].as_u64().unwrap() + 60 > now());
+    assert_eq!(
+        avic["rules"],
+        json!({
+            "mode": "enforce",
+            "status": 404,
+            "allow": ["country:IT", "list:office"],
+            "deny": ["20.44.1.0/24"],
+            "paths": [
+                { "path": "/Admin/", "allow": ["list:office"], "status": 403 },
+                { "path": "/login", "rate_limit": "10 per 1m" },
+                { "path": "/upload", "waf": { "core": { "action": "count" } } },
+            ],
+            "waf": {
+                "core": { "action": "block", "rules": { "NoUserAgent_HEADER": "count" } },
+            },
+            "rate_limit": "600 per 1m, except private",
+            "ban": "for 1h after 5 in 1m, except list:office",
+        })
+    );
+
+    // A default is about the others: here there are none now.
+    let rest = file("vhosts/_default.yml");
+    assert_eq!(rest["name"], Value::Null);
+    assert_eq!(rest["state"], "monitoring");
+    assert_eq!(rest["in_use"], false);
+    assert_eq!(rest["last_24h"]["would_block"], 1);
+    assert_eq!(rest["last_24h"]["blocked"], 0, "those are of avic");
+
+    let port = file("ports/3500.yml");
+    assert_eq!(port["state"], "closed");
+    assert!(port["error"].as_str().unwrap().contains("allow"));
+    assert_eq!(port["rules"], Value::Null);
+
+    assert_eq!(file("lists.yml")["kind"], Value::Null);
+    assert_eq!(
+        view["lists"],
+        json!([
+            { "name": "office", "entries": ["20.44.72.9", "list:rest"] },
+            { "name": "rest", "entries": ["10.0.0.0/8"] },
+        ])
+    );
+    assert_eq!(view["unused"][0]["file"], "notes.txt");
+    assert_eq!(view["data"][0]["what"], "countries");
+    assert_eq!(view["data"][0]["kind"], "Test-Country");
+    assert_eq!(view["data"][0]["made"], 1_796_000_000);
+}
+
+#[test]
+fn each_row_of_the_other_sections_names_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &FILES);
+    let rules = firewall.rules();
+    let shielded = |kind, name: &str| {
+        json(Shielded {
+            row: json!({ "row": name }),
+            shield: rules.shield(kind, name),
+        })
+    };
+    assert_eq!(
+        shielded(Kind::Vhost, "avic"),
+        json!({ "row": "avic", "firewall": "vhosts/avic.yml", "firewall_state": "active" })
+    );
+    assert_eq!(
+        shielded(Kind::Vhost, "rd"),
+        json!({ "row": "rd", "firewall": "vhosts/_default.yml", "firewall_state": "monitoring" })
+    );
+    assert_eq!(
+        shielded(Kind::Port, "3500"),
+        json!({ "row": "3500", "firewall": "ports/3500.yml", "firewall_state": "closed" })
+    );
+    assert_eq!(shielded(Kind::Port, "3501"), json!({ "row": "3501" }));
+    assert_eq!(shielded(Kind::Secret, "DB"), json!({ "row": "DB" }));
+}
+
+#[test]
+fn events_are_filtered_by_what_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &[]);
+    let port = Target::new(Kind::Port, "3500");
+    for _ in 0..4 {
+        record(
+            &firewall,
+            "6.6.6.6",
+            vhost("avic"),
+            "GET /admin",
+            Outcome::Blocked,
+        );
+    }
+    record(
+        &firewall,
+        "20.44.72.9",
+        vhost("rd"),
+        "GET /x",
+        Outcome::WouldBlock,
+    );
+    record(&firewall, "10.1.2.3", port, "", Outcome::Closed);
+    let found = |query: &str| {
+        let view = firewall.events_view(&Filter::parse(query).unwrap());
+        let mut names: Vec<_> = view
+            .rows
+            .iter()
+            .map(|row| row.attempt.target.name.to_string())
+            .collect();
+        names.sort();
+        (names.join(" "), view.attempts)
+    };
+    for (query, names, attempts) in [
+        ("", "3500 avic rd", 6),
+        ("outcome=blocked", "avic", 4),
+        ("outcome=would-block&hours=1", "rd", 1),
+        ("kind=vhost", "avic rd", 5),
+        ("kind=vhost&name=rd", "rd", 1),
+        ("kind=port&name=rd", "", 0),
+        ("text=6.6.6", "avic", 4),
+        ("text=ADMIN", "avic", 4),
+        ("text=it", "rd", 1),
+        ("text=not+in", "3500 avic rd", 6),
+        ("text=3500", "3500", 1),
+        // A field left empty in the dashboard.
+        ("outcome=&kind=&text=", "3500 avic rd", 6),
+    ] {
+        assert_eq!(found(query), (names.into(), attempts), "{query}");
+    }
+    let few = firewall.events_view(&Filter::parse("limit=1").unwrap());
+    assert_eq!((few.rows.len(), few.found, few.attempts), (1, 3, 6));
+
+    for (query, why) in [
+        ("hours=many", "'many' is not a value of 'hours'"),
+        ("outcome=gone", "'gone' is not a value of 'outcome'"),
+        ("kind=site", "'site' is not a value of 'kind'"),
+        ("color=red", "there is no 'color' to filter by"),
+    ] {
+        assert_eq!(Filter::parse(query).unwrap_err(), why);
+    }
+}
+
+/// Neither an overflow nor more than what is remembered.
+#[test]
+fn a_period_is_kept_within_what_is_remembered() {
+    let since = |query: &str| now() - Filter::parse(query).unwrap().since();
+    for (query, seconds) in [
+        ("", 24 * HOUR),
+        ("hours=0", HOUR),
+        ("hours=2", 2 * HOUR),
+        ("hours=18446744073709551615", REMEMBERED),
+    ] {
+        assert!(since(query).abs_diff(seconds) <= 1, "{query}");
+    }
+}
+
+#[test]
+fn the_summary_puts_the_most_frequent_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &[]);
+    for n in 0..12 {
+        for _ in 0..=n {
+            let ip = format!("6.6.0.{n}");
+            record(
+                &firewall,
+                &ip,
+                vhost("avic"),
+                &format!("GET /{n}"),
+                Outcome::Blocked,
+            );
+        }
+    }
+    record(&firewall, "10.0.0.1", vhost("rd"), "", Outcome::WouldBlock);
+    let view = json(firewall.summary_view(&Filter::default()));
+    assert_eq!(view["totals"]["blocked"], 78);
+    assert_eq!(view["totals"]["would_block"], 1);
+    let ips = view["ips"].as_array().unwrap();
+    assert_eq!(ips.len(), MAX_TOP);
+    assert_eq!(
+        ips[0],
+        json!({ "what": "6.6.0.11", "country": "US", "count": 12 })
+    );
+    assert_eq!(
+        view["countries"],
+        json!([{ "what": "US", "count": 78 }, { "what": null, "count": 1 }])
+    );
+    assert_eq!(
+        view["targets"][0]["what"],
+        json!({ "kind": "vhost", "name": "avic" })
+    );
+    assert_eq!(view["requests"][0]["what"], "GET /11");
+    assert_eq!(
+        view["rules"],
+        json!([{ "what": "not in allow", "count": 79 }])
+    );
+    let hours = view["hours"].as_array().unwrap();
+    let blocked: u64 = hours
+        .iter()
+        .map(|hour| hour["blocked"].as_u64().unwrap())
+        .sum();
+    assert_eq!(blocked, 78);
+}
+
+/// The test in the dashboard says what the server does.
+#[test]
+fn a_question_is_answered_with_the_rules_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let firewall = firewall(dir.path(), &FILES);
+    let ask = |query: &str| json(firewall.answer(&Question::parse(query).unwrap()));
+    assert_eq!(
+        ask("kind=vhost&name=AVIC&ip=20.44.72.8&path=/admin/x"),
+        json!({
+            "verdict": "refused",
+            "file": "vhosts/avic.yml",
+            "state": "active",
+            "country": "IT",
+            "continent": "EU",
+            "rule": "/admin not in allow",
+            "status": 403,
+        })
+    );
+    for (query, verdict, file, status) in [
+        (
+            "kind=vhost&name=avic&ip=20.44.72.8",
+            "allowed",
+            "vhosts/avic.yml",
+            Value::Null,
+        ),
+        (
+            "kind=vhost&name=avic&ip=6.6.6.6",
+            "refused",
+            "vhosts/avic.yml",
+            404.into(),
+        ),
+        (
+            "kind=vhost&name=avic&ip=20.44.1.1",
+            "refused",
+            "vhosts/avic.yml",
+            404.into(),
+        ),
+        (
+            "kind=vhost&name=avic&ip=10.1.1.1&path=/admin",
+            "allowed",
+            "vhosts/avic.yml",
+            Value::Null,
+        ),
+        (
+            "kind=vhost&name=rd&ip=6.6.6.6",
+            "would-be-refused",
+            "vhosts/_default.yml",
+            403.into(),
+        ),
+        (
+            "kind=port&name=3500&ip=20.44.72.9",
+            "refused",
+            "ports/3500.yml",
+            Value::Null,
+        ),
+        (
+            "kind=secret&name=db&ip=20.44.72.9",
+            "refused",
+            "secret/db.yml",
+            Value::Null,
+        ),
+    ] {
+        let answer = ask(query);
+        assert_eq!(answer["verdict"], verdict, "{query}");
+        assert_eq!(answer["file"], file, "{query}");
+        assert_eq!(answer["status"], status, "{query}");
+    }
+    let free = ask("kind=port&name=22&ip=6.6.6.6");
+    assert_eq!(
+        (&free["verdict"], &free["file"]),
+        (&json!("allowed"), &Value::Null)
+    );
+    assert_eq!(ask("kind=control&ip=6.6.6.6")["verdict"], "allowed");
+
+    for (query, why) in [
+        (
+            "name=avic&ip=1.1.1.1",
+            "say which component: kind=vhost, port, ...",
+        ),
+        ("kind=site&ip=1.1.1.1", "there is no component 'site'"),
+        (
+            "kind=vhost&ip=1.1.1.1",
+            "say which one: its name is missing",
+        ),
+        (
+            "kind=admin&name=x&ip=1.1.1.1",
+            "there is only one of these: it has no name",
+        ),
+        ("kind=admin", "say who: ip=1.2.3.4"),
+        ("kind=admin&ip=here", "'here' is not an address"),
+        ("kind=admin&ip=1.1.1.1&path=x", "a path starts with '/'"),
+        (
+            "kind=admin&ip=1.1.1.1&color=x",
+            "'color' is not part of a question",
+        ),
+    ] {
+        assert_eq!(Question::parse(query).unwrap_err(), why, "{query}");
+    }
+}

@@ -99,6 +99,62 @@ pub(crate) fn firewall(
     view.map(Some).map_err(|err| err.to_string())
 }
 
+/// The sections with the live tunnels, where each row names the firewall file
+/// that protects it. Without a firewall the rows are as they were.
+pub(crate) struct Shields<'a>(pub(crate) &'a Server);
+
+impl Shields<'_> {
+    fn add<T: serde::Serialize>(
+        &self,
+        rows: Vec<T>,
+        kind: crate::firewall::Kind,
+        name: impl Fn(&T) -> Option<String>,
+    ) -> Vec<crate::firewall::Shielded<T>> {
+        let rules = self.0.firewall().map(|firewall| firewall.rules());
+        let shield = |row: &T| rules.as_ref()?.shield(kind, &name(row)?);
+        rows.into_iter()
+            .map(|row| crate::firewall::Shielded {
+                shield: shield(&row),
+                row,
+            })
+            .collect()
+    }
+
+    pub(crate) fn tunnels(&self) -> impl serde::Serialize {
+        self.add(tunnels(self.0), crate::firewall::Kind::Port, |row| {
+            row.public_port.map(|port| port.to_string())
+        })
+    }
+
+    pub(crate) fn secret(&self) -> impl serde::Serialize {
+        self.add(secret(self.0), crate::firewall::Kind::Secret, |row| {
+            row.secret_id.clone()
+        })
+    }
+
+    pub(crate) fn vhost(&self) -> impl serde::Serialize {
+        self.add(vhost(self.0), crate::firewall::Kind::Vhost, |row| {
+            Some(row.subdomain.clone())
+        })
+    }
+
+    pub(crate) fn ssh_jump(&self) -> impl serde::Serialize {
+        let domain = self.0.config_view().ssh_jump_base_domain.clone();
+        let domain = domain.map_or_else(String::new, |domain| format!(".{domain}"));
+        self.add(ssh_jump(self.0), crate::firewall::Kind::Jump, |row| {
+            let alias = row.hostname.strip_suffix(&domain);
+            Some(alias.unwrap_or(&row.hostname).to_string())
+        })
+    }
+
+    #[cfg(feature = "vpn")]
+    pub(crate) fn vpn(&self) -> impl serde::Serialize {
+        self.add(vpn(self.0).links, crate::firewall::Kind::Vpn, |row| {
+            Some(row.link_id.clone())
+        })
+    }
+}
+
 /// What there is now that a firewall file can be about.
 fn active(server: &Server) -> crate::firewall::Active {
     use crate::firewall::Kind;

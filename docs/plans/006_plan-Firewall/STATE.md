@@ -7,7 +7,7 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | Piano | fatto | — | overview, phases |
 | F1 | fatto | "server-side rules" | motore in `src/firewall/`, 90 test unitari |
 | F2 | fatto | "server-side rules" | `tests/firewall_test.rs` (18), `tests/firewall_ssh_test.rs` (5) |
-| F3 | in corso | | 3.1 e 3.2 scritti (`events.rs`, `view.rs`); mancano i test della 3.2 e il pannello |
+| F3 | fatto | "dashboard section" | API `firewall`, `/events`, `/summary`, `/check`; pannello `panels/firewall.js`; scudo nelle altre tabelle |
 | F4 | da fare | | |
 | F5 | da fare | | |
 | F6 | da fare | | |

@@ -7,6 +7,9 @@
 let _refresh = null;
 
 export function setupRouter(registry) {
+    // The panel on the page now.
+    let shown = null;
+
     function getRoute() {
         const hash = window.location.hash.slice(1); // Remove #
         if (hash.startsWith('/')) {
@@ -23,7 +26,9 @@ export function setupRouter(registry) {
     async function renderPanel(route) {
         const panel = findPanel(route);
         const view = document.getElementById('view');
-        view.innerHTML = ''; // Clear
+        // A panel that keeps its view updates it in place on a refresh.
+        if (!(panel.keepsView && shown === panel)) view.innerHTML = '';
+        shown = panel;
 
         // Update sidebar active state
         document.querySelectorAll('#menu a').forEach(a => {
@@ -44,6 +49,7 @@ export function setupRouter(registry) {
                 await panel.render(view, null, ctx);
             }
         } catch (err) {
+            shown = null;
             view.innerHTML = `<p style="color:red">Error loading panel: ${err.message}</p>`;
         }
     }

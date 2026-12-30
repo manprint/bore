@@ -274,6 +274,33 @@ impl Firewall {
     }
 }
 
+/// A row of another section of the dashboard, with what protects it.
+#[derive(Serialize)]
+pub(crate) struct Shielded<T> {
+    #[serde(flatten)]
+    pub(crate) row: T,
+    #[serde(flatten)]
+    pub(crate) shield: Option<Shield>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Shield {
+    /// The file.
+    firewall: String,
+    firewall_state: State,
+}
+
+impl Ruleset {
+    /// What protects this one, if something does.
+    pub(crate) fn shield(&self, kind: Kind, name: &str) -> Option<Shield> {
+        let file = self.file_of(&Target::new(kind, name))?;
+        Some(Shield {
+            firewall: file.name.clone(),
+            firewall_state: file.state,
+        })
+    }
+}
+
 // ─── The events ──────────────────────────────────────────────────────────────
 
 /// What to show of the events, from a query string.
@@ -350,6 +377,7 @@ struct HourView {
 #[derive(Serialize)]
 struct Top<T> {
     what: T,
+    /// Of an address.
     #[serde(skip_serializing_if = "Option::is_none")]
     country: Option<Code>,
     count: u64,
@@ -359,22 +387,20 @@ fn top<T: Clone + Eq + std::hash::Hash>(
     rows: &[Row],
     what: impl Fn(&Row) -> Option<T>,
 ) -> Vec<Top<T>> {
-    let mut counts: HashMap<T, (u64, Option<Code>)> = HashMap::new();
+    let mut counts: HashMap<T, u64> = HashMap::new();
     for row in rows {
         if let Some(what) = what(row) {
-            let entry = counts.entry(what).or_default();
-            entry.0 += row.count;
-            entry.1 = entry.1.or(row.attempt.country);
+            *counts.entry(what).or_default() += row.count;
         }
     }
     let mut counts: Vec<_> = counts.into_iter().collect();
-    counts.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     counts.truncate(MAX_TOP);
     counts
         .into_iter()
-        .map(|(what, (count, country))| Top {
+        .map(|(what, count)| Top {
             what,
-            country,
+            country: None,
             count,
         })
         .collect()
@@ -414,6 +440,11 @@ impl Firewall {
         let rows = self.events.rows(since, |_| true);
         let hours = self.events.by_hour(since);
         let countries = self.events.by_country(since);
+        let mut ips = top(&rows, |row| Some(row.attempt.ip));
+        for ip in &mut ips {
+            let row = rows.iter().find(|row| row.attempt.ip == ip.what);
+            ip.country = row.and_then(|row| row.attempt.country);
+        }
         SummaryView {
             since,
             totals: self.events.counts(since, |_| true),
@@ -421,7 +452,7 @@ impl Firewall {
                 .into_iter()
                 .map(|(at, counts)| HourView { at, counts })
                 .collect(),
-            ips: top(&rows, |row| Some(row.attempt.ip)),
+            ips,
             countries: countries
                 .into_iter()
                 .take(MAX_TOP)
@@ -578,3 +609,6 @@ impl Question {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

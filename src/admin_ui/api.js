@@ -23,7 +23,11 @@ export async function apiGet(endpoint) {
     }
 
     if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        const err = new Error(`HTTP ${response.status}: ${response.statusText}`);
+        // What the server says about a question it does not understand: text to
+        // be shown as text, unlike `message`, which ends up in HTML.
+        if (response.status === 400) err.reason = await response.text();
+        throw err;
     }
 
     return await response.json();

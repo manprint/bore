@@ -5,7 +5,7 @@
  * their peer roster.
  */
 
-import { badge, fmtBytes, fmtDuration, escapeHtml, versionCell } from '../ui.js';
+import { badge, fmtBytes, fmtDuration, escapeHtml, shieldBadges, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
 import { openModal, detailRows } from '../modal.js';
 
@@ -20,6 +20,7 @@ function flagBadgesHtml(link) {
     if (link.mtu && link.mtu > 0) parts.push(badge(`mtu:${link.mtu}`, 'default'));
     if (link.route_policy) parts.push(badge(`routes:${escapeHtml(link.route_policy)}`, 'default'));
     if (link.carriers && link.carriers > 1) parts.push(badge(`x${link.carriers} carriers`, 'default'));
+    parts.push(...shieldBadges(link).map(({ label, kind }) => badge(label, kind)));
     if (parts.length === 0) return '';
     const html = parts.map(b => b.outerHTML).join(' ');
     return `<div><strong>Flags:</strong> ${html}</div>`;

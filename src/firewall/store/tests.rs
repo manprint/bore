@@ -580,6 +580,150 @@ fn a_database_that_arrives_later_opens_what_waited_for_it() {
     assert_eq!(bench.asks(Kind::Vhost, "avic", "1.2.3.4"), "");
 }
 
+// ─── The address lists ───────────────────────────────────────────────────────
+
+/// Every list there is writes its lines in its own way.
+#[test]
+fn a_list_of_addresses_is_read_whoever_wrote_it() {
+    let read = |text: &str| {
+        let (networks, report) = read_addresses(text.as_bytes().to_vec())?;
+        assert_eq!(report.kind, format!("{} networks", networks.len()));
+        Ok::<_, String>(networks)
+    };
+    for (text, listed) in [
+        ("5.6.7.8", "5.6.7.8"),
+        ("5.6.7.8\n", "5.6.7.8"),
+        ("# IPsum\n#\n\n5.6.7.8\t9\n6.6.6.6\t8\n", "5.6.7.8"),
+        ("; Spamhaus DROP\r\n5.6.0.0/16 ; SBL1\r\n", "5.6.7.8"),
+        ("5.6.7.0/24,2026-11-20,x\n", "5.6.7.8"),
+        ("  5.6.7.8  # a comment\n", "5.6.7.8"),
+        ("2a00:1:2::/48\n5.6.7.8\n", "2a00:1:2::9"),
+        // Some mistakes among the good ones.
+        ("5.6.7.8\n6.6.6.6\nnobody.example\n", "5.6.7.8"),
+    ] {
+        let networks = read(text).unwrap_or_else(|err| panic!("{text:?}: {err}"));
+        assert!(networks.find(listed.parse().unwrap()).is_some(), "{text:?}");
+        assert!(
+            networks.find("5.7.7.8".parse().unwrap()).is_none(),
+            "{text:?}"
+        );
+    }
+    for text in [
+        "",
+        "# nothing yet\n",
+        "<!DOCTYPE html>\n<html>\n<title>404</title>\n",
+        "{\"cidr\":\"5.6.0.0/16\",\"sblid\":\"SBL1\"}\n",
+        "5.6.7.8\nnobody.example\nnothing.example\n",
+        "\u{0}\u{1}\u{2}",
+        // Only what is left out.
+        "10.0.0.0/8\n",
+        "0.0.0.0/0\n",
+    ] {
+        let err = read(text).err();
+        assert!(err.unwrap().contains("not a list of addresses"), "{text:?}");
+    }
+}
+
+/// The lists of bogons have the networks of every home; some have a third of
+/// the Internet.
+#[test]
+fn a_list_never_means_those_at_home_nor_half_the_world() {
+    let text = "0.0.0.0/8\n10.0.0.0/8\n127.0.0.0/8\n172.20.0.0/16\n192.168.1.1\n\
+                100.64.0.0/10\n169.254.0.0/16\n224.0.0.0/3\n64.0.0.0/2\n::/0\nfc00::/7\n\
+                192.0.0.0/8\n5.0.0.0/8\n";
+    let (networks, _) = read_addresses(text.into()).unwrap();
+    for (ip, listed) in [
+        ("5.6.7.8", true),
+        ("0.1.2.3", true),
+        ("10.1.1.1", false),
+        ("127.0.0.1", false),
+        ("172.20.0.9", false),
+        ("192.168.1.1", false),
+        ("192.1.1.1", false),
+        ("100.100.1.1", false),
+        ("230.1.1.1", false),
+        ("65.1.1.1", false),
+        ("2a00::1", false),
+        ("fd00::1", false),
+    ] {
+        assert_eq!(networks.find(ip.parse().unwrap()).is_some(), listed, "{ip}");
+    }
+}
+
+#[test]
+fn each_rule_has_its_list_and_the_folder_comes_first() {
+    let bundled = tempfile::tempdir().unwrap();
+    write(bundled.path(), "reputation/attackers.txt", "1.1.1.1\n");
+    write(bundled.path(), "reputation/ddos.txt", "3.3.3.3\n");
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "vhosts/avic.yml",
+        "waf: {ip-reputation: block}\n",
+    );
+    write(dir.path(), "reputation/attackers.txt", "9.9.9.9\n");
+    write(dir.path(), "reputation/README.md", "Where these are from.");
+    let (store, rules, changes) = Store::open(dir.path(), Some(bundled.path())).unwrap();
+    let changes: Vec<_> = changes.iter().map(Change::to_string).collect();
+    assert_eq!(changes, ["vhosts/avic.yml is in force"]);
+    let mut bench = Bench { dir, store, rules };
+    let listed = |bench: &Bench, ip: &str| {
+        let ip = ip.parse().unwrap();
+        [0, 1, 2].map(|list| bench.rules.is_listed(list, ip))
+    };
+    assert_eq!(listed(&bench, "9.9.9.9"), [true, false, false]);
+    assert_eq!(listed(&bench, "1.1.1.1"), [false; 3], "ours is not used");
+    assert_eq!(listed(&bench, "3.3.3.3"), [false, false, true]);
+
+    // A list that comes later, one that changes, and one that is damaged.
+    bench.write("reputation/scanners.txt", "2.2.2.2\n");
+    bench.write("reputation/attackers.txt", "<html>\n");
+    let problems = bench.settle();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("attackers.txt: this is not a list"),
+        "{problems:?}"
+    );
+    assert_eq!(listed(&bench, "2.2.2.2"), [false, true, false]);
+    assert_eq!(
+        listed(&bench, "1.1.1.1"),
+        [true, false, false],
+        "ours again"
+    );
+    assert!(bench.rules.report.reputation[0].error.is_some());
+    assert_eq!(bench.rules.report.reputation[1].kind, "1 networks");
+
+    // One that goes away is still used.
+    bench.remove("reputation/scanners.txt");
+    let changes = bench.settle();
+    assert!(
+        changes.iter().any(|one| one.contains("the file is gone")),
+        "{changes:?}"
+    );
+    assert_eq!(listed(&bench, "2.2.2.2"), [false, true, false]);
+    assert_eq!(bench.state("vhosts/avic.yml"), State::Active);
+}
+
+/// As for the countries: a rule without what it needs lets nobody in, and says
+/// what is missing, until that comes.
+#[test]
+fn a_waf_waits_for_the_lists_it_needs() {
+    let rules = [
+        ("vhosts/avic.yml", "waf: block\n"),
+        ("vhosts/shop.yml", "waf: {core: block}\n"),
+    ];
+    let (mut bench, changes) = open(&rules);
+    assert!(
+        changes[0].contains("needs lists of addresses"),
+        "{changes:?}"
+    );
+    assert!(changes[0].contains("bore firewall update"), "{changes:?}");
+    assert_eq!(bench.state("vhosts/avic.yml"), State::Closed);
+    assert_eq!(bench.state("vhosts/shop.yml"), State::Active);
+    bench.write("reputation/attackers.txt", "9.9.9.9\n");
+    assert_eq!(bench.settle(), ["vhosts/avic.yml is in force"]);
+}
+
 // ─── Everything at once ──────────────────────────────────────────────────────
 
 /// Whatever is written, renamed and deleted, once things are quiet the rules

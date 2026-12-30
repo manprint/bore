@@ -432,6 +432,32 @@ paths:
 }
 
 #[test]
+fn waf_may_leave_someone_out() {
+    let yaml = "\
+waf: {core: block, except: [private, 1.2.3.4]}
+paths:
+  - path: /dav
+    waf: {except: 5.6.7.8}
+  - path: /old
+    waf: count
+";
+    let config = ok(Kind::Vhost, yaml);
+    let except = |waf: &WafConfig| {
+        let entries = waf.except.as_ref()?.iter();
+        Some(
+            entries
+                .map(|e| e.who.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    assert_eq!(except(&config.waf).as_deref(), Some("private 1.2.3.4"));
+    assert_eq!(except(&config.paths[0].waf).as_deref(), Some("5.6.7.8"));
+    assert!(config.paths[0].waf.sets.is_empty());
+    assert_eq!(except(&config.paths[1].waf), None);
+}
+
+#[test]
 fn waf_slips_are_errors_with_their_line() {
     for (yaml, line, message) in [
         ("waf:\n", 1, "this key has no value"),
@@ -440,6 +466,13 @@ fn waf_slips_are_errors_with_their_line() {
         ("waf: true\n", 1, "block, count, disabled"),
         ("waf: [core]\n", 1, "block, count, disabled"),
         ("waf: {}\n", 1, "`waf` is empty"),
+        ("waf: {except: [private]}\n", 1, "`waf` names no rule group"),
+        ("waf: {core: block, except: []}\n", 1, "`except` is empty"),
+        (
+            "waf: {core: block, except: [x]}\n",
+            1,
+            "'x' is not an address",
+        ),
         ("waf:\n  cor: block\n", 2, "'cor' is not a rule group"),
         ("waf:\n  Core: block\n", 2, "'Core' is not a rule group"),
         ("waf:\n  core: blok\n", 2, "'blok' is not an action"),

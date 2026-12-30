@@ -30,6 +30,7 @@ function rules(change = {}) {
                     mode: 'enforce', status: 403, allow: ['country:IT', 'list:office'],
                     paths: [{ path: '/admin', allow: ['list:office'] }],
                     waf: { core: { action: 'block', rules: { NoUserAgent_HEADER: 'count' } } },
+                    waf_except: ['private'],
                 },
             },
             {
@@ -41,7 +42,12 @@ function rules(change = {}) {
         ],
         lists: [{ name: 'office', entries: ['20.44.72.9'] }],
         unused: [],
-        data: [{ what: 'countries', file: '/data/country.mmdb', kind: 'DBIP', made: Math.floor(Date.now() / 1000) }],
+        data: [
+            { what: 'countries', file: '/data/country.mmdb', kind: 'DBIP', made: Math.floor(Date.now() / 1000) },
+            { what: 'attackers', file: '/data/attackers.txt', kind: '9 networks', made: Math.floor(Date.now() / 1000) },
+            { what: 'scanners', file: null, kind: '', made: null },
+        ],
+        patterns: 'OWASP CRS 4.32.0',
         ...change,
     };
 }
@@ -134,18 +140,26 @@ test('a click on a file shows all of it', async () => {
     assert.match(said, /vhosts\/avic\.yml/);
     assert.match(said, /Path \/admin allow: list:office/);
     assert.match(said, /WAF core: block \(NoUserAgent_HEADER: count\)/);
+    assert.match(said, /WAF not for: private/);
     assert.match(said, /refused with 403/);
     document.dispatch('keydown', { key: 'Escape' });
 });
 
-test('an old country database is pointed out', async () => {
+test('the data in use is shown, and what is old is pointed out', async () => {
     const { view, root } = open();
     const old = rules();
     await view.update(old);
-    assert.doesNotMatch(words(root), /old: bore firewall update/);
-    old.data[0].made -= 90 * 86400;
+    assert.match(words(root), /Addresses of attackers: 9 networks/);
+    assert.match(words(root), /Addresses of scanners: none/);
+    assert.match(words(root), /OWASP CRS 4\.32\.0/);
+    const isOld = () => (words(root).match(/old: bore firewall update/g) ?? []).length;
+    assert.equal(isOld(), 0);
+    for (const data of old.data) data.made &&= data.made - 40 * 86400;
     await view.update(old);
-    assert.match(words(root), /old: bore firewall update/);
+    assert.equal(isOld(), 1, 'addresses change sooner than countries');
+    for (const data of old.data) data.made &&= data.made - 40 * 86400;
+    await view.update(old);
+    assert.equal(isOld(), 2);
 });
 
 test('nothing that a visitor sends becomes HTML', async () => {
@@ -265,6 +279,25 @@ test('a try asks for what is filled in and tells the answer', async () => {
     assert.equal(asked.at(-1),
         '/admin/api/v1/firewall/check?kind=vhost&name=avic&ip=203.0.113.7&path=%2Fadmin%3Fa%3Db%26c');
     assert.match(words(root), /is refused.*vhosts\/avic\.yml: \/admin not in allow, answer 403\./);
+});
+
+test('a try tells every rule of the WAF that the request meets', async () => {
+    const check = {
+        verdict: 'allowed', file: 'vhosts/avic.yml', state: 'active', country: 'IT', continent: 'EU',
+        waf: [
+            { rule: 'CrossSiteScripting_QUERYARGUMENTS', action: 'count', crs: 941110, found: HOSTILE },
+            { rule: 'NoUserAgent_HEADER', action: 'count', found: '' },
+        ],
+    };
+    const { view, root } = open({ check });
+    await view.update(rules());
+    find(root, 'BUTTON', 'Summary').dispatch('click');
+    find(root, 'FORM').dispatch('submit');
+    await settle();
+    assert.ok(words(root).includes(
+        `WAF count: CrossSiteScripting_QUERYARGUMENTS “${HOSTILE}”, CRS 941110`));
+    assert.match(words(root), /WAF count: NoUserAgent_HEADER/);
+    for (const el of all(root)) assert.ok(!el._html.includes('<'), el._html);
 });
 
 test('verdicts, targets and rules read like sentences', () => {

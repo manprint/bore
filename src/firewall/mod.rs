@@ -34,7 +34,7 @@ use tracing::{info, warn};
 pub(crate) use config::Kind;
 pub(crate) use events::Target;
 pub(crate) use guard::during;
-pub(crate) use http::{admit, Visit};
+pub(crate) use http::{admit, BodyCheck, Visit};
 pub(crate) use view::{Active, Filter, Question, Shielded};
 
 use config::Mode;
@@ -286,3 +286,25 @@ async fn save(firewall: Weak<Firewall>, mut log: Log) {
 #[cfg(test)]
 #[path = "../../tests/support/mmdb.rs"]
 mod test_db;
+
+#[cfg(test)]
+impl Firewall {
+    /// The rules of these files, written in `dir`, that nobody reads again.
+    pub(crate) fn still(dir: &std::path::Path, files: &[(&str, &str)]) -> Self {
+        for (name, text) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (_, rules, _) = Store::open(dir, None).unwrap();
+        Firewall {
+            config: FirewallConfig {
+                dir: dir.to_path_buf(),
+                data: None,
+                log: None,
+            },
+            rules: watch::Sender::new(Arc::new(rules)),
+            events: Events::default(),
+        }
+    }
+}

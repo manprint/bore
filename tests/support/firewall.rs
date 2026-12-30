@@ -394,6 +394,30 @@ pub fn taken(seen: &Seen) -> Vec<String> {
     std::mem::take(&mut *seen.lock().unwrap())
 }
 
+/// The header a site answers with, to tell what body it got.
+pub fn got(body: &[u8]) -> String {
+    format!("X-Got: {}\r\n", blake3::hash(body))
+}
+
+/// The content of a chunked body.
+async fn chunks(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            line.push(stream.read_u8().await?);
+        }
+        let line = String::from_utf8(line)?;
+        let size = line.split(';').next().unwrap_or("").trim();
+        let mut chunk = vec![0; usize::from_str_radix(size, 16)? + 2];
+        stream.read_exact(&mut chunk).await?;
+        if chunk.len() == 2 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&chunk[..chunk.len() - 2]);
+    }
+}
+
 /// A site that answers everything, and echoes once it is asked to switch
 /// protocol.
 pub async fn site() -> Result<(u16, Seen)> {
@@ -421,11 +445,20 @@ pub async fn site() -> Result<(u16, Seen)> {
                     let is_length = name.eq_ignore_ascii_case("content-length");
                     is_length.then(|| value.trim().parse::<usize>().ok())?
                 });
-                let mut body = vec![0; length.unwrap_or(0)];
-                stream.read_exact(&mut body).await?;
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await?;
+                let lower = head.to_ascii_lowercase();
+                if lower.contains("expect: 100-continue") {
+                    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                }
+                let body = if lower.contains("transfer-encoding: chunked") {
+                    chunks(&mut stream).await?
+                } else {
+                    let mut body = vec![0; length.unwrap_or(0)];
+                    stream.read_exact(&mut body).await?;
+                    body
+                };
+                let got = got(&body);
+                let answer = format!("HTTP/1.1 200 OK\r\n{got}Content-Length: 2\r\n\r\nok");
+                stream.write_all(answer.as_bytes()).await?;
             }
         }
     });

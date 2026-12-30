@@ -134,6 +134,11 @@ impl Framer {
     /// How many bytes at the start of `input` belong to the current body. Stops
     /// at the next head, or where the framing is lost.
     pub(crate) fn skip(&mut self, input: &[u8]) -> usize {
+        self.skip_with(input, |_| {})
+    }
+
+    /// As `skip`, handing over the body itself, without the framing of chunks.
+    pub(crate) fn skip_with(&mut self, input: &[u8], mut body: impl FnMut(&[u8])) -> usize {
         let mut at = 0;
         while at < input.len() {
             match self.state {
@@ -155,7 +160,9 @@ impl Framer {
                     } else {
                         2
                     };
-                    self.payload += take.min(left.saturating_sub(framing));
+                    let payload = take.min(left.saturating_sub(framing));
+                    self.payload += payload;
+                    body(&taken[..payload as usize]);
                     let left = left - take;
                     self.state = match self.state {
                         State::Body(_) if left == 0 => State::Head,

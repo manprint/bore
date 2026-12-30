@@ -70,7 +70,7 @@ pub(crate) fn readings(target: &[u8]) -> Result<Vec<String>, Unreadable> {
 }
 
 /// The path of a request target, in any of the forms of RFC 9112 §3.2.
-fn path_of(target: &[u8]) -> Result<&[u8], Unreadable> {
+pub(super) fn path_of(target: &[u8]) -> Result<&[u8], Unreadable> {
     let path = if target.starts_with(b"/") {
         target
     } else if target == b"*" {

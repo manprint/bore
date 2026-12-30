@@ -58,8 +58,13 @@ const OUTCOMES = {
 
 const PERIODS = [['1', 'Last hour'], ['24', 'Last 24 hours'], ['168', 'Last 7 days']];
 
-/** A country database older than this is worth a word. */
-const OLD_DATA_SECS = 62 * 86400;
+/** The data files, and after how many days they are too old. */
+const DATA = {
+    countries: { label: 'Countries', days: 62 },
+    attackers: { label: 'Addresses of attackers', days: 30 },
+    scanners: { label: 'Addresses of scanners', days: 30 },
+    ddos: { label: 'Addresses of DDoS', days: 30 },
+};
 
 // ─── Small pieces ────────────────────────────────────────────────────────────
 
@@ -167,6 +172,7 @@ function scopeLines(scope) {
         scope.allow && `allow: ${scope.allow.join(', ')}`,
         scope.deny && `deny: ${scope.deny.join(', ')}`,
         ...wafLines(scope.waf).map((line) => `WAF ${line}`),
+        scope.waf_except && `WAF not for: ${scope.waf_except.join(', ')}`,
         scope.rate_limit && `at most ${scope.rate_limit}`,
         scope.ban && `ban ${scope.ban}`,
         scope.status && `refused with ${scope.status}`,
@@ -278,15 +284,17 @@ function rulesTab(view) {
     }
     parts.push(node('h2', '', 'Data'));
     parts.push(...view.data.map(dataLine));
+    parts.push(node('p', 'fw-hint', `Attack patterns: ${view.patterns}, part of this version of bore`));
     return parts;
 }
 
 function dataLine(data) {
-    if (!data.file) return node('p', 'fw-hint', `${data.what}: none`);
+    const { label, days } = DATA[data.what] ?? { label: data.what, days: Infinity };
+    if (!data.file) return node('p', 'fw-hint', `${label}: none`);
     const age = Math.floor(Date.now() / 1000) - (data.made ?? 0);
-    const old = data.made && age > OLD_DATA_SECS;
+    const old = data.made && age > days * 86400;
     return node('p', 'fw-hint',
-        `${data.what}: ${data.kind}, of ${data.made ? when(data.made) : 'unknown date'} (${data.file}) `,
+        `${label}: ${data.kind}, of ${data.made ? when(data.made) : 'unknown date'} (${data.file}) `,
         old ? badge('old: bore firewall update', 'warning') : null);
 }
 
@@ -417,6 +425,13 @@ export function verdictText(answer) {
     return `${from}${rule}${status}. ${where ? `The address is in ${where}.` : 'The address has no country.'}`;
 }
 
+/** The WAF rules that a request meets, and why. */
+export function wafText(met) {
+    const why = met.crs ? `, CRS ${met.crs}` : '';
+    const found = met.found ? ` “${met.found}”` : '';
+    return `WAF ${met.action}: ${met.rule}${found}${why}`;
+}
+
 function tester(ask) {
     const question = { kind: 'vhost', name: '', ip: '', path: '' };
     const answer = node('div', 'fw-answer');
@@ -438,7 +453,8 @@ function tester(ask) {
         try {
             const got = await ask(`${API}/check?${new URLSearchParams(filled)}`);
             const { label, kind } = VERDICTS[got.verdict] ?? { label: got.verdict, kind: 'default' };
-            replace(answer, badge(label, kind), text(` ${verdictText(got)}`));
+            replace(answer, badge(label, kind), text(` ${verdictText(got)}`),
+                got.waf && lines(got.waf.map(wafText)));
         } catch (err) {
             replace(answer, node('span', 'error-message', err.reason ?? err.message));
         }

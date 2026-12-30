@@ -181,10 +181,21 @@ pub(crate) struct BanConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WafConfig {
     pub(crate) sets: BTreeMap<RuleSet, SetConfig>,
+    /// Whose requests are not looked at. `None`, under `paths`: as for the rest
+    /// of the vhost.
+    pub(crate) except: Option<Vec<Entry>>,
+}
+
+impl WafConfig {
+    /// It says nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.except.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SetConfig {
+    pub(crate) line: Option<u64>,
     /// For the whole group. `None`, only under `paths`: as for the rest of the
     /// vhost.
     pub(crate) action: Option<Action>,
@@ -295,7 +306,10 @@ impl<'de> Deserialize<'de> for Entries {
 /// `waf: count`, or one value per rule group.
 enum RawWaf {
     All(String),
-    Sets(Vec<(Spanned<String>, Spanned<RawSet>)>),
+    Sets {
+        sets: Vec<(Spanned<String>, Spanned<RawSet>)>,
+        except: Option<Spanned<Entries>>,
+    },
 }
 
 /// `core: block`, or an action with exceptions.
@@ -319,11 +333,15 @@ impl<'de> Deserialize<'de> for RawWaf {
                 Ok(RawWaf::All(action.to_string()))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawWaf, A::Error> {
-                let mut sets = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    sets.push(entry);
+                let (mut sets, mut except) = (Vec::new(), None);
+                while let Some(key) = map.next_key::<Spanned<String>>()? {
+                    if key.value == "except" {
+                        except = Some(map.next_value()?);
+                    } else {
+                        sets.push((key, map.next_value()?));
+                    }
                 }
-                Ok(RawWaf::Sets(sets))
+                Ok(RawWaf::Sets { sets, except })
             }
         }
         deserializer.deserialize_any(Waf)
@@ -440,7 +458,7 @@ pub(crate) fn parse_file(kind: Kind, yaml: &str) -> Parsed<FileConfig> {
     let refuses = config.allow.is_some()
         || !config.deny.is_empty()
         || !config.paths.is_empty()
-        || !config.waf.sets.is_empty()
+        || !config.waf.is_empty()
         || config.rate_limit.is_some();
     if !refuses {
         let message = if config.ban.is_some() {
@@ -613,7 +631,7 @@ fn paths(list: Spanned<Vec<RawPath>>) -> Parsed<Vec<PathConfig>> {
         };
         if config.allow.is_none()
             && config.deny.is_empty()
-            && config.waf.sets.is_empty()
+            && config.waf.is_empty()
             && config.rate_limit.is_none()
         {
             return Err(ConfigError::at(
@@ -756,16 +774,21 @@ fn waf(raw: Option<Spanned<RawWaf>>, whole_vhost: bool) -> Parsed<WafConfig> {
                 config.sets.insert(
                     set,
                     SetConfig {
+                        line: start,
                         action: Some(action),
                         rules: Vec::new(),
                     },
                 );
             }
         }
-        RawWaf::Sets(sets) => {
-            if sets.is_empty() {
+        RawWaf::Sets { sets, except } => {
+            if sets.is_empty() && except.is_none() {
                 return Err(ConfigError::at(start, "`waf` is empty"));
             }
+            if sets.is_empty() && whole_vhost {
+                return Err(ConfigError::at(start, "`waf` names no rule group"));
+            }
+            config.except = except.map(|list| entries("except", list)).transpose()?;
             for (name, value) in sets {
                 let set = RuleSet::ALL
                     .into_iter()
@@ -799,6 +822,7 @@ fn set_config(
     let (group, rules) = match raw {
         RawSet::All(text) => {
             return Ok(SetConfig {
+                line,
                 action: Some(action(&text, line)?),
                 rules: Vec::new(),
             })
@@ -818,6 +842,7 @@ fn set_config(
         return Err(ConfigError::at(line, format!("`{set}` changes nothing")));
     }
     let mut config = SetConfig {
+        line,
         action: group,
         rules: Vec::new(),
     };

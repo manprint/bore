@@ -1,35 +1,17 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::sync::watch;
 
-use super::super::events::{Attempt, Events};
-use super::super::store::Store;
-use super::super::{test_db, FirewallConfig};
+use super::super::events::Attempt;
+use super::super::test_db;
 use super::*;
 
 const PLACES: [(&str, u8, &str, &str); 2] =
     [("20.44.0.0", 16, "IT", "EU"), ("6.6.0.0", 16, "US", "NA")];
 
-/// A firewall that nobody keeps up to date.
 fn firewall(dir: &Path, files: &[(&str, &str)]) -> Firewall {
-    for (name, text) in files {
-        let path = dir.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
     std::fs::write(dir.join("country.mmdb"), test_db::country_db(&PLACES)).unwrap();
-    let (_, rules, _) = Store::open(dir, None).unwrap();
-    Firewall {
-        config: FirewallConfig {
-            dir: dir.to_path_buf(),
-            data: None,
-            log: None,
-        },
-        rules: watch::Sender::new(Arc::new(rules)),
-        events: Events::default(),
-    }
+    Firewall::still(dir, files)
 }
 
 fn record(firewall: &Firewall, ip: &str, target: Target, request: &str, outcome: Outcome) {
@@ -67,7 +49,7 @@ paths:
   - { path: /Admin/, allow: [list:office], status: 403 }
   - { path: /login, rate-limit: { requests: 10, per: 60s } }
   - { path: /upload, waf: { core: count } }
-waf: { core: { action: block, rules: { NoUserAgent_HEADER: count } } }
+waf: { core: { action: block, rules: { NoUserAgent_HEADER: count } }, except: [private] }
 rate-limit: { requests: 600, per: 1m, except: [private] }
 ban: { after: 5, within: 1m, for: 1h, except: [list:office] }
 ",
@@ -130,6 +112,7 @@ fn rules_are_shown_as_they_are_written() {
             "waf": {
                 "core": { "action": "block", "rules": { "NoUserAgent_HEADER": "count" } },
             },
+            "waf_except": ["private"],
             "rate_limit": "600 per 1m, except private",
             "ban": "for 1h after 5 in 1m, except list:office",
         })
@@ -160,6 +143,11 @@ fn rules_are_shown_as_they_are_written() {
     assert_eq!(view["data"][0]["what"], "countries");
     assert_eq!(view["data"][0]["kind"], "Test-Country");
     assert_eq!(view["data"][0]["made"], 1_796_000_000);
+    let data = view["data"].as_array().unwrap().iter();
+    let data: Vec<_> = data.map(|data| data["what"].as_str().unwrap()).collect();
+    assert_eq!(data, ["countries", "attackers", "scanners", "ddos"]);
+    let patterns = view["patterns"].as_str().unwrap();
+    assert!(patterns.starts_with("OWASP CRS 4."), "{patterns}");
 }
 
 #[test]
@@ -313,6 +301,83 @@ fn the_summary_puts_the_most_frequent_first() {
 }
 
 /// The test in the dashboard says what the server does.
+/// The answer has every rule of the WAF that a request meets, whatever it does.
+#[test]
+fn a_question_can_be_a_whole_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (
+            "vhosts/avic.yml",
+            "waf: {core: {action: block, rules: {GenericLFI_QUERYARGUMENTS: count}}}\n\
+             paths: [{path: /upload, status: 404, waf: {core: count}}]",
+        ),
+        ("vhosts/rd.yml", "mode: monitor\nwaf: {core: block}"),
+    ];
+    let firewall = firewall(dir.path(), &files);
+    let ask = |query: &str, change: fn(&mut Question)| {
+        let mut question = Question::parse(query).unwrap();
+        change(&mut question);
+        json(firewall.answer(&question))
+    };
+    let as_is = |_: &mut Question| {};
+    let avic = "kind=vhost&name=avic&ip=6.6.6.6&path=/";
+    let honest = ask(avic, as_is);
+    assert_eq!(honest["verdict"], "allowed", "{honest}");
+    assert_eq!(honest["waf"], Value::Null);
+
+    let attack = ask(&format!("{avic}?f=../x%26q=%3Cscript%3E"), as_is);
+    assert_eq!(attack["verdict"], "refused");
+    assert_eq!(attack["rule"], "CrossSiteScripting_QUERYARGUMENTS");
+    assert_eq!(attack["status"], 403);
+    let met = attack["waf"].as_array().unwrap();
+    let find = |rule: &str| met.iter().find(|one| one["rule"] == rule).unwrap();
+    let counted = find("GenericLFI_QUERYARGUMENTS");
+    assert_eq!(counted["action"], "count");
+    let refused = find("CrossSiteScripting_QUERYARGUMENTS");
+    assert_eq!(refused["action"], "block");
+    assert!(refused["crs"].as_u64().unwrap() > 941_000, "{refused}");
+    assert!(refused["found"].as_str().unwrap().contains("<script"));
+
+    let post = |question: &mut Question| {
+        question.method = "POST".into();
+        question.headers = vec![
+            "Content-Type: application/json".into(),
+            "user-agent: ".into(),
+        ];
+        question.body = br#"{"a":"<script>alert(1)</script>"}"#.to_vec();
+    };
+    for (query, verdict, rule, status) in [
+        (avic, "refused", json!("NoUserAgent_HEADER"), json!(403)),
+        (
+            "kind=vhost&name=avic&ip=6.6.6.6&path=/upload/1",
+            "allowed",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "kind=vhost&name=rd&ip=6.6.6.6&path=/",
+            "would-be-refused",
+            json!("NoUserAgent_HEADER"),
+            json!(403),
+        ),
+    ] {
+        let answer = ask(query, post);
+        assert_eq!(answer["verdict"], verdict, "{query}");
+        assert_eq!(answer["rule"], rule, "{query}");
+        assert_eq!(answer["status"], status, "{query}");
+        let met = answer["waf"].as_array().unwrap();
+        for rule in ["NoUserAgent_HEADER", "CrossSiteScripting_BODY"] {
+            assert!(
+                met.iter().any(|one| one["rule"] == rule),
+                "{query}: {met:?}"
+            );
+        }
+    }
+    // Only the beginning of a body is looked at.
+    let long = ask(avic, |question| question.body = vec![b'a'; 9000]);
+    assert_eq!(long["rule"], "SizeRestrictions_BODY");
+}
+
 #[test]
 fn a_question_is_answered_with_the_rules_in_force() {
     let dir = tempfile::tempdir().unwrap();

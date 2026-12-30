@@ -10,7 +10,10 @@ use serde::Serialize;
 use super::config::{human, Entry, FileConfig, Kind, Mode, RateConfig, SetConfig, WafConfig};
 use super::events::{now, Counts, Outcome, Row, Target, REMEMBERED};
 use super::geo::{Code, Place};
+use super::policy::{Applying, Refusal, Source, REPUTATION};
 use super::store::{About, DataReport, FileReport, Ruleset, Says, State};
+use super::waf::catalog::Action;
+use super::waf::{self, Finding, BODY_WINDOW};
 use super::Firewall;
 
 const HOUR: u64 = 3600;
@@ -32,6 +35,8 @@ pub(crate) struct RulesView {
     lists: Vec<ListView>,
     unused: Vec<UnusedView>,
     data: Vec<DataView>,
+    /// Where the patterns of the WAF are from: they are part of the program.
+    patterns: String,
 }
 
 #[derive(Serialize)]
@@ -67,6 +72,9 @@ struct RulesOf {
     paths: Vec<PathRulesOf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     waf: BTreeMap<&'static str, SetOf>,
+    /// Whom the WAF does not look at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waf_except: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_limit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +92,8 @@ struct PathRulesOf {
     deny: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     waf: BTreeMap<&'static str, SetOf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waf_except: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_limit: Option<String>,
 }
@@ -167,10 +177,12 @@ impl From<&FileConfig> for RulesOf {
                     allow: path.allow.as_deref().map(texts),
                     deny: texts(&path.deny),
                     waf: waf_view(&path.waf),
+                    waf_except: path.waf.except.as_deref().map(texts),
                     rate_limit: path.rate_limit.as_ref().map(rate_text),
                 })
                 .collect(),
             waf: waf_view(&config.waf),
+            waf_except: config.waf.except.as_deref().map(texts),
             rate_limit: config.rate_limit.as_ref().map(rate_text),
             ban: config.ban.as_ref().map(|ban| {
                 format!(
@@ -269,7 +281,15 @@ impl Firewall {
                     why: why.clone(),
                 })
                 .collect(),
-            data: vec![data_view("countries", &report.countries)],
+            data: std::iter::once(data_view("countries", &report.countries))
+                .chain(
+                    REPUTATION
+                        .iter()
+                        .zip(&report.reputation)
+                        .map(|(name, list)| data_view(name.trim_end_matches(".txt"), list)),
+                )
+                .collect(),
+            patterns: format!("OWASP CRS {}", waf::PATTERNS_VERSION),
         }
     }
 }
@@ -480,6 +500,11 @@ pub(crate) struct Question {
     pub(crate) ip: IpAddr,
     /// A request target, where there are requests.
     pub(crate) path: Option<String>,
+    /// The rest of the request, for the WAF.
+    pub(crate) method: String,
+    /// Each one as `Name: value`.
+    pub(crate) headers: Vec<String>,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -494,6 +519,33 @@ pub(crate) struct Answer {
     pub(crate) rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) status: Option<u16>,
+    /// Every WAF rule that the request meets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) waf: Vec<MetRule>,
+}
+
+/// A WAF rule, and why the request meets it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct MetRule {
+    pub(crate) rule: &'static str,
+    /// `count` or `block`.
+    pub(crate) action: &'static str,
+    /// The pattern, by its number in the OWASP CRS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) crs: Option<u32>,
+    /// The piece of the request.
+    pub(crate) found: String,
+}
+
+impl From<Finding> for MetRule {
+    fn from(finding: Finding) -> Self {
+        MetRule {
+            rule: finding.rule.rule().name,
+            action: finding.action.name(),
+            crs: Some(finding.pattern).filter(|number| *number > 0),
+            found: finding.quote,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -529,12 +581,25 @@ impl Ruleset {
             continent,
             rule: None,
             status: None,
+            waf: Vec::new(),
         };
         let Some(policy) = self.of(question.target.kind, &question.target.name) else {
             return answer;
         };
         let refusal = match &question.path {
-            Some(path) => policy.judge(&source, path.as_bytes()),
+            Some(path) => match policy.judge(&source, path.as_bytes()) {
+                Ok(applying) => {
+                    let found = self.findings(question, &applying, &source);
+                    let blocks = found.iter().find(|one| one.action == Action::Block);
+                    let refusal = blocks.map(|one| Refusal {
+                        rule: one.rule.label(),
+                        status: applying.status(),
+                    });
+                    answer.waf = found.into_iter().map(MetRule::from).collect();
+                    refusal
+                }
+                Err(refusal) => Some(refusal),
+            },
             None => policy.general().refuses(&source),
         };
         if let Some(refusal) = refusal {
@@ -547,6 +612,27 @@ impl Ruleset {
             answer.status = is_http.then_some(refusal.status);
         }
         answer
+    }
+
+    /// Every WAF rule that the request in the question meets.
+    fn findings(
+        &self,
+        question: &Question,
+        applying: &Applying<'_>,
+        source: &Source,
+    ) -> Vec<Finding> {
+        let Some(waf) = applying.waf(source) else {
+            return Vec::new();
+        };
+        let listed = |list| self.is_listed(list, source.ip);
+        let met = waf.head(&question.head(), &applying.readings, listed, true);
+        let mut found = met.rules;
+        if let Some(body) = met.body {
+            let text = &question.body[..question.body.len().min(BODY_WINDOW)];
+            let more = text.len() < question.body.len();
+            found.extend(waf.body(&body, text, more, true));
+        }
+        found
     }
 }
 
@@ -606,7 +692,34 @@ impl Question {
             ip,
             // Where requests have a path, one is always asked for.
             path: path.or_else(|| (kind == Kind::Vhost).then(|| "/".to_string())),
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
         })
+    }
+
+    /// As the visitor would send it. What is not said is what browsers send.
+    fn head(&self) -> Vec<u8> {
+        let path = self.path.as_deref().unwrap_or("/");
+        let mut head = format!("{} {path} HTTP/1.1\r\nHost: example.com\r\n", self.method);
+        let says = |name: &str| {
+            self.headers.iter().any(|header| {
+                let own = header.split(':').next().unwrap_or("");
+                own.trim().eq_ignore_ascii_case(name)
+            })
+        };
+        if !says("User-Agent") {
+            head.push_str("User-Agent: Mozilla/5.0\r\n");
+        }
+        for header in &self.headers {
+            head.push_str(header);
+            head.push_str("\r\n");
+        }
+        if !self.body.is_empty() && !says("Content-Length") && !says("Transfer-Encoding") {
+            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        head.push_str("\r\n");
+        head.into_bytes()
     }
 }
 

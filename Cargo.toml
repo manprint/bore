@@ -104,6 +104,7 @@ pin-project-lite = "0.2"
 # patterns. `regex` without Unicode tables: patterns run on bytes (D18).
 maxminddb = { version = "0.35", default-features = false }
 regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 aho-corasick = "1.1"
 hyper = { version = "1.10.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }

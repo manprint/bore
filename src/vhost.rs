@@ -1747,6 +1747,11 @@ const VISITOR_STALL: Duration = Duration::from_secs(300);
 /// for it to read the end of the response, which a reset would destroy.
 const LINGER: Duration = Duration::from_secs(10);
 
+/// How long the firewall holds the start of a request whose body it looks at.
+/// Past that the visitor is slow, or waits for the backend, and is not kept
+/// waiting: only the end of the body is.
+const HOLD: Duration = Duration::from_millis(500);
+
 /// Relay the HTTP exchanges of one connection. `head` is what was already read
 /// from the visitor. Requests are held to `rules`; every final response gets
 /// `response_headers`.
@@ -1812,7 +1817,7 @@ async fn forward_requests(
     let mut buf = head;
     loop {
         let mut rest = &buf[..read];
-        while !rest.is_empty() {
+        loop {
             let (bytes, verdict) = gate.feed(&mut rest, &mut scratch);
             // Flush before parking on a read, always (see the I-VH flush
             // invariant).
@@ -1836,12 +1841,27 @@ async fn forward_requests(
                     return discard(visitor).await;
                 }
             }
+            if rest.is_empty() {
+                break;
+            }
         }
         let start_size = SPLICE_START_SIZE.min(proxy_buffer_size());
         if buf.len() < start_size {
             buf = vec![0; start_size];
         }
-        read = read_visitor(visitor, &mut buf, gate.mid_message(), exchange).await?;
+        let next = read_visitor(visitor, &mut buf, gate.mid_message(), exchange);
+        read = if gate.is_holding() {
+            match tokio::time::timeout(HOLD, next).await {
+                Ok(read) => read?,
+                Err(_) => {
+                    // The gate takes nothing for a pause.
+                    read = 0;
+                    continue;
+                }
+            }
+        } else {
+            next.await?
+        };
         if read == 0 {
             let _ = backend.shutdown().await;
             exchange.end(End::Finished);

@@ -14,7 +14,8 @@ use super::config::{
 use super::geo::{Code, Place};
 use super::net::{Network, NetworkSet, PRIVATE};
 use super::path::{covers, readings, Unreadable};
-use super::waf::catalog::Actions;
+use super::waf::catalog::{Action, Actions, Family, RuleSet};
+use super::waf::Checks;
 
 /// Who is at the other end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +38,12 @@ pub(crate) struct Data<'a> {
     pub(crate) lists: &'a Lists,
     /// There is a country database.
     pub(crate) countries: bool,
+    /// Which of the address lists of the WAF there are.
+    pub(crate) reputation: [bool; 3],
 }
+
+/// The files, in `reputation/`, of the rules about addresses.
+pub(crate) const REPUTATION: [&str; 3] = ["attackers.txt", "scanners.txt", "ddos.txt"];
 
 /// The rules of one component.
 #[derive(Debug)]
@@ -59,7 +65,10 @@ pub(crate) struct Zone {
     /// From every path above, and the general one.
     deny: Vec<Arc<Matcher>>,
     status: Status,
-    pub(crate) waf: Actions,
+    /// `None` when no rule is turned on.
+    waf: Option<Arc<Checks>>,
+    /// Whose requests the WAF does not look at.
+    waf_except: Option<Arc<Matcher>>,
     /// Limits that count here, by their place in the file.
     pub(crate) rates: Vec<Arc<Rate>>,
 }
@@ -100,12 +109,14 @@ impl Policy {
                 path: scope.path.clone(),
                 ..Zone::default()
             };
+            let mut actions = Actions::default();
             for above in scopes
                 .iter()
                 .filter(|above| covers(&above.path, &scope.path))
             {
-                above.apply(&mut zone);
+                above.apply(&mut zone, &mut actions);
             }
+            zone.waf = actions.any().then(|| Arc::new(Checks::new(actions)));
             zones.push(zone);
         }
         zones.reverse();
@@ -153,30 +164,48 @@ impl Policy {
         self.zones.len() > 1
     }
 
-    /// Why `source` may not ask for `target`, a request target as received.
-    pub(crate) fn judge(&self, source: &Source, target: &[u8]) -> Option<Refusal> {
+    /// What applies to a request target as received, or why it cannot be told.
+    pub(crate) fn applying_to(&self, target: &[u8]) -> Result<Applying<'_>, Unreadable> {
         if !self.has_paths() {
-            return self.general().refuses(source);
+            return Ok(self.whole());
         }
-        let found = match readings(target) {
-            Ok(found) => found,
-            Err(why) => {
-                // Who gets nowhere is told so.
-                let refusal = self.refuses_everywhere(source);
-                return Some(refusal.unwrap_or_else(|| match why {
-                    Unreadable::TooLong => Refusal {
-                        rule: "the path is too long".into(),
-                        status: 414,
-                    },
-                    Unreadable::Ambiguous => Refusal {
-                        rule: "the path can be read in too many ways".into(),
-                        status: 400,
-                    },
-                }));
-            }
-        };
-        let mut zones = self.zones(&found).into_iter();
-        zones.find_map(|zone| zone.refuses(source))
+        let readings = readings(target)?;
+        let mut zones = self.zones(&readings).into_iter();
+        Ok(Applying {
+            zone: zones.next().unwrap_or_else(|| self.general()),
+            others: zones.collect(),
+            readings,
+        })
+    }
+
+    /// What applies where no path is told from another.
+    pub(crate) fn whole(&self) -> Applying<'_> {
+        Applying {
+            zone: self.general(),
+            others: Vec::new(),
+            readings: Vec::new(),
+        }
+    }
+
+    /// Why `source` may not ask for `target`, a request target as received, or
+    /// what else applies to its request.
+    pub(crate) fn judge(&self, source: &Source, target: &[u8]) -> Result<Applying<'_>, Refusal> {
+        let applying = self.applying_to(target).map_err(|why| {
+            // Who gets nowhere is told so.
+            let refusal = self.refuses_everywhere(source);
+            refusal.unwrap_or_else(|| match why {
+                Unreadable::TooLong => Refusal {
+                    rule: "the path is too long".into(),
+                    status: 414,
+                },
+                Unreadable::Ambiguous => Refusal {
+                    rule: "the path can be read in too many ways".into(),
+                    status: 400,
+                },
+            })
+        })?;
+        let refusal = applying.zones().find_map(|zone| zone.refuses(source));
+        refusal.map_or(Ok(applying), Err)
     }
 
     /// What applies to the component as a whole.
@@ -209,6 +238,42 @@ impl Policy {
             last = refusal?;
         }
         Some(last)
+    }
+}
+
+/// What applies to one request: nearly always the rules of one path, of more when
+/// the path can be read in more ways.
+#[derive(Debug)]
+pub(crate) struct Applying<'p> {
+    zone: &'p Zone,
+    others: Vec<&'p Zone>,
+    /// Of the path, when they were needed.
+    pub(crate) readings: Vec<String>,
+}
+
+impl<'p> Applying<'p> {
+    fn zones(&self) -> impl Iterator<Item = &'p Zone> + '_ {
+        std::iter::once(self.zone).chain(self.others.iter().copied())
+    }
+
+    /// The WAF rules for a request of `source`: of all that apply, the
+    /// strictest.
+    pub(crate) fn waf(&self, source: &Source) -> Option<Arc<Checks>> {
+        let watches = |zone: &&Zone| {
+            let except = zone.waf_except.as_ref();
+            except.is_none_or(|except| except.find(source).is_none())
+        };
+        let mut all = self.zones().filter(watches).filter_map(|z| z.waf.as_ref());
+        let first = all.next()?;
+        Some(all.fold(first.clone(), |strictest, other| {
+            let actions = strictest.actions().strictest(other.actions());
+            Arc::new(Checks::new(actions))
+        }))
+    }
+
+    /// Of the answer to a request that is refused for what it has in it.
+    pub(crate) fn status(&self) -> u16 {
+        self.zone.status.code()
     }
 }
 
@@ -252,17 +317,50 @@ impl<'a> From<&'a PathConfig> for Scope<'a> {
     }
 }
 
+/// The rules about addresses need their lists.
+fn has_its_lists(waf: &WafConfig, data: &Data<'_>) -> Result<(), ConfigError> {
+    let Some(group) = waf.sets.get(&RuleSet::IpReputation) else {
+        return Ok(());
+    };
+    let asks = |action: Action| action != Action::Disabled;
+    if group.action.is_some_and(asks) && data.reputation == [false; 3] {
+        return Err(ConfigError::at(
+            group.line,
+            "`ip-reputation` needs lists of addresses, and there are none: \
+             `bore firewall update` downloads them",
+        ));
+    }
+    for (id, action, line) in &group.rules {
+        let Family::Listed(list) = id.rule().family else {
+            continue;
+        };
+        if asks(*action) && !data.reputation[list] {
+            return Err(ConfigError::at(
+                *line,
+                format!(
+                    "{} needs reputation/{}, and there is none",
+                    id.rule().name,
+                    REPUTATION[list]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct Compiled<'a> {
     path: String,
     status: Option<Status>,
     allow: Option<(Arc<Matcher>, Arc<str>)>,
     deny: Option<Arc<Matcher>>,
     waf: &'a WafConfig,
+    waf_except: Option<Arc<Matcher>>,
     rate: Option<(RateConfig, Matcher, Arc<str>, usize)>,
 }
 
 impl<'a> Scope<'a> {
     fn compile(self, id: usize, data: &Data<'_>) -> Result<Compiled<'a>, ConfigError> {
+        has_its_lists(self.waf, data)?;
         // `/admin ` before the rule; nothing for the general ones.
         let at = match (id, self.path) {
             (0, _) => String::new(),
@@ -285,6 +383,12 @@ impl<'a> Scope<'a> {
                 deny => Some(Arc::new(Matcher::new(deny, &format!("{at}deny "), data)?)),
             },
             waf: self.waf,
+            waf_except: self
+                .waf
+                .except
+                .as_ref()
+                .map(|except| Matcher::new(except, "", data).map(Arc::new))
+                .transpose()?,
             rate: self
                 .rate
                 .map(|rate| {
@@ -302,8 +406,9 @@ impl<'a> Scope<'a> {
 }
 
 impl Compiled<'_> {
-    /// Make `zone`, which is here or below, follow this one.
-    fn apply(&self, zone: &mut Zone) {
+    /// Make `zone`, which is here or below, and the `actions` of its WAF follow
+    /// this one.
+    fn apply(&self, zone: &mut Zone, actions: &mut Actions) {
         if let Some(status) = self.status {
             zone.status = status;
         }
@@ -313,11 +418,14 @@ impl Compiled<'_> {
         zone.deny.extend(self.deny.clone());
         for (set, config) in &self.waf.sets {
             if let Some(action) = config.action {
-                zone.waf.set_group(*set, action);
+                actions.set_group(*set, action);
             }
             for (rule, action, _) in &config.rules {
-                zone.waf.set(*rule, *action);
+                actions.set(*rule, *action);
             }
+        }
+        if self.waf_except.is_some() {
+            zone.waf_except.clone_from(&self.waf_except);
         }
         if let Some((config, except, rule, id)) = &self.rate {
             zone.rates.push(Arc::new(Rate {
@@ -456,6 +564,7 @@ tutti: [list:miei, list:rete]
         let data = Data {
             lists: &lists,
             countries: true,
+            reputation: [true; 3],
         };
         Policy::new(&config, &data).unwrap_or_else(|err| panic!("{err}\n{yaml}"))
     }
@@ -636,7 +745,7 @@ paths:
     fn a_path_that_cannot_be_read_is_refused_where_there_are_paths() {
         let policy = compiled(PATHS);
         let judged = |policy: &Policy, who, target: &str| {
-            let refusal = policy.judge(&source(who), target.as_bytes());
+            let refusal = policy.judge(&source(who), target.as_bytes()).err();
             refusal.map(|refusal| (refusal.status, refusal.rule.to_string()))
         };
         let long = format!("/{}", "a".repeat(9000));
@@ -670,6 +779,124 @@ paths:
         assert!(closed.refuses_everywhere(&source("1.1.1.1")).is_none());
     }
 
+    /// What the WAF does with a rule on a request of `who` for `path`.
+    fn waf_action(policy: &Policy, who: &str, path: &str, rule: &str) -> Action {
+        let applying = policy.applying_to(path.as_bytes()).unwrap();
+        let waf = applying.waf(&source(who));
+        waf.map_or(Action::Disabled, |waf| {
+            waf.actions().of(RuleId::named(rule).unwrap())
+        })
+    }
+
+    #[test]
+    fn the_strictest_waf_counts_when_a_path_can_be_read_in_two_ways() {
+        let policy = compiled(
+            "waf: count\npaths:\n  - {path: /a, waf: {core: block}}\n  \
+             - {path: /b, waf: {core: disabled, known-bad-inputs: block}}\n",
+        );
+        let action = |path: &str, rule: &str| waf_action(&policy, "1.1.1.1", path, rule);
+        for (path, core, bad) in [
+            ("/a", Action::Block, Action::Count),
+            ("/b", Action::Disabled, Action::Block),
+            ("/a/..;/b", Action::Block, Action::Block),
+            ("/x%2f..%2fa", Action::Block, Action::Count),
+        ] {
+            assert_eq!(action(path, "GenericLFI_BODY"), core, "{path}");
+            assert_eq!(action(path, "Log4JRCE_BODY"), bad, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_waf_may_leave_someone_out() {
+        let policy = compiled(
+            "waf: {core: block, except: [list:miei]}\npaths:\n  \
+             - {path: /a, waf: {core: count}}\n  \
+             - {path: /b, waf: {except: [2.2.2.2]}}\n",
+        );
+        let (mine, other) = ("20.44.72.9", "2.2.2.2");
+        for (who, path, expected) in [
+            (mine, "/", Action::Disabled),
+            (other, "/", Action::Block),
+            // As in the rest of the vhost,
+            (mine, "/a", Action::Disabled),
+            (other, "/a", Action::Count),
+            // unless the path says who.
+            (mine, "/b", Action::Block),
+            (other, "/b", Action::Disabled),
+            // Left out only where every reading does.
+            (mine, "/a/..;/b", Action::Block),
+        ] {
+            let action = waf_action(&policy, who, path, "GenericLFI_BODY");
+            assert_eq!(action, expected, "{who} {path}");
+        }
+    }
+
+    #[test]
+    fn a_waf_that_is_off_is_not_there() {
+        for yaml in [
+            "allow: [any]",
+            "waf: disabled",
+            "waf: {core: {action: disabled}}",
+        ] {
+            let policy = compiled(yaml);
+            assert!(policy.whole().waf(&source("1.1.1.1")).is_none(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn the_rules_about_addresses_need_their_lists() {
+        let error = |yaml: &str, reputation| {
+            let config = parse_file(Kind::Vhost, yaml).unwrap();
+            let data = Data {
+                lists: &Lists::default(),
+                countries: false,
+                reputation,
+            };
+            let err = Policy::new(&config, &data).err()?;
+            Some((err.line.unwrap(), err.message))
+        };
+        let (none, some) = ([false; 3], [true, false, false]);
+        for (yaml, reputation, expected) in [
+            ("waf: {core: block, known-bad-inputs: count}", none, None),
+            ("waf: {ip-reputation: disabled}", none, None),
+            ("waf: count", some, None),
+            ("waf: count", none, Some((1, "needs lists of addresses"))),
+            (
+                "waf:\n  core: block\n  ip-reputation: block",
+                none,
+                Some((3, "needs lists of addresses")),
+            ),
+            (
+                "waf:\n  ip-reputation:\n    action: block\n    rules:\n      \
+                 AWSManagedIPDDoSList: block",
+                some,
+                Some((5, "AWSManagedIPDDoSList needs reputation/ddos.txt")),
+            ),
+            (
+                "waf:\n  ip-reputation:\n    action: block\n    rules:\n      \
+                 AWSManagedIPDDoSList: disabled",
+                some,
+                None,
+            ),
+            (
+                "waf: count\npaths:\n  - path: /a\n    waf:\n      ip-reputation:\n        \
+                 rules: {AWSManagedReconnaissanceList: block}",
+                some,
+                Some((6, "reputation/scanners.txt")),
+            ),
+        ] {
+            let found = error(yaml, reputation);
+            assert_eq!(
+                found.as_ref().map(|(line, _)| *line),
+                expected.map(|(line, _)| line),
+                "{yaml}: {found:?}"
+            );
+            if let (Some((_, found)), Some((_, expected))) = (found, expected) {
+                assert!(found.contains(expected), "{yaml}: {found}");
+            }
+        }
+    }
+
     #[test]
     fn the_waf_of_a_path_changes_only_the_rules_it_names() {
         let policy = compiled(
@@ -678,10 +905,7 @@ paths:
              waf: {core: {rules: {SizeRestrictions_BODY: count}}}\n  - path: /upload/raw\n    \
              waf: {core: disabled}\n  - path: /strict\n    waf: block\n",
         );
-        let action = |path: &str, rule: &str| {
-            let zones = policy.zones(&[path.to_string()]);
-            zones[0].waf.of(RuleId::named(rule).unwrap())
-        };
+        let action = |path: &str, rule: &str| waf_action(&policy, "1.1.1.1", path, rule);
         use Action::*;
         for (path, rule, expected) in [
             ("/", "SizeRestrictions_BODY", Block),
@@ -737,6 +961,7 @@ paths:
             let data = Data {
                 lists: &lists,
                 countries,
+                reputation: [true; 3],
             };
             Policy::new(&config, &data).map(|_| ())
         };
@@ -870,6 +1095,7 @@ paths:
         let data = Data {
             lists: &lists,
             countries: true,
+            reputation: [true; 3],
         };
         let mut random = fastrand::Rng::with_seed(0x5afe);
         let entries = |random: &mut fastrand::Rng, key: &str| -> String {

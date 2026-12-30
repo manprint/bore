@@ -5,6 +5,7 @@
 //! documentation, `tests/fixtures/firewall/aws-rules.json` is what it last saw.
 
 use std::fmt;
+use std::sync::{Arc, LazyLock};
 
 /// One of the three rule groups, by its name in a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,8 +62,36 @@ pub(crate) enum Family {
     React2Shell,
     Java4Shell,
     Ruby2Shell,
+    /// The same attack, in a form made of parts.
+    Ruby2ShellInParts,
     /// Cannot happen on a vhost; the text says why.
     Covered(&'static str),
+}
+
+impl Family {
+    /// For sets of families. A `Covered` one is in none.
+    pub(crate) const fn bit(self) -> u32 {
+        match self {
+            Family::Listed(list) => 1 << list,
+            Family::NoUserAgent => 1 << 3,
+            Family::BadBot => 1 << 4,
+            Family::TooLarge => 1 << 5,
+            Family::CloudMetadata => 1 << 6,
+            Family::LocalFile => 1 << 7,
+            Family::RestrictedExtension => 1 << 8,
+            Family::RemoteFile => 1 << 9,
+            Family::Xss => 1 << 10,
+            Family::JavaRce => 1 << 11,
+            Family::Propfind => 1 << 12,
+            Family::ExploitablePath => 1 << 13,
+            Family::Log4j => 1 << 14,
+            Family::React2Shell => 1 << 15,
+            Family::Java4Shell => 1 << 16,
+            Family::Ruby2Shell => 1 << 17,
+            Family::Ruby2ShellInParts => 1 << 18,
+            Family::Covered(_) => 0,
+        }
+    }
 }
 
 /// Where a rule looks.
@@ -79,9 +108,12 @@ pub(crate) enum Part {
     Body,
 }
 
+impl Part {
+    pub(crate) const COUNT: usize = 8;
+}
+
 /// One rule of the catalog.
 #[derive(Debug)]
-#[allow(dead_code)] // F4
 pub struct Rule {
     /// The AWS name.
     pub name: &'static str,
@@ -261,8 +293,8 @@ pub static RULES: [Rule; 46] = [
     counted(
         KnownBadInputs,
         "Ruby2Shell_MULTIPARTMETHOD",
-        Ruby2Shell,
-        Part::Method,
+        Ruby2ShellInParts,
+        Part::Body,
     ),
 ];
 
@@ -284,10 +316,18 @@ impl RuleId {
         &RULES[usize::from(self.0)]
     }
 
+    pub(crate) fn label(self) -> Arc<str> {
+        LABELS[self.index()].clone()
+    }
+
     pub(crate) fn index(self) -> usize {
         usize::from(self.0)
     }
 }
+
+/// The names, ready to be recorded.
+static LABELS: LazyLock<Vec<Arc<str>>> =
+    LazyLock::new(|| RULES.iter().map(|rule| rule.name.into()).collect());
 
 /// What happens when a rule matches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -333,7 +373,6 @@ impl Default for Actions {
     }
 }
 
-#[allow(dead_code)] // F4
 impl Actions {
     pub(crate) fn of(&self, id: RuleId) -> Action {
         self.0[id.index()]

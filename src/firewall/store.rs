@@ -21,14 +21,16 @@ use super::config::{
     asks_to_monitor, parse_file, parse_lists, ConfigError, FileConfig, Kind, Lists, Mode,
 };
 use super::geo::{CountryDb, Place};
+use super::net::{Network, NetworkSet, PRIVATE};
 use super::path::decoded;
-use super::policy::{Data, Policy};
+use super::policy::{Data, Policy, REPUTATION};
 use crate::vhost::is_label;
 
 /// A rule file is written by hand: a larger one is a mistake.
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_DATA: u64 = 256 * 1024 * 1024;
 const COUNTRY_DB: &str = "country.mmdb";
+const REPUTATION_FOLDER: &str = "reputation";
 
 /// Files at the top of the directory, next to `lists.yml`.
 const SINGLE: [(&str, Kind); 4] = [
@@ -65,6 +67,8 @@ pub(crate) struct Ruleset {
     named: HashMap<Kind, HashMap<String, Arc<Policy>>>,
     rest: HashMap<Kind, Arc<Policy>>,
     countries: Option<Arc<CountryDb>>,
+    /// The address lists of the WAF.
+    reputation: [Option<Arc<NetworkSet>>; 3],
     pub(crate) report: Report,
 }
 
@@ -87,6 +91,12 @@ impl Ruleset {
             None => Place::default(),
         }
     }
+
+    /// Whether `ip` is in the address list of this number.
+    pub(crate) fn is_listed(&self, list: usize, ip: IpAddr) -> bool {
+        let list = self.reputation[list].as_ref();
+        list.is_some_and(|list| list.find(ip).is_some())
+    }
 }
 
 /// What there is to say about the directory.
@@ -98,6 +108,7 @@ pub(crate) struct Report {
     /// The directory cannot be read: the rules are the last ones.
     pub(crate) problem: Option<String>,
     pub(crate) countries: DataReport,
+    pub(crate) reputation: [DataReport; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -304,9 +315,17 @@ fn list(dir: &Path) -> io::Result<Found> {
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(explain(&path, err)),
                 },
+                None if file == REPUTATION_FOLDER => {
+                    for name in names_in(&path).unwrap_or_default() {
+                        if !REPUTATION.contains(&name.as_str()) && !name.ends_with(".md") {
+                            let why = format!("the lists are {}", REPUTATION.join(", "));
+                            found.unused.push((format!("{file}/{name}"), why));
+                        }
+                    }
+                }
                 None => {
                     let known = FOLDERS.map(|(name, _)| name).join(", ");
-                    let why = format!("the folders are {known}");
+                    let why = format!("the folders are {known} and {REPUTATION_FOLDER}");
                     found.unused.push((format!("{file}/"), why));
                 }
             }
@@ -460,6 +479,46 @@ fn read_countries(bytes: Vec<u8>) -> Result<(CountryDb, DataReport), String> {
     Ok((countries, report))
 }
 
+/// Whether a list of attackers can mean this network. Some also have the
+/// addresses that nobody on the Internet has, and visitors at home do; and a
+/// slip must not turn away half of the world.
+fn is_of_attackers(network: &Network) -> bool {
+    let is_wide = match network {
+        Network::V4 { prefix, .. } => *prefix < 8,
+        Network::V6 { prefix, .. } => *prefix < 16,
+    };
+    let mut private = PRIVATE.iter().filter_map(|n| Network::parse(n).ok());
+    !is_wide && !private.any(|private| private.overlaps(network))
+}
+
+/// An address or a network on each line. What follows it is not read, as in the
+/// lists that count how many others have an address; comments start with `#` or
+/// `;`.
+fn read_addresses(bytes: Vec<u8>) -> Result<(NetworkSet, DataReport), String> {
+    let (mut networks, mut others) = (Vec::new(), 0usize);
+    for line in bytes.split(|b| *b == b'\n') {
+        let end = line.iter().position(|b| matches!(b, b'#' | b';'));
+        let line = String::from_utf8_lossy(&line[..end.unwrap_or(line.len())]);
+        let Some(entry) = line.split([' ', '\t', ',', '\r']).find(|e| !e.is_empty()) else {
+            continue;
+        };
+        match Network::parse(entry) {
+            Ok(network) if is_of_attackers(&network) => networks.push((network, 0)),
+            Ok(_) => {}
+            Err(_) => others += 1,
+        }
+    }
+    if networks.is_empty() || others > networks.len() {
+        return Err("this is not a list of addresses, one on each line".to_string());
+    }
+    let networks = NetworkSet::new(networks);
+    let report = DataReport {
+        kind: format!("{} networks", networks.len()),
+        ..DataReport::default()
+    };
+    Ok((networks, report))
+}
+
 // ─── From what is there to what is in force ──────────────────────────────────
 
 struct Tracked {
@@ -519,6 +578,7 @@ pub(crate) struct Store {
     unused: Vec<(String, String)>,
     problem: Option<String>,
     countries: DataFile<CountryDb>,
+    reputation: [DataFile<NetworkSet>; 3],
 }
 
 impl Store {
@@ -530,7 +590,7 @@ impl Store {
     ) -> io::Result<(Self, Ruleset, Vec<Change>)> {
         // Whoever configured a directory believes to be protected by it.
         let found = list(dir)?;
-        let places = |name| {
+        let places = |name: &str| {
             let bundled = bundled.map(|folder| folder.join(name));
             std::iter::once(dir.join(name)).chain(bundled).collect()
         };
@@ -541,6 +601,12 @@ impl Store {
             unused: Vec::new(),
             problem: None,
             countries: DataFile::new(places(COUNTRY_DB), read_countries),
+            reputation: REPUTATION.map(|name| {
+                DataFile::new(
+                    places(&format!("{REPUTATION_FOLDER}/{name}")),
+                    read_addresses,
+                )
+            }),
         };
         let mut changes = Vec::new();
         store.last = found;
@@ -550,7 +616,7 @@ impl Store {
             store.take(about, &mut changes);
         }
         changes.extend(store.compile(&all, &all));
-        changes.extend(store.countries.report.error.clone().map(Change::Problem));
+        changes.extend(store.data_problems());
         let ruleset = store.ruleset();
         Ok((store, ruleset, changes))
     }
@@ -586,21 +652,38 @@ impl Store {
         let unused = self.last.unused.iter().filter(|u| last.unused.contains(u));
         self.take_unused(&unused.cloned().collect::<Vec<_>>(), &mut changes);
 
-        let had_countries = self.countries.value.is_some();
-        let new_countries = self.countries.look();
-        if new_countries {
-            changes.extend(self.countries.report.error.clone().map(Change::Problem));
+        let had_data = self.has_data();
+        let mut new_data = self.countries.look();
+        for list in &mut self.reputation {
+            new_data |= list.look();
+        }
+        if new_data {
+            changes.extend(self.data_problems());
         }
         // What the other files refer to is not the same any more.
-        let all =
-            touched.contains(&About::Lists) || had_countries != self.countries.value.is_some();
+        let all = touched.contains(&About::Lists) || had_data != self.has_data();
         if all {
             let all = self.files.keys().cloned().collect();
             changes.extend(self.compile(&all, &touched));
         } else {
             changes.extend(self.compile(&touched, &touched));
         }
-        (!changes.is_empty() || new_countries).then(|| (self.ruleset(), changes))
+        (!changes.is_empty() || new_data).then(|| (self.ruleset(), changes))
+    }
+
+    /// Whether there are countries, and each of the address lists.
+    fn has_data(&self) -> (bool, [bool; 3]) {
+        let lists = self.reputation.each_ref().map(|list| list.value.is_some());
+        (self.countries.value.is_some(), lists)
+    }
+
+    /// What is wrong with the data files.
+    fn data_problems(&self) -> Vec<Change> {
+        let lists = self.reputation.iter().map(|list| &list.report);
+        std::iter::once(&self.countries.report)
+            .chain(lists)
+            .filter_map(|report| report.error.clone().map(Change::Problem))
+            .collect()
     }
 
     fn lost(&mut self, problem: String) -> Option<(Ruleset, Vec<Change>)> {
@@ -634,10 +717,10 @@ impl Store {
     /// not in `touched` only a different outcome is a change.
     fn compile(&mut self, which: &BTreeSet<About>, touched: &BTreeSet<About>) -> Vec<Change> {
         let mut changes = Vec::new();
+        let (countries, reputation) = self.has_data();
         // In order, the lists come first: the others refer to them.
         for about in which {
             let lists = self.lists();
-            let countries = self.countries.value.is_some();
             let Some(file) = self.files.get_mut(about) else {
                 continue;
             };
@@ -645,8 +728,12 @@ impl Store {
                 let policy = match &says {
                     Says::Lists(_) => None,
                     Says::Rules(config) => {
-                        let lists = &lists;
-                        Some(Arc::new(Policy::new(config, &Data { lists, countries })?))
+                        let data = Data {
+                            lists: &lists,
+                            countries,
+                            reputation,
+                        };
+                        Some(Arc::new(Policy::new(config, &data)?))
                     }
                 };
                 Ok((says, policy))
@@ -696,11 +783,13 @@ impl Store {
     fn ruleset(&self) -> Ruleset {
         let mut ruleset = Ruleset {
             countries: self.countries.value.clone(),
+            reputation: self.reputation.each_ref().map(|list| list.value.clone()),
             report: Report {
                 files: Vec::with_capacity(self.files.len()),
                 unused: self.unused.clone(),
                 problem: self.problem.clone(),
                 countries: self.countries.report.clone(),
+                reputation: self.reputation.each_ref().map(|list| list.report.clone()),
             },
             ..Ruleset::default()
         };

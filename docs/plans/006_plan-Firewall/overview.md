@@ -64,6 +64,7 @@ waf:                     # solo vhosts/
   core:
     action: block
     rules: { SizeRestrictions_BODY: count, NoUserAgent_HEADER: disabled }
+  except: [list:ufficio] # chi il WAF non guarda; anche in un path
 rate-limit: { requests: 300, per: 1m, except: [list:ufficio] }
 ban: { after: 20, within: 10m, for: 1h, except: [list:ufficio] }
 ```
@@ -102,13 +103,13 @@ Una chiave fuori posto è un errore, mai ignorata.
 | D16 | WAF: nomi e azioni di AWS. `block` su un set usa l'azione consigliata da AWS per ogni regola: quelle che AWS tiene in `count` restano in `count` finché non sono nominate una per una. | stesso comportamento di AWS |
 | D17 | Modelli presi da OWASP CRS (Apache-2.0), livello di paranoia 1, più firme pubbliche per i CVE recenti. Generati da uno script e **versionati nel repository**; il CRS non viene mai scaricato a runtime. | riproducibilità e revisione umana della diff |
 | D18 | **Mai `RegexSet`, mai Unicode nelle regex, cache DFA limitata.** Misurato: 8 KiB binari passano da 8,5 ms a 0,1 ms. | il WAF non deve diventare esso stesso il punto debole |
-| D19 | Body: si guardano i primi 8 KiB. In `block` sono trattenuti finché non sono giudicati; dopo 500 ms senza nuovi byte quelli ricevuti sono giudicati e inoltrati. In `count` nulla è trattenuto. `Expect: 100-continue` ricevuto mentre si trattiene ⇒ risponde bore. | un upload lento o in streaming non deve bloccarsi |
+| D19 | Body: si guardano i primi 8 KiB. In `block` sono trattenuti finché non sono giudicati; dopo 500 ms senza nuovi byte quelli ricevuti passano, ma **l'ultimo pezzo solo dopo il giudizio**: il backend non ha mai una richiesta intera che il WAF rifiuta. In `count` nulla è trattenuto. Con `Expect: 100-continue` la testa passa subito: chi aspetta una parola dal backend la riceve. | un upload lento o in streaming non deve bloccarsi |
 | D20 | Eventi aggregati per (IP, componente, richiesta, regola, esito). Tetti: 5.000 righe in memoria, 200 per IP, coda verso disco limitata. Oltre il tetto si perde dettaglio, mai i conteggi. | un attacco non deve riempire memoria o disco |
 | D21 | `--firewall-log DIR` scrive `firewall.log` (JSON Lines, 5 file da 20 MB) e lo rilegge all'avvio. Path senza query; mai header di autorizzazione o contenuti. | storico dopo un riavvio, senza segreti |
 | D22 | Dashboard e API in sola lettura. | un token admin rubato non può spegnere il firewall |
 | D23 | Paesi: DB-IP Lite (CC BY 4.0, con attribuzione), incluso nell'immagine Docker e aggiornabile. | gratuito, senza account, ridistribuibile |
 | D24 | Liste IP: IPsum (Unlicense) incluso. Spamhaus DROP **non** ridistribuito (i suoi termini non lo concedono): lo scarica il server dell'utente con `bore firewall update`. | rispetto delle licenze |
-| D25 | `AWSManagedIPDDoSList`: non esiste una lista pubblica equivalente e affidabile. La regola funziona solo se l'amministratore fornisce `reputation/ddos.txt`; nominarla esplicitamente senza il file è un errore. | meglio dirlo che simularla |
+| D25 | Le tre regole di `ip-reputation` leggono `reputation/attackers.txt`, `scanners.txt` e `ddos.txt`, prima dalla cartella e poi da `--firewall-data`. Per la terza non esiste una lista pubblica equivalente e affidabile: funziona solo se l'amministratore fornisce il file. Nominare una regola senza la sua lista, o il set senza nessuna lista, è un errore. | meglio dirlo che simularla |
 | D26 | `Host_localhost_HEADER` e `ApacheMod_HTTP2` non hanno codice: la prima non può accadere (il vhost è scelto dall'`Host`, un altro nome riceve `421`), la seconda riguarda HTTP/2, che i vhost non parlano. Compaiono come «coperta da bore». | niente codice irraggiungibile |
 | D27 | Ban e rate limit sono per componente e per sorgente (IPv4, o /64 IPv6). Un ban si toglie con `except`, modificando il file o riavviando. | stessa unità di `--max-conns-per-ip` |
 

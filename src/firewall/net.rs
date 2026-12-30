@@ -53,6 +53,28 @@ impl Network {
         }
     }
 
+    /// Whether one of the two is inside the other: they are never half over each
+    /// other.
+    pub(crate) fn overlaps(&self, other: &Network) -> bool {
+        match (*self, *other) {
+            (
+                Network::V4 { first, prefix },
+                Network::V4 {
+                    first: other,
+                    prefix: width,
+                },
+            ) => (first ^ other) & mask32(prefix.min(width)) == 0,
+            (
+                Network::V6 { first, prefix },
+                Network::V6 {
+                    first: other,
+                    prefix: width,
+                },
+            ) => (first ^ other) & mask128(prefix.min(width)) == 0,
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip.to_canonical()) {
@@ -149,8 +171,7 @@ impl NetworkSet {
     }
 
     /// How many separate networks there are, nested ones not counted.
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.v4.len() + self.v6.len()
     }
 }
@@ -198,6 +219,28 @@ mod tests {
             ("::ffff:0:0/96", "0.0.0.0/0"),
         ] {
             assert_eq!(net(written).to_string(), shown, "{written}");
+        }
+    }
+
+    #[test]
+    fn networks_overlap_when_one_is_inside_the_other() {
+        for (one, other, expected) in [
+            ("10.0.0.0/8", "10.1.2.0/24", true),
+            ("10.0.0.0/8", "10.0.0.0/8", true),
+            ("0.0.0.0/0", "8.8.8.8", true),
+            ("1.2.3.4", "1.2.3.4", true),
+            ("1.2.3.4", "1.2.3.5", false),
+            ("10.0.0.0/8", "11.0.0.0/8", false),
+            ("192.168.0.0/17", "192.168.128.0/17", false),
+            ("fc00::/7", "fd00:ec2::254", true),
+            ("::/0", "::1", true),
+            ("fe80::/10", "fec0::/10", false),
+            // The two families are apart, also at their widest.
+            ("0.0.0.0/0", "::/0", false),
+        ] {
+            let (one, other) = (net(one), net(other));
+            assert_eq!(one.overlaps(&other), expected, "{one} {other}");
+            assert_eq!(other.overlaps(&one), expected, "{other} {one}");
         }
     }
 

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::firewall::Visit;
+use crate::firewall::{BodyCheck, Visit};
 use crate::http_framing::{
     framing, request_line, Framer, Framing, RequestLine, State, MAX_HEAD, MAX_WAITING,
 };
@@ -131,9 +131,19 @@ impl Exchange {
         self.responded.notified().await;
     }
 
+    /// Only the first reason counts.
     pub(crate) fn end(&self, end: End) {
-        self.lock().end = Some(end);
+        self.lock().end.get_or_insert(end);
         self.ended.notify_one();
+    }
+
+    /// The backend will not get the rest of the last request, so it is not going
+    /// to answer it, unless it already did: then nobody else may.
+    fn withdraw_last(&self) {
+        let mut state = self.lock();
+        if state.waiting.pop_back().is_none() {
+            state.end = Some(End::Finished);
+        }
     }
 
     /// Resolves when no more requests will come and all have been answered.
@@ -261,6 +271,7 @@ impl RequestRules {
         let mut host = None;
         let mut encoded = false;
         let mut upgrade = None;
+        let mut expects = false;
         for (name, value) in header_lines(head) {
             // RFC 9112 §5.2: a folded line is refused, since backends disagree
             // on which header it belongs to.
@@ -287,6 +298,8 @@ impl RequestRules {
                 // HTTP/2 without TLS would carry requests nothing here reads.
                 let h2c = value.windows(3).any(|w| w.eq_ignore_ascii_case(b"h2c"));
                 upgrade = Some(upgrade == Some(false) || h2c).map(|h2c| !h2c);
+            } else if name.eq_ignore_ascii_case(b"expect") {
+                expects = true;
             }
         }
         if !self.names_this_host(host.ok_or(BAD_REQUEST)?) || !self.targets_this_host(&line)? {
@@ -302,6 +315,7 @@ impl RequestRules {
             framing,
             switches: upgrade == Some(true) || line.method == b"CONNECT",
             h2c: upgrade == Some(false),
+            expects,
         })
     }
 
@@ -384,6 +398,8 @@ struct Checked<'h> {
     switches: bool,
     /// Asks for HTTP/2 without TLS, which is not passed on.
     h2c: bool,
+    /// Its body comes only if the backend, having seen the head, wants it.
+    expects: bool,
 }
 
 // ─── The gate ────────────────────────────────────────────────────────────────
@@ -408,7 +424,26 @@ pub(crate) struct RequestGate<'a> {
     /// The last request asked for a protocol switch.
     switching: bool,
     tunnel: bool,
+    /// The current request, while the firewall looks at its body.
+    inspected: Option<Inspected>,
 }
+
+/// A request whose body the firewall looks at. When it may be refused for that,
+/// the backend does not see it before, or at least never sees it whole: half a
+/// request does nothing.
+struct Inspected {
+    check: BodyCheck,
+    /// What the backend has not got: the head, then the body as it came.
+    held: Vec<u8>,
+    /// Of the request, until the backend gets its head.
+    method: Option<Method>,
+    /// Nothing is held any more but the end.
+    passing: bool,
+}
+
+/// Most bytes that wait for the firewall. It looks at far fewer: only chunks of
+/// a byte or two, dressed up to be long, could make them this many.
+const MAX_HELD: usize = 4 * MAX_HEAD;
 
 impl<'a> RequestGate<'a> {
     pub(crate) fn new(rules: &'a RequestRules, exchange: &'a Exchange) -> Self {
@@ -418,6 +453,7 @@ impl<'a> RequestGate<'a> {
             exchange,
             switching: false,
             tunnel: false,
+            inspected: None,
         }
     }
 
@@ -426,15 +462,25 @@ impl<'a> RequestGate<'a> {
         self.framer.state != State::Head || !self.framer.head.is_empty()
     }
 
+    /// The visitor is waited for with a request in hand, that the backend does
+    /// not know of.
+    pub(crate) fn is_holding(&self) -> bool {
+        self.inspected.as_ref().is_some_and(|one| !one.passing)
+    }
+
     /// What to forward of `input`, which is advanced past what was judged: a
     /// slice of it when it is all body (never copied), else the assembly in
-    /// `scratch`.
+    /// `scratch`. An empty `input` means that nothing comes for now: what is
+    /// held is let go.
     pub(crate) fn feed<'s, 'i: 's>(
         &mut self,
         input: &mut &'i [u8],
         scratch: &'s mut Vec<u8>,
     ) -> (&'s [u8], Verdict) {
         scratch.clear();
+        if input.is_empty() {
+            self.let_go(scratch);
+        }
         while !input.is_empty() {
             if self.tunnel {
                 let bytes = std::mem::take(input);
@@ -448,12 +494,22 @@ impl<'a> RequestGate<'a> {
                     verdict => return (scratch, verdict),
                 }
             } else {
-                let used = self.framer.skip(input);
+                let inspected = &mut self.inspected;
+                let used = self.framer.skip_with(input, |body| {
+                    if let Some(inspected) = inspected {
+                        inspected.check.take(body);
+                    }
+                });
                 if self.framer.state == State::Opaque {
                     return (scratch, Verdict::Refuse(BAD_REQUEST));
                 }
                 let (body, rest) = input.split_at(used);
                 *input = rest;
+                match self.inspect(body, scratch) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(status) => return (scratch, Verdict::Refuse(status)),
+                }
                 if scratch.is_empty() && rest.is_empty() {
                     return (body, Verdict::Continue);
                 }
@@ -499,35 +555,109 @@ impl<'a> RequestGate<'a> {
             Ok(checked) => checked,
             Err(status) => return Verdict::Refuse(status),
         };
-        if let Some(visit) = &self.rules.visit {
-            if let Err(status) = visit.request(&head) {
-                return Verdict::Refuse(status);
-            }
-        }
+        let check = match self.rules.visit.as_ref().map(|visit| visit.request(&head)) {
+            Some(Ok(check)) => check,
+            Some(Err(status)) => return Verdict::Refuse(status),
+            None => None,
+        };
         self.switching = checked.switches;
         self.framer.state = match checked.framing {
             Framing::Length(n) if n > 0 => State::Body(n),
             Framing::Chunked => State::ChunkSize,
             _ => State::Head,
         };
+        let method = match checked.method {
+            b"HEAD" => Method::Head,
+            b"CONNECT" => Method::Connect,
+            _ => Method::Other,
+        };
+        let head = self.rules.rewrite(&head, &checked);
+        // Without a body there is nothing to look at.
+        let Some(check) = check.filter(|_| self.framer.state != State::Head) else {
+            self.expect_answer(method);
+            out.extend_from_slice(&head);
+            return Verdict::Continue;
+        };
+        self.inspected = Some(Inspected {
+            // Whoever waits for a word of the backend gets it.
+            passing: checked.expects || !check.may_refuse(),
+            check,
+            held: head,
+            method: Some(method),
+        });
+        if !self.is_holding() {
+            self.let_go(out);
+        }
+        Verdict::Continue
+    }
+
+    /// The backend is about to get a request.
+    fn expect_answer(&self, method: Method) {
         let mut state = self.exchange.lock();
         // Nobody answers, in order, once the responses are not followed.
         if state.followed {
-            state.waiting.push_back(match checked.method {
-                b"HEAD" => Method::Head,
-                b"CONNECT" => Method::Connect,
-                _ => Method::Other,
-            });
+            state.waiting.push_back(method);
         }
-        drop(state);
-        out.extend_from_slice(&self.rules.rewrite(&head, &checked));
-        Verdict::Continue
+    }
+
+    /// Give up holding: the backend gets what there is, the check waits for the
+    /// rest.
+    fn let_go(&mut self, out: &mut Vec<u8>) {
+        if let Some(inspected) = &mut self.inspected {
+            inspected.passing = true;
+            out.append(&mut inspected.held);
+            if let Some(method) = inspected.method.take() {
+                self.expect_answer(method);
+            }
+        }
+    }
+
+    /// Whether `body`, already taken by the check, goes to the backend now.
+    fn inspect(&mut self, body: &[u8], out: &mut Vec<u8>) -> Result<bool, &'static str> {
+        let ended = self.framer.state == State::Head;
+        let Some(inspected) = &mut self.inspected else {
+            return Ok(true);
+        };
+        if ended || inspected.check.is_complete() {
+            self.judge(out)?;
+            return Ok(true);
+        }
+        if inspected.passing {
+            return Ok(true);
+        }
+        inspected.held.extend_from_slice(body);
+        if inspected.held.len() > MAX_HELD {
+            return Err(BAD_REQUEST);
+        }
+        Ok(false)
+    }
+
+    /// Ask the firewall about the body it was shown, and let the request go if
+    /// it agrees.
+    fn judge(&mut self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let Some(mut inspected) = self.inspected.take() else {
+            return Ok(());
+        };
+        if let Some(visit) = &self.rules.visit {
+            if let Err(status) = visit.body(inspected.check) {
+                if inspected.method.is_none() {
+                    self.exchange.withdraw_last();
+                }
+                return Err(status);
+            }
+        }
+        out.append(&mut inspected.held);
+        if let Some(method) = inspected.method {
+            self.expect_answer(method);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::firewall::{admit, Firewall, Kind, Target};
 
     const HOST: &str = "app.b.test";
 
@@ -842,6 +972,162 @@ mod tests {
         assert_eq!((verdict, left), (Verdict::Await, FIRST.len()));
         respond(&exchange, 200);
         assert_eq!(feed(&mut gate, FIRST.as_bytes()).1, Verdict::Continue);
+    }
+
+    /// The rules of `plain`, with a firewall.
+    fn guarded(firewall: &str) -> (tempfile::TempDir, RequestRules) {
+        let dir = tempfile::tempdir().unwrap();
+        let firewall = Firewall::still(dir.path(), &[("vhosts/app.yml", firewall)]);
+        let target = Target::new(Kind::Vhost, "app");
+        let peer = "203.0.113.7:4321".parse().unwrap();
+        let visit = admit(Some(&Arc::new(firewall)), target, peer, None, b"").unwrap();
+        (dir, plain().guarded_by(visit))
+    }
+
+    const BLOCK: &str = "waf: {core: {action: block, rules: {
+        NoUserAgent_HEADER: disabled, SizeRestrictions_BODY: count}}}";
+    const FORBIDDEN: Verdict = Verdict::Refuse("403 Forbidden");
+    const ATTACK: &str = "q=<script>alert(1)</script>";
+
+    fn post(body: &str) -> String {
+        let length = body.len();
+        format!("POST / HTTP/1.1\r\nHost: app.b.test\r\nContent-Length: {length}\r\n\r\n{body}")
+    }
+
+    fn post_chunks(chunks: &[&str]) -> String {
+        let mut text = "POST / HTTP/1.1\r\nHost: app.b.test\r\n".to_string();
+        text += "Transfer-Encoding: chunked\r\n\r\n";
+        for chunk in chunks {
+            text += &format!("{:x};x=<script>\r\n{chunk}\r\n", chunk.len());
+        }
+        text + "0\r\nTrailer: 1\r\n\r\n"
+    }
+
+    /// Of a request that is refused for its body, the backend gets nothing.
+    #[test]
+    fn a_body_is_held_until_the_firewall_has_seen_it() {
+        let (_dir, rules) = guarded(BLOCK);
+        let (some, lots) = ("a".repeat(5_000), "a".repeat(50_000));
+        for attack in [
+            post(ATTACK),
+            post(&format!("{some}{ATTACK}")),
+            post(&format!("{some}{ATTACK}{lots}")),
+            post_chunks(&[ATTACK]),
+            post_chunks(&["q=<scr", "ipt>al", "ert(1)</script>"]),
+            post_chunks(&[&some, ATTACK, &lots]),
+        ] {
+            let (out, verdict) = run(&rules, format!("{FIRST}{attack}{FIRST}").as_bytes());
+            assert_eq!((out.as_str(), verdict), (FIRST, FORBIDDEN));
+        }
+    }
+
+    /// Whatever is held and looked at, the backend gets what the visitor sent.
+    #[test]
+    fn an_honest_body_arrives_as_it_was() {
+        let (some, lots) = ("a".repeat(5_000), "a".repeat(50_000));
+        let window = "b".repeat(8 * 1024);
+        // Not looked at that far.
+        let late = format!("{window}{ATTACK}");
+        let honest = [
+            post("q=hello"),
+            post(""),
+            post(&lots),
+            post(&window),
+            post(&late),
+            post_chunks(&["q=", "hello"]),
+            post_chunks(&[&some, &some, &lots]),
+            post_chunks(&[&window]),
+            post_chunks(&[]),
+        ];
+        let all = honest.map(|request| request + FIRST).concat();
+        for firewall in [BLOCK, "waf: {core: count}", "allow: [any]"] {
+            let (_dir, rules) = guarded(firewall);
+            assert!(run(&rules, all.as_bytes()) == (all.clone(), Verdict::Continue));
+        }
+        // Not even an attack is, when it is only counted.
+        for firewall in ["waf: {core: count}", "mode: monitor\nwaf: {core: block}"] {
+            let (_dir, rules) = guarded(firewall);
+            let attack = post(ATTACK) + &post_chunks(&[ATTACK]) + FIRST;
+            assert_eq!(run(&rules, attack.as_bytes()), (attack, Verdict::Continue));
+        }
+    }
+
+    /// A visitor that stops is not kept waiting, and never gets a whole request
+    /// past the firewall.
+    #[test]
+    fn a_slow_body_passes_but_for_its_end() {
+        let (_dir, rules) = guarded(BLOCK);
+        for (attack, answered) in [
+            (post(ATTACK), false),
+            (post(ATTACK), true),
+            (post_chunks(&[ATTACK]), false),
+        ] {
+            let attack = attack.as_bytes();
+            let exchange = Exchange::new();
+            let mut gate = RequestGate::new(&rules, &exchange);
+            let (start, end) = attack.split_at(attack.len() - 10);
+            let (start, middle) = start.split_at(start.len() - 10);
+            let nothing = (Vec::new(), Verdict::Continue, 0);
+            assert_eq!(feed(&mut gate, start), nothing);
+            assert!(gate.is_holding() && gate.mid_message());
+            assert!(exchange.lock().waiting.is_empty(), "nobody is to answer");
+
+            let pause = feed(&mut gate, b"");
+            assert_eq!(pause, (start.to_vec(), Verdict::Continue, 0));
+            assert!(!gate.is_holding() && gate.mid_message());
+            assert_eq!(exchange.lock().waiting.len(), 1);
+            let next = feed(&mut gate, middle);
+            assert_eq!(next, (middle.to_vec(), Verdict::Continue, 0));
+            assert_eq!(feed(&mut gate, b""), nothing);
+
+            if answered {
+                respond(&exchange, 413);
+            }
+            assert_eq!(feed(&mut gate, end), (Vec::new(), FORBIDDEN, 0));
+            exchange.end(End::Refused("403 Forbidden"));
+            // Two answers to one request would be read as the answer to another.
+            let expected = match answered {
+                true => End::Finished,
+                false => End::Refused("403 Forbidden"),
+            };
+            let state = exchange.lock();
+            assert!(state.waiting.is_empty());
+            assert_eq!(state.end, Some(expected));
+        }
+    }
+
+    /// Who asks the backend before sending a body is not answered by silence.
+    #[test]
+    fn a_body_that_waits_for_a_word_is_not_held() {
+        let expect = "Expect: 100-continue\r\nContent-Length";
+        let attack = post(ATTACK).replace("Content-Length", expect);
+        let (head, body) = attack.split_at(attack.len() - ATTACK.len());
+        let (_dir, rules) = guarded(BLOCK);
+        let exchange = Exchange::new();
+        let mut gate = RequestGate::new(&rules, &exchange);
+        let first = feed(&mut gate, head.as_bytes());
+        assert_eq!(first, (head.into(), Verdict::Continue, 0));
+        assert_eq!(exchange.lock().waiting.len(), 1);
+        assert_eq!(feed(&mut gate, body.as_bytes()), (Vec::new(), FORBIDDEN, 0));
+        assert!(exchange.lock().waiting.is_empty());
+    }
+
+    /// Chunks of a byte, dressed up to be long, do not fill the memory.
+    #[test]
+    fn what_is_held_has_a_limit() {
+        let (_dir, rules) = guarded(BLOCK);
+        let head = post_chunks(&[]);
+        let head = head.trim_end_matches("0\r\nTrailer: 1\r\n\r\n");
+        let chunk = format!("1;{}\r\na\r\n", "x".repeat(1_000));
+        let exchange = Exchange::new();
+        let mut gate = RequestGate::new(&rules, &exchange);
+        assert_eq!(feed(&mut gate, head.as_bytes()).1, Verdict::Continue);
+        let mut sent = 0;
+        while feed(&mut gate, chunk.as_bytes()).1 == Verdict::Continue {
+            sent += chunk.len();
+            assert!(sent <= MAX_HELD);
+        }
+        assert!(exchange.lock().waiting.is_empty());
     }
 
     /// Whose turn it is decides whether silence ends the connection.

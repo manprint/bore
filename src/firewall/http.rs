@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::config::{Kind, Mode};
 use super::events::{printable, Outcome, Target};
 use super::guard::Guarded;
-use super::policy::{Policy, Refusal};
+use super::policy::{Policy, Source};
 use super::store::Ruleset;
+use super::waf::catalog::Action;
+use super::waf::{BodyOf, Checks, Finding, BODY_WINDOW};
 use super::Firewall;
 use crate::http_framing::request_line;
 use crate::http_requests::header_lines;
@@ -30,7 +32,43 @@ struct State {
     /// The last request that was let in: asked about again when rules change.
     last: Option<Asked>,
     /// It has been judged before its time, and is about to come by again.
-    ahead: bool,
+    ahead: Option<Admitted>,
+}
+
+/// What is left to look at of a request that was let in.
+type Admitted = Option<BodyCheck>;
+
+/// The body of a request, for the WAF rules that look at it: its beginning is
+/// put aside here while it goes by.
+pub(crate) struct BodyCheck {
+    waf: Arc<Checks>,
+    of: BodyOf,
+    text: Vec<u8>,
+    /// It goes on after what is looked at.
+    more: bool,
+    may_refuse: bool,
+    /// Of the answer to who is refused.
+    status: u16,
+}
+
+impl BodyCheck {
+    /// The request may be refused for its body, which the backend must not have
+    /// whole before that is known.
+    pub(crate) fn may_refuse(&self) -> bool {
+        self.may_refuse
+    }
+
+    /// Everything that is looked at has come.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.more
+    }
+
+    pub(crate) fn take(&mut self, payload: &[u8]) {
+        let room = BODY_WINDOW - self.text.len();
+        self.more |= payload.len() > room;
+        self.text
+            .extend_from_slice(&payload[..payload.len().min(room)]);
+    }
 }
 
 struct Asked {
@@ -71,9 +109,9 @@ pub(crate) fn admit(
         state: Mutex::default(),
     };
     if head_len(head).is_some() {
-        visit.request(head)?;
+        let admitted = visit.request(head)?;
         // The gate of a vhost sees this request again.
-        visit.state().ahead = is_vhost;
+        visit.state().ahead = is_vhost.then_some(admitted);
     } else if !is_vhost && visit.has_rules() {
         // The part that is missing may say who the visitor is.
         return Err(status_line(431));
@@ -93,9 +131,9 @@ impl Visit {
 
     /// Judge a complete request head. The error is the status line of the
     /// answer.
-    pub(crate) fn request(&self, head: &[u8]) -> Result<(), &'static str> {
-        if std::mem::take(&mut self.state().ahead) {
-            return Ok(());
+    pub(crate) fn request(&self, head: &[u8]) -> Result<Admitted, &'static str> {
+        if let Some(admitted) = self.state().ahead.take() {
+            return Ok(admitted);
         }
         let (method, target) = request_line(head)
             .map(|line| (line.method, line.target))
@@ -106,27 +144,114 @@ impl Visit {
             target: target.into(),
         };
         let rules = self.firewall.rules();
+        let mut admitted = None;
         if let Some(policy) = rules.of(self.target.kind, &self.target.name) {
-            self.judge(policy, &rules, &asked)?;
+            admitted = self.judge(policy, &rules, &asked, head)?;
         }
         self.state().last = Some(asked);
+        Ok(admitted)
+    }
+
+    fn judge(
+        &self,
+        policy: &Policy,
+        rules: &Ruleset,
+        asked: &Asked,
+        head: &[u8],
+    ) -> Result<Admitted, &'static str> {
+        let source = rules.source(asked.ip);
+        let applying = match policy.judge(&source, &asked.target) {
+            Ok(applying) => applying,
+            Err(refusal) => {
+                let rule = refusal.rule;
+                let (outcome, verdict) = match policy.mode {
+                    Mode::Enforce => (Outcome::Blocked, Err(status_line(refusal.status))),
+                    Mode::Monitor => (Outcome::WouldBlock, Ok(None)),
+                };
+                tracing::debug!(
+                    ip = %source.ip, target = ?self.target, %rule, ?outcome, "firewall"
+                );
+                self.firewall
+                    .record(&self.target, &source, &asked.shown(), rule, outcome);
+                return verdict;
+            }
+        };
+        let Some(waf) = applying.waf(&source) else {
+            return Ok(None);
+        };
+        let met = waf.head(
+            head,
+            &applying.readings,
+            |list| rules.is_listed(list, source.ip),
+            policy.mode == Mode::Monitor,
+        );
+        let status = applying.status();
+        if self.is_refused_for(&met.rules, policy.mode, &source, asked) {
+            return Err(status_line(status));
+        }
+        Ok(met.body.map(|of| BodyCheck {
+            may_refuse: policy.mode == Mode::Enforce && waf.may_block(&of),
+            waf,
+            of,
+            text: Vec::new(),
+            more: false,
+            status,
+        }))
+    }
+
+    /// Judge the body of the last request, of which `check` has taken all there
+    /// is to look at. The error is the status line of the answer.
+    pub(crate) fn body(&self, check: BodyCheck) -> Result<(), &'static str> {
+        let rules = self.firewall.rules();
+        let state = self.state();
+        // The file may have changed, or gone, since the request came in.
+        let policy = rules.of(self.target.kind, &self.target.name);
+        let (Some(policy), Some(asked)) = (policy, &state.last) else {
+            return Ok(());
+        };
+        let mode = if check.may_refuse {
+            policy.mode
+        } else {
+            Mode::Monitor
+        };
+        let every = mode == Mode::Monitor;
+        let found = check.waf.body(&check.of, &check.text, check.more, every);
+        if self.is_refused_for(&found, mode, &rules.source(asked.ip), asked) {
+            return Err(status_line(check.status));
+        }
         Ok(())
     }
 
-    fn judge(&self, policy: &Policy, rules: &Ruleset, asked: &Asked) -> Result<(), &'static str> {
-        let source = rules.source(asked.ip);
-        let Some(refusal) = policy.judge(&source, &asked.target) else {
-            return Ok(());
-        };
-        let rule = refusal.rule;
-        let (outcome, verdict) = match policy.mode {
-            Mode::Enforce => (Outcome::Blocked, Err(status_line(refusal.status))),
-            Mode::Monitor => (Outcome::WouldBlock, Ok(())),
-        };
-        tracing::debug!(ip = %source.ip, target = ?self.target, %rule, ?outcome, "firewall");
-        self.firewall
-            .record(&self.target, &source, &asked.shown(), rule, outcome);
-        verdict
+    /// Take note of the WAF rules that a request meets, and tell whether one of
+    /// them refuses it.
+    fn is_refused_for(
+        &self,
+        found: &[Finding],
+        mode: Mode,
+        source: &Source,
+        asked: &Asked,
+    ) -> bool {
+        let mut refused = false;
+        for (at, one) in found.iter().enumerate() {
+            // A rule counts once, whatever the patterns.
+            if found[..at].iter().any(|before| before.rule == one.rule) {
+                continue;
+            }
+            let outcome = match (one.action, mode) {
+                (Action::Block, Mode::Enforce) => Outcome::Blocked,
+                (Action::Block, Mode::Monitor) => Outcome::WouldBlock,
+                _ => Outcome::Counted,
+            };
+            refused |= outcome == Outcome::Blocked;
+            tracing::debug!(
+                ip = %source.ip, target = ?self.target, rule = one.rule.rule().name,
+                crs = one.pattern, found = ?one.quote, ?outcome, "firewall"
+            );
+            let rule = one.rule.label();
+            self.firewall
+                .record(&self.target, source, &asked.shown(), rule, outcome);
+        }
+        refused
     }
 
     /// The stream of this visitor, for whoever takes it over.
@@ -160,11 +285,12 @@ impl Visit {
         if policy.mode == Mode::Monitor {
             return false;
         }
-        let Some(Refusal { rule, .. }) = policy.judge(&source, &asked.target) else {
+        let Err(refusal) = policy.judge(&source, &asked.target) else {
             return false;
         };
+        let (rule, shown) = (refusal.rule, asked.shown());
         self.firewall
-            .record(&self.target, &source, &asked.shown(), rule, Outcome::Closed);
+            .record(&self.target, &source, &shown, rule, Outcome::Closed);
         true
     }
 
@@ -235,6 +361,110 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    /// A visit to the vhost `app`, whose rules are `rules`.
+    fn visit(rules: &str) -> (tempfile::TempDir, Arc<Firewall>, Arc<Visit>) {
+        let dir = tempfile::tempdir().unwrap();
+        let firewall = Arc::new(Firewall::still(dir.path(), &[("vhosts/app.yml", rules)]));
+        let peer = "1.2.3.4:5678".parse().unwrap();
+        let target = Target::new(Kind::Vhost, "app");
+        let visit = admit(Some(&firewall), target, peer, None, b"").unwrap();
+        (dir, firewall, visit.unwrap())
+    }
+
+    fn post(headers: &str) -> Vec<u8> {
+        format!("POST /x HTTP/1.1\r\nHost: app\r\nUser-Agent: x\r\n{headers}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn of_a_body_only_the_beginning_is_put_aside() {
+        let (_dir, _firewall, visit) = visit("waf: {core: block}");
+        let mut check = visit.request(&post("Transfer-Encoding: chunked\r\n"));
+        let check = check.as_mut().unwrap().as_mut().unwrap();
+        assert!(check.may_refuse());
+        check.take(&[b'a'; BODY_WINDOW - 1]);
+        check.take(b"b");
+        // It may end here.
+        assert!(!check.is_complete());
+        check.take(b"");
+        assert!(!check.is_complete());
+        check.take(b"c");
+        assert!(check.is_complete());
+        check.take(&[b'd'; 100_000]);
+        assert_eq!(check.text.len(), BODY_WINDOW);
+        assert_eq!(check.text.last(), Some(&b'b'));
+    }
+
+    /// What a body is refused for, and what is written about it.
+    #[test]
+    fn a_body_is_judged_by_the_rules_of_its_request() {
+        let attack = b"q=<script>alert(1)</script>";
+        let block = "waf: {core: block}\npaths: [{path: /x, status: 404, deny: [9.9.9.9]}]";
+        for (rules, may_refuse, status, outcome) in [
+            ("waf: {core: block}", true, Err("403 Forbidden"), "blocked"),
+            (block, true, Err("404 Not Found"), "blocked"),
+            ("waf: {core: count}", false, Ok(()), "counted"),
+            (
+                "mode: monitor\nwaf: {core: block}",
+                false,
+                Ok(()),
+                "would-block",
+            ),
+        ] {
+            let (_dir, firewall, visit) = visit(rules);
+            let head = post("Content-Length: 27\r\n");
+            let mut check = visit.request(&head).unwrap().unwrap();
+            assert_eq!(check.may_refuse(), may_refuse, "{rules}");
+            check.take(attack);
+            assert_eq!(visit.body(check), status, "{rules}");
+            let rows = firewall.events_view(&Default::default());
+            let rows = serde_json::to_value(rows).unwrap()["rows"].clone();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{rules}: {rows}");
+            assert_eq!(rows[0]["outcome"], outcome, "{rules}");
+            assert_eq!(rows[0]["rule"], "CrossSiteScripting_BODY", "{rules}");
+            assert_eq!(rows[0]["request"], "POST /x", "{rules}");
+        }
+        // Nothing to say about an honest one, nor about who is left out.
+        for (rules, body) in [
+            ("waf: {core: block}", &b"q=hello"[..]),
+            ("waf: {core: block, except: [1.2.3.4]}", attack),
+        ] {
+            let (_dir, firewall, visit) = visit(rules);
+            let check = visit.request(&post("Content-Length: 27\r\n")).unwrap();
+            if let Some(mut check) = check {
+                check.take(body);
+                assert_eq!(visit.body(check), Ok(()), "{rules}");
+            }
+            let rows = firewall.events_view(&Default::default());
+            assert_eq!(serde_json::to_value(rows).unwrap()["found"], 0, "{rules}");
+        }
+    }
+
+    /// The rules may change while a body is on its way.
+    #[test]
+    fn a_file_that_goes_away_takes_its_waf_with_it() {
+        let (dir, firewall, visit) = visit("waf: {core: block}");
+        let check = |visit: &Visit| {
+            let mut check = visit
+                .request(&post("Content-Length: 27\r\n"))
+                .unwrap()
+                .unwrap();
+            check.take(b"<script>alert(1)</script>");
+            check
+        };
+        let (monitored, gone) = (check(&visit), check(&visit));
+        let rules = |firewall: Firewall| firewall.rules();
+        let monitor = [("vhosts/app.yml", "mode: monitor\nwaf: {core: block}")];
+        firewall
+            .rules
+            .send_replace(rules(Firewall::still(dir.path(), &monitor)));
+        assert_eq!(visit.body(monitored), Ok(()));
+        std::fs::remove_file(dir.path().join("vhosts/app.yml")).unwrap();
+        firewall
+            .rules
+            .send_replace(rules(Firewall::still(dir.path(), &[])));
+        assert_eq!(visit.body(gone), Ok(()));
     }
 
     #[test]

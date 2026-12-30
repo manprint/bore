@@ -8,7 +8,7 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 | F1 | fatto | "server-side rules" | motore in `src/firewall/`, 90 test unitari |
 | F2 | fatto | "server-side rules" | `tests/firewall_test.rs` (18), `tests/firewall_ssh_test.rs` (5) |
 | F3 | fatto | "dashboard section" | API `firewall`, `/events`, `/summary`, `/check`; pannello `panels/firewall.js`; scudo nelle altre tabelle |
-| F4 | da fare | | |
+| F4 | fatto | "web application firewall" | 46 regole in `src/firewall/waf/`; test del CRS, attacchi per regola, richieste oneste; body in `RequestGate`; `scripts/perf/firewall_bench.sh` |
 | F5 | da fare | | |
 | F6 | da fare | | |
 | F7 | da fare | | |
@@ -29,6 +29,18 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
 - DB-IP Lite: mensile, `dbip-country-lite-AAAA-MM.mmdb.gz`, CC BY 4.0.
 - I test possono usare `127.0.0.0/8` come sorgenti diverse senza privilegi.
 
+## Misure (PC locale, loopback, 2026-12-30)
+
+- Una richiesta ostile di 8 KB di body costa al WAF al massimo ~1 ms; una testa di
+  64 KB fatta apposta al massimo ~9 ms, e solo se `SizeRestrictions_*` non blocca.
+- Vhost, 1 connessione: 1.7.1 28,3 µs di latenza mediana; senza firewall 27,9; con IP,
+  paesi e path 28,7; con tutto il WAF 31,7. CPU del server per richiesta: 11,9 /
+  11,4 / 12,4 / 15,7 µs.
+- Vhost, 32 connessioni: 141.535 richieste/s la 1.7.1, 140.986 senza firewall,
+  138.923 con le regole, 130.779 con il WAF.
+- Banda (4 GB in una richiesta): nessuna perdita in nessun caso; il rumore del
+  loopback è più grande delle differenze.
+
 ## Scelte fatte durante il lavoro
 
 - `guard::during` è una struct, non una `async fn`: una `async fn` teneva più copie
@@ -39,3 +51,12 @@ Branch `waf`, da `dev` @ `f908c25`. Aggiornare questo file a ogni unità chiusa.
   (il suo stream è in mano all'attività di chi carica).
 - Le visite `http://` che bore rimanda a `https://` non passano dal firewall: il
   rimando non dice nulla del sito, e la richiesta vera arriva subito dopo.
+- WAF: i modelli del CRS usati, cambiati o lasciati fuori, con il perché, sono nelle
+  tabelle di `scripts/firewall/update_crs.py`; i test del CRS non superati apposta in
+  `GIVEN_UP` di `waf/tests.rs`.
+- WAF: un path leggibile in più modi prende, regola per regola, l'azione più severa.
+- Body: la richiesta già in parte al backend e poi rifiutata riceve il `403` di bore,
+  tranne quando il backend ha già risposto: allora la connessione si chiude e basta.
+- `waf: count` (tutti i set) senza nessuna lista di indirizzi è un errore, come
+  `country:` senza il suo DB: le liste arrivano con l'immagine o con
+  `bore firewall update`.

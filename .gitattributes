@@ -1,0 +1,4 @@
+# Tests read these to the letter: no CRLF, not even in a checkout on Windows.
+docs/firewall/MANUALE.md text eol=lf
+src/admin_ui/panels/firewall.js text eol=lf
+tests/fixtures/firewall/** text eol=lf

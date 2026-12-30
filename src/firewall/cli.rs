@@ -420,6 +420,7 @@ mod tests {
             ", DIR/reputation/attackers.txt\n",
             "ddos: none\n",
         ] {
+            let text = text.replace(std::path::MAIN_SEPARATOR, "/");
             assert!(text.contains(line), "{line}\n{text}");
         }
         for (files, line) in [

@@ -388,17 +388,22 @@ fn a_link_is_followed_and_a_broken_one_is_no_file() {
 
 #[test]
 fn two_files_about_the_same_thing_are_an_error() {
-    let (mut bench, _) = open(&[("vhosts/avic.yml", ONE)]);
-    bench.write("vhosts/Avic.yml", TWO);
-    let changes = bench.settle();
-    assert!(
-        changes[0].contains("vhosts/Avic.yml and vhosts/avic.yml are about the same thing"),
-        "{changes:?}"
-    );
-    // The rules of before stay.
-    assert_eq!(bench.asks(Kind::Vhost, "avic", "1.1.1.1"), "");
-    bench.remove("vhosts/Avic.yml");
-    assert_eq!(bench.settle(), ["vhosts/avic.yml is in force"]);
+    let mut names = vec!["vhosts/avic.yaml"];
+    // Elsewhere it is the same file.
+    if cfg!(target_os = "linux") {
+        names.push("vhosts/Avic.yml");
+    }
+    for name in names {
+        let (mut bench, _) = open(&[("vhosts/avic.yml", ONE)]);
+        bench.write(name, TWO);
+        let changes = bench.settle();
+        let both = format!("{name} and vhosts/avic.yml are about the same thing");
+        assert!(changes[0].contains(&both), "{changes:?}");
+        // The rules of before stay.
+        assert_eq!(bench.asks(Kind::Vhost, "avic", "1.1.1.1"), "");
+        bench.remove(name);
+        assert_eq!(bench.settle(), ["vhosts/avic.yml is in force"]);
+    }
     // At startup nobody can tell which one is meant.
     let (bench, _) = open(&[("ports/80.yml", ONE), ("ports/80.yaml", ONE)]);
     assert_ne!(bench.asks(Kind::Port, "80", "1.1.1.1"), "");

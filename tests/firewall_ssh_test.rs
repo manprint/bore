@@ -2,7 +2,7 @@
 //! with bore or with a stock OpenSSH client.
 //!
 //! Not on macOS, whose loopback has the address 127.0.0.1 only.
-#![cfg(all(feature = "ssh-gateway", not(target_os = "macos")))]
+#![cfg(all(feature = "ssh-gateway", unix, not(target_os = "macos")))]
 
 use std::path::PathBuf;
 use std::process::Stdio;

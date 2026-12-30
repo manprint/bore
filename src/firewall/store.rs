@@ -608,7 +608,7 @@ impl Store {
     ) -> io::Result<(Self, Ruleset, Vec<Change>)> {
         // Whoever configured a directory believes to be protected by it.
         let found = list(dir)?;
-        let places = |name: &str| {
+        let places = |name: &Path| {
             let bundled = bundled.map(|folder| folder.join(name));
             std::iter::once(dir.join(name)).chain(bundled).collect()
         };
@@ -618,12 +618,10 @@ impl Store {
             files: BTreeMap::new(),
             unused: Vec::new(),
             problem: None,
-            countries: DataFile::new(places(COUNTRY_DB), read_countries),
+            countries: DataFile::new(places(Path::new(COUNTRY_DB)), read_countries),
             reputation: REPUTATION.map(|name| {
-                DataFile::new(
-                    places(&format!("{REPUTATION_FOLDER}/{name}")),
-                    read_addresses,
-                )
+                let name = Path::new(REPUTATION_FOLDER).join(name);
+                DataFile::new(places(&name), read_addresses)
             }),
         };
         let mut changes = Vec::new();

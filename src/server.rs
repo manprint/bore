@@ -163,6 +163,8 @@ pub struct PublicDirectStats {
     /// [`vhost::VHOST_PATH_UNKNOWN`] / `_RELAY` / `_DIRECT` for the most recent
     /// proxied connection.
     pub last_path: u8,
+    /// Why the pool is empty, when it was this server that refused.
+    pub refused: Option<&'static str>,
 }
 
 /// Handle to the live registry of public-tunnel UDP direct paths, keyed by
@@ -1592,6 +1594,7 @@ impl Server {
                 fallbacks: entry.direct_fallbacks.load(Ordering::Relaxed),
                 carriers: entry.direct.len(),
                 last_path: entry.last_path.load(Ordering::Relaxed),
+                refused: entry.direct.why_empty(),
             })
     }
 
@@ -2154,6 +2157,18 @@ impl Server {
                                                         "direct UDP admission refused: server-wide memory budget is full; this carrier falls back to the warm TCP relay (raise --udp-memory-budget to admit more)"
                                                     );
                                                     direct.close();
+                                                    if let Some(alias) = key.strip_prefix("jump:") {
+                                                        if let Some(entry) = jump_reg.get(alias) {
+                                                            entry.direct.refuse();
+                                                        }
+                                                    } else if key.starts_with("port:") {
+                                                        if let Some(entry) = public_reg.get(&key) {
+                                                            entry.direct.refuse();
+                                                        }
+                                                    } else if let Some(entry) = vhost_reg.get(&key)
+                                                    {
+                                                        entry.direct.refuse();
+                                                    }
                                                     return;
                                                 }
                                             }

@@ -59,7 +59,7 @@ export default {
                 'Uptime': fmtDuration(vhost.uptime_secs),
                 'TX': fmtBytes(vhost.relay_tx_bytes),
                 'RX': fmtBytes(vhost.relay_rx_bytes),
-                'Notes': notesCell(vhost.notes, 40),
+                'Notes': notesCell(vhost.notes, 28),
                 'Path': pathBadge(vhost),
                 'Headers': headerCountBadge,
                 _entry: vhost

@@ -22,7 +22,9 @@ up). Those of Secret and VPN are only what crossed the server: the direct path d
 
 **Path** has one rule and one renderer for every section, `pathBadge(entry)` in `ui.js`: green
 `direct`; orange `relay (N fallbacks)` when UDP was asked for and is not in use; grey `relay` when
-it was not. A provider row shows `—`: the path is of each consumer.
+it was not. A provider row shows `—`: the path is of each consumer. `path_reason`, when there is
+one, goes in the tooltip and in the detail: from the consumer for a secret tunnel, from
+`DirectPool::why_empty` (no place in `--udp-memory-budget`) for the others.
 
 ### The detail
 

@@ -112,6 +112,9 @@ pub struct TunnelView {
     /// Live QUIC carriers in this tunnel's direct pool (`--udp` only).
     #[serde(default)]
     pub direct_pool: usize,
+    /// Why there is no direct connection, when it is this server that refused it.
+    #[serde(default)]
+    pub path_reason: Option<String>,
     /// Transport the LAST proxied connection actually used: `unknown`, `relay`
     /// or `direct`. No counter can express this, and without it a tunnel that
     /// negotiated `--udp` and has since fallen back for every connection looks
@@ -283,6 +286,9 @@ pub struct VhostView {
     pub response_header_pairs: Vec<(String, String)>,
     /// Size of the direct QUIC connection pool.
     pub direct_pool: usize,
+    /// Why there is no direct connection, when it is this server that refused it.
+    #[serde(default)]
+    pub path_reason: Option<String>,
     /// TLS termination.
     pub tls: bool,
     /// Client implementation (Bore native or SSH gateway).
@@ -326,6 +332,8 @@ pub struct SshJumpView {
     pub direct_stream_opens: u64,
     /// UDP-requesting SSH channels that fell back to warm TCP.
     pub direct_fallbacks: u64,
+    /// Why there is no direct connection, when it is this server that refused it.
+    pub path_reason: Option<String>,
     /// Provider auto-reconnect setting.
     pub auto_reconnect: bool,
     /// Per-provider concurrent connection cap.
@@ -1155,6 +1163,7 @@ mod tests {
             direct_stream_opens: 7,
             direct_fallbacks: 2,
             direct_pool: 3,
+            path_reason: None,
             current_path: "direct".into(),
             transport: crate::admin::Transport::Bore,
             identity: None,

@@ -59,6 +59,9 @@ del server. Per chi arriva con `ssh` c'è il nome del suo programma. Un client p
 | `relay (3 fallbacks)` | come sopra, con quante connessioni volevano UDP e sono passate in TCP |
 | `unknown` | ha chiesto UDP e non ha ancora servito nessuna connessione |
 
+Se è il server a non avere più posto per le connessioni UDP, l'etichetta (puntatore sopra) e il
+dettaglio lo dicono: *the server has no place left for UDP: --udp-memory-budget is full* (§14).
+
 **TX e RX** sono visti dal server: TX è ciò che il server manda ai visitatori, RX ciò che riceve da
 loro. Contano da quando quel client si è collegato, e ripartono quando si ricollega.
 
@@ -227,6 +230,11 @@ contati anche in UDP.
 
 **Metrics dice `0` connessioni e il sito funziona.** È una fotografia di quell'istante: una pagina
 si carica in meno di un secondo. Guarda il grafico delle connessioni.
+
+**Un tunnel o un sito resta `relay` arancione e il dettaglio dice `--udp-memory-budget is full`.**
+Ogni connessione UDP occupa un posto, e i posti sono quelli di *Configuration → Places In The Memory
+Budget*: un client con `--carriers 4` ne prende quattro. Riduci i `--carriers`, oppure alza il budget
+se la memoria della macchina lo permette. Appena si libera un posto il client torna in UDP da solo.
 
 **Una VPN resta `relay` arancione.** UDP non passa tra le due macchine. `bore test-udp` su tutte e
 due dice quale lo blocca. bore riprova da solo ogni 30 secondi.

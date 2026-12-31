@@ -733,7 +733,13 @@ pub struct DirectPool {
     /// Set by [`DirectPool::close_all`], under the `conns` write lock. A pool
     /// is closed once, when its registry entry ends, and never reopened.
     closed: AtomicBool,
+    /// The last connection offered to this pool found no place on the server.
+    refused: AtomicBool,
 }
+
+/// What the dashboard says of a tunnel whose UDP connections were refused.
+#[cfg(feature = "udp")]
+const NO_PLACE_LEFT: &str = "the server has no place left for UDP: --udp-memory-budget is full";
 
 #[cfg(feature = "udp")]
 struct DirectMember {
@@ -759,7 +765,19 @@ impl DirectPool {
         }
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
         conns.push(DirectMember { id, conn });
+        self.refused.store(false, Ordering::Relaxed);
         Some(id)
+    }
+
+    /// Remember that `--udp-memory-budget` had no place for a connection of this
+    /// pool, until one enters.
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+    }
+
+    /// Why there is no connection, when the server is the one that knows it.
+    pub(crate) fn why_empty(&self) -> Option<&'static str> {
+        (self.refused.load(Ordering::Relaxed) && self.is_empty()).then_some(NO_PLACE_LEFT)
     }
 
     /// Remove the connection with `id`, if still present.
@@ -1948,7 +1966,12 @@ async fn forward_responses(
                 }
                 break;
             }
-            read = backend.read(&mut buf) => read?,
+            read = backend.read(&mut buf) => match read {
+                // Lost before it answered: the same to the visitor as a
+                // provider that never reached its origin.
+                Err(_) if !answered => 0,
+                read => read?,
+            },
         };
         if read == 0 {
             write_visitor(visitor, &injector.finish()).await?;
@@ -4084,6 +4107,46 @@ reservations:
             st.pending.is_empty(),
             "the 502 must reach the wire, not stay in the session buffer: {text:?}"
         );
+    }
+
+    /// A direct UDP path that goes dark takes the request with it: the read fails
+    /// ten seconds later, and the visitor got a closed connection and no word.
+    #[tokio::test]
+    async fn a_provider_lost_before_it_answers_is_a_502_too() {
+        /// Gives what it has, then fails as a lost QUIC connection does.
+        struct Lost(&'static [u8]);
+        impl AsyncRead for Lost {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let left = std::mem::take(&mut self.0);
+                std::task::Poll::Ready(if left.is_empty() {
+                    Err(std::io::ErrorKind::ConnectionReset.into())
+                } else {
+                    buf.put_slice(left);
+                    Ok(())
+                })
+            }
+        }
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf";
+        for (answer, is_502) in [(&b""[..], true), (head, false)] {
+            let exchange = Exchange::new();
+            let mut visitor = Vec::new();
+            let result = forward_responses(
+                &mut Lost(answer),
+                &mut visitor,
+                ResponseInjector::new(&exchange, &[]),
+                &exchange,
+            )
+            .await;
+            let told = String::from_utf8(visitor).unwrap();
+            assert_eq!(result.is_ok(), is_502, "{told}");
+            assert_eq!(told.starts_with("HTTP/1.1 502 "), is_502, "{told}");
+            // Nothing is added to an answer that had begun.
+            assert!(is_502 || told.as_bytes() == head, "{told}");
+        }
     }
 
     /// The flush half of phase 05.2, gated where it is actually load-bearing.

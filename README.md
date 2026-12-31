@@ -1540,7 +1540,9 @@ An operator's guide to every section, in Italian, is
   **Places taken** (`conn_slots_used` of `conn_slots_total`) are those of `--max-conns`: it may be a
   higher number, because each SSH and VPN client takes one too.
 - **Path** `relay` in orange means that UDP was asked for and is not in use now: data goes over
-  TCP, nothing is lost. In grey, that nobody asked for UDP.
+  TCP, nothing is lost. In grey, that nobody asked for UDP. When it is this server that has no
+  place left (`--udp-memory-budget`: one place for each UDP connection, so `--carriers 4` takes
+  four), the label and the detail say it, and the API has it as `path_reason`.
 - **Direct fallbacks** (`direct_fallbacks`) count connections that wanted UDP and were served over
   TCP, in public tunnels, vhosts and jump hosts; **Conn rejections** (`conn_rejections`) those turned
   away by a limit, in every kind of tunnel.
@@ -4642,6 +4644,11 @@ and "the network broke". An unknown subdomain still returns **404**, and a
 restored origin still serves **200** on the same tunnel — a 502 never poisons the
 registration. A failure that happens *mid-response* still closes the connection:
 the response head has already been sent, so no status can be substituted.
+
+The same 502 answers a request whose connection to the provider is **lost** before the
+first byte of the response (since 2.2.0). Typically a direct UDP path that goes dark under
+a request already sent: it is given up after 10 s without a sign of life, and the
+requests that follow use TCP.
 
 **A stalled QUIC direct open falls back within 3 seconds.** With `--udp`, opening
 the direct stream for a proxied request is bounded; on expiry that **same**

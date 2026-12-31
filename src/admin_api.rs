@@ -209,9 +209,14 @@ fn active(server: &Server) -> crate::firewall::Active {
             Role::SshJumpHost => Kind::Jump,
             _ => continue,
         };
-        let name = match entry.public_port {
-            Some(port) => port.to_string(),
-            None => entry.secret_id.unwrap_or_default(),
+        // As the file of rules is called. A jump host has a port too, that of its SSH.
+        let name = match (kind, entry.public_port) {
+            (Kind::Port, Some(port)) => port.to_string(),
+            _ => entry.secret_id.unwrap_or_default(),
+        };
+        let name = match kind {
+            Kind::Vpn => name.strip_prefix("vpn:").unwrap_or(&name).to_string(),
+            _ => name,
         };
         add(kind, name);
     }
@@ -252,14 +257,14 @@ pub fn ssh_jump(server: &Server) -> Vec<SshJumpView> {
                 false
             }
         };
-        let direct_carriers = {
+        let (direct_carriers, refused) = {
             #[cfg(feature = "udp")]
             {
-                entry.direct.len()
+                (entry.direct.len(), entry.direct.why_empty())
             }
             #[cfg(not(feature = "udp"))]
             {
-                0
+                (0, None::<&str>)
             }
         };
         views.push(SshJumpView {
@@ -276,6 +281,7 @@ pub fn ssh_jump(server: &Server) -> Vec<SshJumpView> {
             direct_carriers,
             direct_stream_opens: entry.direct_stream_opens.load(Ordering::Relaxed),
             direct_fallbacks: entry.direct_fallbacks.load(Ordering::Relaxed),
+            path_reason: refused.map(str::to_string),
             auto_reconnect: entry.registration.auto_reconnect,
             max_conns: admin.max_conns,
             active_connections: admin.active,
@@ -321,7 +327,7 @@ pub fn tunnels(server: &Server) -> Vec<TunnelView> {
             // question genuinely has no answer.
             let relay_only_path =
                 || crate::vhost::vhost_path_label(crate::vhost::VHOST_PATH_RELAY).to_string();
-            let (direct_stream_opens, direct_fallbacks, direct_pool, current_path) = {
+            let (direct_stream_opens, direct_fallbacks, direct_pool, refused, current_path) = {
                 #[cfg(feature = "udp")]
                 {
                     match direct {
@@ -329,22 +335,24 @@ pub fn tunnels(server: &Server) -> Vec<TunnelView> {
                             d.stream_opens,
                             d.fallbacks,
                             d.carriers,
+                            d.refused,
                             crate::vhost::vhost_path_label(d.last_path).to_string(),
                         ),
                         None if e.udp => (
                             0,
                             0,
                             0,
+                            None,
                             crate::vhost::vhost_path_label(crate::vhost::VHOST_PATH_UNKNOWN)
                                 .to_string(),
                         ),
-                        None => (0, 0, 0, relay_only_path()),
+                        None => (0, 0, 0, None, relay_only_path()),
                     }
                 }
                 #[cfg(not(feature = "udp"))]
                 {
                     let _ = direct;
-                    (0u64, 0u64, 0usize, relay_only_path())
+                    (0u64, 0u64, 0usize, None::<&str>, relay_only_path())
                 }
             };
             TunnelView {
@@ -371,6 +379,7 @@ pub fn tunnels(server: &Server) -> Vec<TunnelView> {
                 direct_stream_opens,
                 direct_fallbacks,
                 direct_pool,
+                path_reason: refused.map(str::to_string),
                 current_path,
                 transport: e.transport,
                 identity: e.identity,
@@ -507,14 +516,14 @@ pub fn vhost(server: &Server) -> Vec<VhostView> {
             }
         };
 
-        let direct_pool = {
+        let (direct_pool, refused) = {
             #[cfg(feature = "udp")]
             {
-                vhost_entry.direct.len()
+                (vhost_entry.direct.len(), vhost_entry.direct.why_empty())
             }
             #[cfg(not(feature = "udp"))]
             {
-                0
+                (0, None::<&str>)
             }
         };
 
@@ -536,15 +545,18 @@ pub fn vhost(server: &Server) -> Vec<VhostView> {
             carrier_target: vhost_entry.carrier_target.load(Ordering::Relaxed),
             direct_stream_opens,
             direct_fallbacks,
-            current_path: crate::vhost::vhost_path_label(
-                vhost_entry.last_path.load(Ordering::Relaxed),
-            )
+            // One that never asked for UDP has a single path, also before it is used.
+            current_path: match vhost_entry.last_path.load(Ordering::Relaxed) {
+                _ if !vhost_entry.udp => "relay",
+                last => crate::vhost::vhost_path_label(last),
+            }
             .to_string(),
             request_headers,
             response_headers,
             request_header_pairs,
             response_header_pairs,
             direct_pool,
+            path_reason: refused.map(str::to_string),
             tls: server.vhost_has_tls(),
             transport: vhost_entry.transport,
             identity: vhost_entry.identity.clone(),
@@ -1317,6 +1329,73 @@ mod tests {
         //    the rule that governs case 1 governs it too.
         let _prov_plain = admin.register(entry(Role::SecretProvider, "provplain", false));
         assert_eq!(find(&secret(&server), "provplain").current_path, "relay");
+    }
+
+    #[test]
+    fn what_a_firewall_file_is_about_has_the_name_of_the_file() {
+        use crate::admin::Role;
+        use crate::firewall::Kind;
+
+        let server = Server::new(21500..=21600, None);
+        let admin = server.admin_registry();
+        let entry = |role: Role, id: &str, udp: bool| crate::admin::NewEntry {
+            role,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            secret_id: Some(id.to_string()),
+            public_port: None,
+            notes: None,
+            basic_auth: false,
+            https: false,
+            force_https: false,
+            carriers: 1,
+            auto_reconnect: false,
+            webserver_log: false,
+            udp,
+            vpn_relay_only: false,
+            vpn_pin_mtu: false,
+            vpn_mtu: None,
+            vpn_forward_accept: false,
+            vpn_nat_masquerade: false,
+            vpn_route_policy: None,
+            vpn_advertised: vec![],
+            vpn_nat_udp_port: None,
+            local_proxy_port: None,
+            local_host: None,
+            local_port: None,
+            nat_udp_preferred_port: None,
+            nat_udp_release_timeout: None,
+            stun_server: None,
+            upnp: false,
+            try_port_prediction: false,
+            max_conns: None,
+            transport: crate::admin::Transport::Bore,
+            identity: None,
+            client_version: None,
+        };
+        let mut port = entry(Role::Public, "", false);
+        (port.secret_id, port.public_port) = (None, Some(21501));
+        // As `ssh_jump.rs` and `vpn_server.rs` write them.
+        let mut jump = entry(Role::SshJumpHost, "vm1", false);
+        jump.public_port = Some(22);
+        let _all = [
+            port,
+            jump,
+            entry(Role::SecretProvider, "db", false),
+            entry(Role::SecretConsumer, "db", false),
+            entry(Role::VpnListener, "vpn:office", false),
+            entry(Role::VpnConnector, "vpn:office", false),
+        ]
+        .map(|entry| admin.register(entry));
+
+        let active = active(&server);
+        for (kind, name) in [
+            (Kind::Port, "21501"),
+            (Kind::Jump, "vm1"),
+            (Kind::Secret, "db"),
+            (Kind::Vpn, "office"),
+        ] {
+            assert_eq!(active.get(&kind).unwrap(), &[name], "{kind:?}");
+        }
     }
 
     #[test]
@@ -2266,6 +2345,7 @@ reservations:
             request_header_pairs: vec![("x-custom".into(), "value1".into())],
             response_header_pairs: vec![("x-response".into(), "value2".into())],
             direct_pool: 3,
+            path_reason: None,
             tls: true,
             transport: crate::admin::Transport::Bore,
             identity: None,
@@ -2307,6 +2387,7 @@ reservations:
             request_header_pairs: vec![],
             response_header_pairs: vec![],
             direct_pool: 2,
+            path_reason: None,
             tls: false,
             transport: crate::admin::Transport::Bore,
             identity: None,

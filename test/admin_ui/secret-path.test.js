@@ -108,6 +108,9 @@ test('T-SECPATH: the fallback reason rides as the cell tooltip, not as text', as
     });
     const cell = pathCell(el);
     assert.equal(cell.title, 'no udp-capable provider registered');
+    // The badge covers the cell: its own tooltip has to tell it too.
+    const badge = cell.children[0];
+    assert.match(badge.getAttribute('title'), /over TCP.* Why: no udp-capable provider registered\.$/);
     assert.ok(
         !deepText(cell).includes('provider'),
         'a free sentence must not widen the column'

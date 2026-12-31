@@ -269,12 +269,13 @@ export function pathBadge(entry) {
         ? `relay (${fallbacks} fallback${fallbacks === 1 ? '' : 's'})`
         : path;
     const el = badge(label, path === 'direct' ? 'success' : isMissed ? 'warning' : 'default');
-    el.setAttribute('title', {
+    const why = entry.path_reason ? ` Why: ${entry.path_reason}.` : '';
+    el.setAttribute('title', ({
         direct: 'The last connection went over UDP.',
         relay: isMissed
             ? 'It asked for UDP, but the last connection went over TCP. It worked all the same.'
             : 'Over TCP, through the server. It did not ask for UDP.',
-    }[path] ?? 'It asked for UDP and has not served a connection yet.');
+    }[path] ?? 'It asked for UDP and has not served a connection yet.') + why);
     return el;
 }
 
@@ -295,7 +296,7 @@ export function badgeCell(specs) {
 }
 
 /** Columns of a quantity with its unit: `2.86 MB` stays on one line. */
-const ONE_LINE = new Set(['TX', 'RX', 'To It', 'From It', 'Uptime', 'Peer']);
+const ONE_LINE = new Set(['TX', 'RX', 'To It', 'From It', 'Uptime', 'Peer', 'Hostname']);
 
 /**
  * Render a table from headers and rows.

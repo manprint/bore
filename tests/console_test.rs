@@ -112,6 +112,42 @@ fn gather() -> GatherOptions {
     GatherOptions::from_flags(false, false)
 }
 
+fn vhosts(http_port: u16) -> VhostConfig {
+    VhostConfig {
+        base_domain: "example.test".into(),
+        mode: VhostModeCfg::Http,
+        http_port,
+        https_port: 443,
+        cert_file: None,
+        key_file: None,
+        default_headers: BTreeMap::new(),
+        default_response_headers: BTreeMap::new(),
+        reservations: vec![],
+        forwarded_headers: true,
+        trusted_proxies: Vec::new(),
+    }
+}
+
+/// A site made of an echo service.
+async fn publish(control: u16, name: &str, udp: bool) -> Result<()> {
+    let site = Client::new_vhost_provider_with_udp(
+        "127.0.0.1",
+        echo_service().await,
+        &format!("127.0.0.1:{control}"),
+        name,
+        "client",
+        None,
+        false,
+        1,
+        udp,
+        ProviderMeta::default(),
+        None,
+    )
+    .await?;
+    tokio::spawn(site.listen());
+    Ok(())
+}
+
 async fn provide(control: u16, id: &str) -> Result<()> {
     let provider = Client::new_secret_provider(
         "127.0.0.1",
@@ -223,21 +259,7 @@ async fn the_metrics_count_the_connections_of_every_kind_of_tunnel() -> Result<(
     let http_port = free_port();
     let control = serve(|server| {
         server.set_max_conns(50);
-        server
-            .set_vhost(VhostConfig {
-                base_domain: "example.test".into(),
-                mode: VhostModeCfg::Http,
-                http_port,
-                https_port: 443,
-                cert_file: None,
-                key_file: None,
-                default_headers: BTreeMap::new(),
-                default_response_headers: BTreeMap::new(),
-                reservations: vec![],
-                forwarded_headers: true,
-                trusted_proxies: Vec::new(),
-            })
-            .unwrap();
+        server.set_vhost(vhosts(http_port)).unwrap();
     })
     .await;
     let idle = api(control, "metrics").await;
@@ -263,22 +285,16 @@ async fn the_metrics_count_the_connections_of_every_kind_of_tunnel() -> Result<(
     .await?;
     let public_address = SocketAddr::from(([127, 0, 0, 1], public.remote_port()));
     tokio::spawn(public.listen());
-    let site = Client::new_vhost_provider_with_udp(
-        "127.0.0.1",
-        service,
-        &to,
-        "site",
-        "client",
-        None,
-        false,
-        1,
-        true,
-        ProviderMeta::default(),
-        None,
-    )
-    .await?;
-    tokio::spawn(site.listen());
-    until(control, "vhost", |view| view[0]["subdomain"] == "site").await;
+    publish(control, "site", true).await?;
+    let view = until(control, "vhost", |view| view[0]["subdomain"] == "site").await;
+    assert_eq!(
+        view[0]["current_path"], "unknown",
+        "it has served nobody yet"
+    );
+    publish(control, "plain", false).await?;
+    let view = until(control, "vhost", |view| view[1]["subdomain"] == "site").await;
+    let path = &view[0]["current_path"];
+    assert_eq!(path, "relay", "it did not ask for UDP: there is no other");
 
     let _secret = echo(secret, 100).await;
     let _public = echo(public_address, 100).await;
@@ -297,9 +313,41 @@ async fn the_metrics_count_the_connections_of_every_kind_of_tunnel() -> Result<(
     assert_eq!(number(&metrics, "udp_tunnels_direct"), 0);
     // The head of the request is counted, as what comes after it.
     until(control, "vhost", |view| {
-        number(&view[0], "relay_rx_bytes") >= request.len() as u64
+        number(&view[1], "relay_rx_bytes") >= request.len() as u64
     })
     .await;
+    Ok(())
+}
+
+/// "relay" was all the page told of a tunnel left out of `--udp-memory-budget`: the
+/// operator went looking for a firewall.
+#[cfg(feature = "udp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_without_a_place_for_udp_says_so() -> Result<()> {
+    let control = serve(|server| {
+        server.set_udp(true);
+        server.set_vhost_quic_port(free_port());
+        server.set_udp_direct_slots(Some(1));
+        server.set_vhost(vhosts(free_port())).unwrap();
+    })
+    .await;
+    publish(control, "first", true).await?;
+    let view = until(control, "vhost", |view| view[0]["direct_pool"] == 1).await;
+    assert_eq!(view[0]["path_reason"], Value::Null);
+
+    let of = |view: &Value, name: &str| -> Value {
+        let mut rows = view.as_array().unwrap().iter();
+        let row = rows.find(|row| row["subdomain"] == name);
+        row.cloned().unwrap_or_default()
+    };
+    publish(control, "second", true).await?;
+    let view = until(control, "vhost", |view| {
+        of(view, "second")["path_reason"].is_string()
+    })
+    .await;
+    let reason = of(&view, "second")["path_reason"].to_string();
+    assert!(reason.contains("--udp-memory-budget is full"), "{reason}");
+    assert_eq!(of(&view, "first")["path_reason"], Value::Null);
     Ok(())
 }
 

@@ -41,6 +41,12 @@ in words what it is.
 - With `--udp`, a request in flight when the UDP path goes dark gets `502` in place of a closed
   connection. Those that follow go over TCP, as before.
 
+## Cost
+
+None that can be measured against 2.1.0 on the same machine: large downloads +1% and uploads -2% on
+average over 36 rounds, when single rounds of the same program differ by up to 25%; new connections per
+second +0.3%.
+
 ## API
 
 New fields, all additive: in `/metrics` `last_day`, `conn_slots_used`, `conn_slots_total`,

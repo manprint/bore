@@ -390,16 +390,17 @@ fi
 echo ""
 echo "=== Phase 2.3 e2e assertions (backend shape verification) ==="
 
-# T-SUMCOUNT: with live public tunnel + secret pair, GET /summary → .public_tunnels >= 1 AND .secret_tunnels >= 2
+# T-SUMCOUNT: with live public tunnel + secret pair, GET /summary → .public_tunnels >= 1 AND .secret_tunnels == 1
+# (since 2.2.0 a secret tunnel is one id, not its provider plus each consumer)
 R=$(aget /admin/api/v1/summary "$ADMIN_TOKEN"); BODY=$(body_of "$R")
 if $JQ_AVAIL; then
-    ok=$(echo "$BODY" | jq -e '.public_tunnels >= 1 and .secret_tunnels >= 2' >/dev/null 2>&1 && echo y)
+    ok=$(echo "$BODY" | jq -e '.public_tunnels >= 1 and .secret_tunnels == 1' >/dev/null 2>&1 && echo y)
 else
     pub=$(echo "$BODY" | grep -oE '"public_tunnels":[0-9]+' | head -1 | grep -oE '[0-9]+')
     sec=$(echo "$BODY" | grep -oE '"secret_tunnels":[0-9]+' | head -1 | grep -oE '[0-9]+')
-    [ "$pub" -ge 1 ] 2>/dev/null && [ "$sec" -ge 2 ] 2>/dev/null && ok=y
+    [ "$pub" -ge 1 ] 2>/dev/null && [ "$sec" -eq 1 ] 2>/dev/null && ok=y
 fi
-[ "$ok" = "y" ] && pass "T-SUMCOUNT summary public_tunnels>=1 && secret_tunnels>=2" \
+[ "$ok" = "y" ] && pass "T-SUMCOUNT summary public_tunnels>=1 && secret_tunnels==1" \
     || fail "T-SUMCOUNT counts wrong; body=$BODY"
 
 # T-CFGBUF: server launched with --udp-socket-send-buffer 16MiB → GET /config .udp_socket_send_buffer == 16777216

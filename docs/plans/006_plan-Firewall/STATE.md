@@ -175,6 +175,37 @@ Provata in produzione con tunnel di ogni tipo, poi tolti. Che cosa ha insegnato:
   e 720 trasferimenti senza un errore; rilanciata, è passata. L'ipotesi è un disco fermo su quella
   macchina (ogni trasferimento fa `fsync`), **non dimostrata**: ora lo script stampa i log.
 
+## Da fare dopo la raccolta dei dati
+
+Rimandati dall'utente il 2026-12-31: si fanno quando ci sono abbastanza dati (revisione prevista per il
+10–15 gennaio 2027, manuale §10.4). **Niente di questo è scritto né in produzione.**
+
+- [ ] **1. Filtro nel kernel, davanti a bore.** Da decidere con i dati: quante connessioni nuove al
+  secondo lasciar passare dall'estero, in tutto. Proposta: 30, così bore continua a vedere gli
+  attacchi; con 0 non li vedrebbe più.
+- [ ] **2. Porta 22 chiusa dall'estero.** Da decidere: all'estero basta Tailscale per SSH, o serve una
+  lista di indirizzi? **Tailscale va provato prima di chiudere.** L'IP di casa è dinamico: si ammette
+  il paese, mai l'indirizzo.
+
+**Come farli** (discusso con l'utente, che preferisce un container a un servizio systemd):
+
+- Un container nella rete della macchina con il solo permesso `NET_ADMIN`, **non** `privileged`.
+  Acceso, le regole ci sono; spento, no. Lo garantisce il kernel: una tabella nftables con `flags owner`
+  sparisce quando finisce il programma che l'ha creata. Provato in locale, in una rete isolata (kernel
+  7.0, nft 1.1.3, tenendo aperto `nft -i`): sparisce anche dopo `kill -9`, e un altro programma non può
+  cancellarla. Sul kernel 6.8 della produzione è ancora da provare.
+- Regole in `firewall/kernel.yml`, con formato, liste e database dei paesi di bore, e `mode: monitor`.
+  Solo sull'interfaccia pubblica: Docker e Tailscale non si toccano. In `prerouting`, prima di
+  conntrack: ciò che si scarta non occupa posti.
+- Italia e le VM passano sempre. Dall'estero: TCP di bore fino alla soglia, UDP di bore e porta 22
+  scartati. Si giudicano solo le connessioni nuove: quelle aperte, SSH compreso, restano.
+- conntrack non sta nel container, che non può scrivere in `/proc/sys`: file fisso in `/etc/sysctl.d`
+  (131.072 posti; un'ora per le connessioni ferme) e modulo caricato all'avvio, o il valore si perde.
+  Non urgente: 87 posti usati su 65.536.
+- Ordine: attacco simulato in locale, con e senza; qualche giorno in `monitor`; poi attivo, porta 22 per
+  ultima e con spegnimento automatico dopo 10 minuti se nessuno conferma.
+- Non protegge da un attacco che riempie la banda: lì può fare qualcosa solo il fornitore.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

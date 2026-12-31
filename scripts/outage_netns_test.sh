@@ -350,7 +350,13 @@ for m in "${MODES[@]}"; do
         if "probe_$m"; then ok=1; break; fi
         sleep 0.5
     done
-    if [ "$ok" -eq 1 ]; then pass "baseline: $m serves"; else fail "baseline: $m never served"; fi
+    if [ "$ok" -eq 1 ]; then
+        pass "baseline: $m serves"
+    else
+        fail "baseline: $m never served"
+        # In CI the logs go away with the machine: this is all that is left of them.
+        tail -n 8 "$T"/*.log 2>/dev/null | cut -c1-240 | sed 's/^/    /'
+    fi
 done
 # The direct VPN arm must really be on the direct path, or it would only be a
 # second relay arm.

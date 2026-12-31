@@ -19,13 +19,15 @@
  * stayed at zero.
  */
 
-import { table, badge, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, versionCell } from '../ui.js';
+import { table, badge, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, pathBadge, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
-import { openModal, detailRows } from '../modal.js';
+import { openModal } from '../modal.js';
+import { tunnelDetail } from '../detail.js';
 
 export default {
     id: 'vhost',
     title: 'Vhost',
+    about: 'Sites published under a name of their own: bore vhost. Click a row for all its details, headers included.',
     route: 'vhost',
     endpoint: '/admin/api/v1/vhost',
     refreshMs: DEFAULT_REFRESH_MS,
@@ -45,19 +47,8 @@ export default {
             // Header count badge (vhost-only): total request + response headers.
             const reqCount = vhost.request_headers ? vhost.request_headers.length : 0;
             const respCount = vhost.response_headers ? vhost.response_headers.length : 0;
-            const headerCountBadge = badge(`${reqCount} req / ${respCount} resp`, 'info');
-
-            // Live path, plus the fallback count when there is one to show. A
-            // `--udp` tunnel currently on the relay is the interesting state and
-            // gets a warning colour; a relay-only tunnel is simply "relay".
-            const path = vhost.current_path ?? 'unknown';
-            const fallbacks = vhost.direct_fallbacks ?? 0;
-            let pathKind = 'default';
-            if (path === 'direct') pathKind = 'success';
-            else if (path === 'relay') pathKind = vhost.udp ? 'warning' : 'info';
-            const pathLabel = (path === 'relay' && vhost.udp && fallbacks > 0)
-                ? `relay (${fallbacks} fallback${fallbacks === 1 ? '' : 's'})`
-                : path;
+            const headerCountBadge = badge(`${reqCount} req / ${respCount} resp`, 'default');
+            headerCountBadge.setAttribute('title', 'Headers that bore adds to requests and to answers.');
 
             const row = {
                 'Subdomain': vhost.subdomain ?? 'N/A',
@@ -69,7 +60,7 @@ export default {
                 'TX': fmtBytes(vhost.relay_tx_bytes),
                 'RX': fmtBytes(vhost.relay_rx_bytes),
                 'Notes': notesCell(vhost.notes, 40),
-                'Path': badge(pathLabel, pathKind),
+                'Path': pathBadge(vhost),
                 'Headers': headerCountBadge,
                 _entry: vhost
             };
@@ -91,7 +82,7 @@ export default {
                     // Don't open modal if click was on a nested expander (notes cell)
                     if (e.target.closest('.notes-cell')) return;
                     const vhost = rows[idx]._entry;
-                    openModal(`Vhost ${vhost.subdomain}`, detailRows(vhost));
+                    openModal(`Vhost ${vhost.subdomain}`, tunnelDetail('vhost', vhost));
                 });
             });
         }

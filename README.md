@@ -1506,9 +1506,56 @@ bore server --secret mysecret --admin-token "$(openssl rand -hex 24)"
 The page lists connected public tunnels, SSH jump hosts, VPN links, vhost providers and,
 for secret tunnels, both the provider and all attached `bore proxy` consumers
 (SSH-gateway originated tunnels included) — with their client address, options, `--notes`, live
-connection count, and uptime. It refreshes automatically (polling every ~2s) and keeps **no**
-persistent state: it reflects exactly what is connected right now. The frontend is embedded
-in the binary; no external assets are fetched.
+connection count, and uptime. It is read-only, reflects what is connected right now, and reads
+the data again by itself (every 30 seconds, the firewall every 5; the time of the last reading
+is at the top right). The frontend is embedded in the binary; no external assets are fetched.
+
+| Section | What it answers |
+|---|---|
+| **Overview** | which services are on, on which ports, and how many tunnels of each kind there are |
+| **Public** | the ports in use, where each leads, its options, the path in use |
+| **Secret** | one card for each id: who provides it, who uses it, and how |
+| **Jump Hosts** | the machines reachable with `ssh -J` |
+| **Vhost** | the sites, their options, the headers bore adds and when it adds them |
+| **VPN** | one card for each link: the two sides, or a hub and the list of its clients, with every option they were started with |
+| **Firewall** | rules, events, visitors, a year of history: see [Firewall and WAF](#firewall-and-waf) |
+| **Certificates** | names, expiry, and what each certificate is used for |
+| **Configuration** | every setting in force, by topic, with the option that sets it and what it is for |
+| **Metrics** | traffic, connections, refusals and use of the direct path, each number marked *now* or *since start*, and two charts of the last 24 hours |
+
+Click a row (or a side of a VPN) for its detail: client, options, path and traffic, by topic.
+An operator's guide to every section, in Italian, is
+[`docs/frontend/CONSOLE.md`](docs/frontend/CONSOLE.md).
+
+**What the numbers mean.** A few that are easy to misread:
+
+- **TX / RX** are seen by the server: TX is sent to visitors, RX received from them. For public
+  tunnels, vhosts and jump hosts they cover both paths. For **secret tunnels and VPNs** the direct
+  path goes from one side to the other without crossing the server, so what travels there is not
+  known and not counted: `0 B` on a `direct` row is right.
+- **A secret tunnel is one id**, however many consumers use it. That is what `secret_tunnels`
+  counts, in `/admin/api/v1/summary` and `/metrics` (before 2.2.0 it counted both ends). The row of
+  the provider adds up what all its consumers used.
+- **Active connections** (`active_connections`) are those of visitors in all tunnels *and vhosts*.
+  **Places taken** (`conn_slots_used` of `conn_slots_total`) are those of `--max-conns`: it may be a
+  higher number, because each SSH and VPN client takes one too.
+- **Path** `relay` in orange means that UDP was asked for and is not in use now: data goes over
+  TCP, nothing is lost. In grey, that nobody asked for UDP.
+- **Direct fallbacks** (`direct_fallbacks`) count connections that wanted UDP and were served over
+  TCP, in public tunnels, vhosts and jump hosts; **Conn rejections** (`conn_rejections`) those turned
+  away by a limit, in every kind of tunnel.
+
+**The last 24 hours.** `GET /admin/api/v1/metrics` has them as `last_day`: one entry for each quarter
+of an hour (`at`, `tx_bytes`, `rx_bytes`, `most_connections`), at most 96; a missing quarter is one in
+which the server was not running. They are kept in memory, and with `--firewall-log DIR` also in
+`DIR/last-day.json`, written every minute and when the server stops, so that a restart does not empty
+the charts. No address is in that file.
+
+**VPN options.** From 2.2.0 `bore vpn` clients also tell the server the options that concern only
+them (`--auto-reconnect`, `--tun-queues`, `--no-route-manage`, `--stun-server`, `--upnp`,
+`--try-port-prediction`, `--nat-udp-release-timeout`), to be shown in the detail and in `options` of
+`/admin/api/v1/vpn`. The server uses them for nothing else. An older client works as before; its
+`options` are `null` and the page says that it does not tell.
 
 SSH jump hosts have a dedicated **Jump Hosts** panel and token-guarded
 `/admin/api/v1/ssh-jump` endpoint. It reports operational metadata and counters only;

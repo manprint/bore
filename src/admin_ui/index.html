@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Bore Admin</title>
+    <title>bore</title>
     <link rel="stylesheet" href="/admin/ui/style.css">
 </head>
 <body>
@@ -15,9 +15,10 @@
     </main>
     <div id="login-overlay" class="hidden">
         <form id="login-form">
-            <h2>Admin Login</h2>
-            <input type="password" id="token-input" placeholder="Enter admin token" autocomplete="off" required>
-            <button type="submit">Login</button>
+            <h2>bore</h2>
+            <input type="password" id="token-input" placeholder="Admin token" aria-label="Admin token" autocomplete="off" required>
+            <p id="login-said" role="alert"></p>
+            <button type="submit">Log in</button>
         </form>
     </div>
     <script type="module" src="/admin/ui/app.js"></script>

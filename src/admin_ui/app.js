@@ -14,6 +14,10 @@ const poller = createPoller(() => refreshCurrent());
 function buildSidebar() {
     const menu = document.getElementById('menu');
     menu.innerHTML = '';
+    const brand = document.createElement('div');
+    brand.className = 'brand';
+    brand.textContent = 'bore';
+    menu.appendChild(brand);
 
     registry.forEach(panel => {
         const a = document.createElement('a');
@@ -27,6 +31,7 @@ function setupLoginOverlay() {
     const overlay = document.getElementById('login-overlay');
     const form = document.getElementById('login-form');
     const input = document.getElementById('token-input');
+    const said = document.getElementById('login-said');
 
     if (!getToken()) {
         overlay.classList.remove('hidden');
@@ -38,17 +43,18 @@ function setupLoginOverlay() {
         if (token) {
             setToken(token);
             input.value = '';
+            said.textContent = '';
             overlay.classList.add('hidden');
-            // Re-render current panel with auth
-            window.location.hash = window.location.hash || '#/overview';
+            refreshCurrent();
         }
     });
 
-    // Listen for 401 unauthorized events
-    document.addEventListener('bore:unauthorized', () => {
+    // `refused`: a token was sent, and it is not the right one (any more).
+    document.addEventListener('bore:unauthorized', (event) => {
         clearToken();
-        input.value = '';
+        if (event.detail?.refused) said.textContent = 'This token is not the one of the server.';
         overlay.classList.remove('hidden');
+        input.focus?.();
     });
 }
 

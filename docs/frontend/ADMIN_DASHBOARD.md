@@ -25,13 +25,13 @@ The server exposes **9 REST endpoints** under `/admin/api/v1/`, all guarded by t
 |----------|---------|---------|
 | `/admin/api/v1/summary` | `SummaryView` JSON | Version, control port, feature flags, SSH gateway status, server uptime, live section counts |
 | `/admin/api/v1/tunnels` | `[TunnelView]` | Public tunnel list: port, real peer IP, status, transport (Bore\|SSH), identity, notes (expandable), tx/rx bytes |
-| `/admin/api/v1/secret` | `[SecretView]` | Secret (relay) tunnels: secret ID, peer, role, transport (Bore\|SSH), identity, status, notes, bytes |
+| `/admin/api/v1/secret` | `[SecretView]` | Secret tunnels, one row for each side: secret ID, peer, role, transport (Bore\|SSH), identity, status, notes, bytes |
 | `/admin/api/v1/ssh-jump` | `[SshJumpView]` | SSH jump aliases: hostname/port, provider type, peer/local target, limits, TCP/direct carriers, direct opens/fallbacks and relay/direct byte counters; no usernames or credentials |
 | `/admin/api/v1/vhost` | `[VhostView]` | Vhost providers: subdomain, transport (Bore\|SSH), identity, carrier pool, direct/relay metrics |
 | `/admin/api/v1/vpn` | `{links:[VpnLinkView]}` | VPN links + hub peers (Linux `--features vpn` only; empty array in non-VPN builds) |
 | `/admin/api/v1/certs` | `[CertView]` | TLS certificates: subject, SANs, expiry, days-remaining, path |
 | `/admin/api/v1/config` | `ConfigView` | Sanitized startup config: server settings + SSH Gateway summary (no secrets, tokens, or keys). Two sections are **derived on every read** rather than snapshotted: the vhost block (F-6, phase 06.4) and `proxy_buffer_size` (resolved from `BORE_PROXY_BUFFER_SIZE`, which lives in a `OnceLock` and is otherwise only logged at `trace`) together with `direct_quic_keepalive_ms` / `direct_quic_idle_ms` (resolved from `BORE_DIRECT_QUIC_KEEPALIVE_MS` / `BORE_DIRECT_QUIC_IDLE_MS`, where the resolver may *tighten* the requested keep-alive, so the environment value is not necessarily the value in force), and the whole direct-UDP block (`udp_stream_receive_window`, `udp_connection_receive_window`, `udp_send_window`, `udp_socket_*_buffer`, `udp_max_streams`, `udp_direct_slots`) which `--udp-memory-budget` rewrites *after* the startup snapshot is taken (F-13). |
-| `/admin/api/v1/metrics` | `MetricsView` | Uptime, RSS memory (Linux), bandwidth (cumulative + live rate), connection counts, transport breakdowns |
+| `/admin/api/v1/metrics` | `MetricsView` | Uptime, RSS memory (Linux), bandwidth (cumulative + live rate), connections open and places of `--max-conns` taken, refusals, use of the direct path, tunnel counts, transport breakdown, `last_day` (the last 24 hours, a quarter of an hour at a time) |
 
 All responses:
 - **Content-Type:** `application/json; charset=utf-8`
@@ -65,29 +65,36 @@ src/admin_ui/
   router.js         — hash router (#/<route>) → panel resolution + render
   api.js            — fetch() wrapper: Bearer injection, 401 → login event
   store.js          — sessionStorage token store
-  ui.js             — helpers: escapeHtml, notesCell, fmtBytes, fmtDuration, fmtRfc3339, table, badge
+  ui.js             — helpers: escapeHtml, notesCell, fmtBytes, fmtDuration, fmtDate, table, badge,
+                      flagBadges, shieldBadges, pathBadge, versionCell
+  modal.js          — the detail window: openModal(title, rows), detailRows
+  detail.js         — what a tunnel's detail says, by topic (tunnelDetail)
+  headers.js        — HTTP headers bore adds, as a table
   registry.js       — THE panel registry: ordered array of all panel objects
   style.css         — layout + theme
   panels/
-    overview.js     — version, counts, uptime, feature flags
+    overview.js     — version, uptime, counts, services, ports
     tunnels.js      — public tunnels table
-    secret.js       — secret tunnels table
+    secret.js       — secret tunnels, one card for each id
     ssh-jump.js     — SSH jump hosts table + sanitized operational details
     vhost.js        — vhost providers table
-    vpn.js          — VPN links + hub peers (feature-gated)
+    vpn.js          — VPN links: two sides, or a hub and its clients (feature-gated)
+    firewall.js     — rules, vhosts, events, summary, history (with src/admin_ui/firewall/)
     certs.js        — cert expiry tracking + countdown
-    config.js       — startup parameters (key/value, no refresh)
-    metrics.js      — memory, bandwidth, aggregate counts
+    config.js       — every setting by topic, with its option and what it is for (no refresh)
+    metrics.js      — every number by topic, now or since start; charts of the last 24 hours
 ```
 
 **Panel contract** (every panel module exports):
 ```js
 export default {
   id: 'tunnels',              // stable identifier
-  title: 'Public tunnels',     // sidebar label
+  title: 'Public',             // sidebar label and title of the page
+  about: 'Ports of this ...',  // one line under the title
   route: 'tunnels',           // hash route: #/tunnels
   endpoint: '/admin/api/v1/tunnels',  // API URL
-  refreshMs: 5000,            // poll interval (0 = no refresh)
+  refreshMs: 30000,           // poll interval (0 = no refresh)
+  // keepsView: true,         // render() updates `el` in place (firewall.js)
   render(el, data, ctx) {     // render(parentElement, jsonData, context)
     // ... build DOM from data
   }
@@ -217,7 +224,7 @@ export default [
 ### Memory metric (`MetricsView.mem_rss_bytes`)
 
 - **Linux:** real RSS from `/proc/self/statm` via the `procfs` crate
-- **macOS/Windows:** `None` (JSON `null`), displayed as "N/A" on the metrics panel
+- **macOS/Windows:** `None` (JSON `null`), with no row on the metrics panel
 - **Compilation:** target-gated to avoid `procfs` build failures on non-Linux
 
 ### VPN endpoint (`/admin/api/v1/vpn`)
@@ -303,6 +310,10 @@ npm test          # === node --test "test/admin_ui/**/*.test.js"
 - `metrics-rate.test.js` — **BUG-5**: `rateFromSamples` delta math + NaN/Inf guards
 - `notes.test.js` — **BUG-2**: short notes plain, long notes click-to-expand
 - `badges.test.js` — **BUG-3**: all flags surface as badges; only CSS-defined kinds
+- `read.js` — how the tests read a page: `deepText`, `byClass`, `pairs` (a `<dl>`), `rowsOf` (a table),
+  `settings` (Configuration), `fieldsOf` (a struct of `src/admin_views.rs`)
+- `config.test.js`, `metrics-day.test.js`, `tunnel-detail.test.js` — every field the server sends has its words
+- `vpn-render.test.js` — cards, hubs, paths, options, old clients
 - `ssh-jump.test.js` — dedicated endpoint/registry wiring, operational columns and HTML escaping
 - `dom-stub.js` — minimal headless DOM (not a real DOM; only what the code touches)
 
@@ -354,6 +365,10 @@ A bug-hunt pass over `/admin/status` found and fixed seven defects (plan:
 | **BUG-6** other panels | both | flag-sweep gap | `SecretView` now carries + renders `carriers` |
 
 ### TX/RX semantics & the performance guarantee (I-PERF)
+
+> Since 2026-06-20 the bytes are counted as they pass (`CountingStream`, one relaxed `fetch_add` for each
+> read or write), so an open transfer shows its progress. Since 2.2.0 a secret tunnel's stream also
+> feeds the row of its provider. What follows is how it began.
 
 The per-tunnel and global byte counters are summed **off the per-byte hot path**:
 a single `AtomicU64::fetch_add(.., Relaxed)` runs **once per closed proxied

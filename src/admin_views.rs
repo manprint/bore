@@ -21,13 +21,13 @@ pub struct SummaryView {
     pub udp: bool,
     /// Whether VPN brokering is enabled.
     pub vpn_enabled: bool,
-    /// Whether vhost reverse-proxy is enabled.
+    /// Whether vhost reverse-proxy is enabled, also while no client is connected.
     pub vhost_enabled: bool,
     /// Seconds since server started.
     pub uptime_secs: u64,
     /// Number of live public tunnels (Role::Public).
     pub public_tunnels: usize,
-    /// Number of live secret tunnels (Role::SecretProvider + Role::SecretConsumer).
+    /// Number of live secret tunnels: one for each id, whoever uses it.
     pub secret_tunnels: usize,
     /// Number of live vhost domains.
     pub vhost_domains: usize,
@@ -48,7 +48,7 @@ pub struct SummaryView {
     pub bind_tunnels: String,
     /// SSH gateway enabled.
     pub ssh_gateway: bool,
-    /// Number of SSH gateway tunnels (Secret provider/consumer only; vhost counts separately in vhost_domains).
+    /// Number of tunnels of any kind opened through the SSH gateway.
     pub ssh_tunnels: usize,
     /// SSH gateway advertised address (if configured).
     pub ssh_advertise_address: Option<String>,
@@ -240,9 +240,9 @@ pub struct VhostView {
     pub local_port: Option<u16>,
     /// Seconds since the provider registered.
     pub uptime_secs: u64,
-    /// Relay tx bytes (server→provider) for this subdomain.
+    /// Bytes sent to the visitors of this subdomain, on either path.
     pub relay_tx_bytes: u64,
-    /// Relay rx bytes (provider→server) for this subdomain.
+    /// Bytes received from the visitors of this subdomain, on either path.
     pub relay_rx_bytes: u64,
     /// Active proxied connections.
     pub active: usize,
@@ -379,9 +379,11 @@ pub struct VpnLinkView {
     pub direct: bool,
     /// Active path ("direct" if direct, else "relay").
     pub path: String,
-    /// Relay tx bytes.
+    /// Bytes sent to this side through the server. What goes over the direct path
+    /// does not pass here and is not known.
     pub relay_tx_bytes: u64,
-    /// Relay rx bytes.
+    /// Bytes received from this side through the server. Of a hub, both are those
+    /// of the clients connected now.
     pub relay_rx_bytes: u64,
     /// Seconds since connection registered.
     pub uptime_secs: u64,
@@ -406,6 +408,13 @@ pub struct VpnLinkView {
     /// Hub peers (if this is a hub listener).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hub_peers: Option<Vec<VpnPeerView>>,
+    /// How many clients this hub takes. `null` when it is not one.
+    #[serde(default)]
+    pub max_clients: Option<u16>,
+    /// What else this side was started with. `null` when the client is older than
+    /// 2.2.0 and does not say: then `auto_reconnect` says nothing either.
+    #[serde(default)]
+    pub options: Option<crate::shared::VpnOptions>,
     /// What the client says it is: `bore --version` of a native client, the SSH
     /// identification string of a gateway client, `None` when not reported (a
     /// `bore` older than the field). Client-declared, sanitized, display-only.
@@ -424,7 +433,8 @@ pub struct VpnPeerView {
     pub overlay: String,
     /// Real peer address.
     pub peer: String,
-    /// Advertised routes (as strings).
+    /// Networks this client exposes: always none, a hub does not take any from
+    /// its clients.
     pub advertised: Vec<String>,
     /// What the client says it is: `bore --version` of a native client, the SSH
     /// identification string of a gateway client, `None` when not reported (a
@@ -493,7 +503,7 @@ pub struct ConfigView {
     pub port_range: String,
     /// Control port.
     pub control_port: u16,
-    /// Max concurrent proxied connections per client.
+    /// Max concurrent proxied connections on the whole server.
     pub max_conns: u32,
     /// Server cap on one vhost or public tunnel (`0` = none).
     pub max_conns_per_tunnel: u32,
@@ -693,13 +703,13 @@ pub struct MetricsView {
     pub uptime_secs: u64,
     /// Process RSS in bytes (Option: Linux only, None on other platforms).
     pub mem_rss_bytes: Option<u64>,
-    /// Cumulative bytes sent (over all tunnels, all time).
+    /// Bytes sent to visitors by all tunnels since the server started.
     pub bandwidth_tx_bytes: u64,
-    /// Cumulative bytes received (over all tunnels, all time).
+    /// Bytes received from visitors by all tunnels since the server started.
     pub bandwidth_rx_bytes: u64,
     /// Number of live public tunnels (Role::Public).
     pub public_tunnels: usize,
-    /// Number of live secret tunnels (Role::SecretProvider + Role::SecretConsumer).
+    /// Number of live secret tunnels: one for each id, whoever uses it.
     pub secret_tunnels: usize,
     /// Number of live vhost domains.
     pub vhost_domains: usize,
@@ -708,13 +718,23 @@ pub struct MetricsView {
     /// Number of live VPN links (cfg vpn).
     #[cfg(feature = "vpn")]
     pub vpn_links: usize,
-    /// Total active connections across all tunnels.
+    /// Connections open now in all tunnels and vhosts.
     pub active_connections: usize,
-    /// Authentication / handshake failures.
+    /// Places of `--max-conns` taken now. More than `active_connections` when SSH
+    /// or VPN clients are connected: each of them takes one too.
+    pub conn_slots_used: usize,
+    /// All the places of `--max-conns`.
+    pub conn_slots_total: usize,
+    /// Native clients with a wrong secret or reservation key.
     pub auth_failures: u64,
-    /// Connection rejections (semaphore exhaustion).
+    /// Connections turned away because a limit was reached.
     pub conn_rejections: u64,
-    /// Direct-to-relay fallback count.
+    /// Tunnels that asked for the direct UDP path.
+    pub udp_tunnels: usize,
+    /// Those of them that are on it now, by the last connection they served.
+    pub udp_tunnels_direct: usize,
+    /// Connections that wanted the direct UDP path and were served over TCP, in
+    /// public tunnels, vhosts and jump hosts.
     pub direct_fallbacks: u64,
     /// Direct admissions refused because the server-wide direct-path memory
     /// budget (`--udp-memory-budget`) was full. Each one is a carrier that took
@@ -782,12 +802,15 @@ pub struct MetricsView {
     /// is disabled (D6). Never includes the upload credential.
     #[serde(default)]
     pub fast_link: Option<crate::fast_link::FastLinkMetricsView>,
-    /// Number of SSH gateway tunnels (SecretProvider/Consumer/Vhost with Transport::Ssh).
+    /// Number of tunnels of any kind opened through the SSH gateway.
     pub ssh_tunnels: usize,
     /// Count of native Bore transport tunnels.
     pub transport_bore: usize,
-    /// Count of SSH gateway transport tunnels.
+    /// Count of SSH gateway transport tunnels: the same as `ssh_tunnels`.
     pub transport_ssh: usize,
+    /// The last 24 hours, a quarter of an hour at a time, the oldest first.
+    #[serde(default)]
+    pub last_day: Vec<crate::last_day::Quarter>,
 }
 
 #[cfg(test)]
@@ -835,6 +858,8 @@ mod tests {
         #[cfg(feature = "vpn")]
         {
             let vpn = VpnLinkView {
+                max_clients: None,
+                options: None,
                 id: 1,
                 link_id: "site-a".into(),
                 role: "vpnlistener".into(),
@@ -976,8 +1001,12 @@ mod tests {
             #[cfg(feature = "vpn")]
             vpn_links: 0,
             active_connections: 42,
+            conn_slots_used: 0,
+            conn_slots_total: 0,
             auth_failures: 0,
             conn_rejections: 0,
+            udp_tunnels: 0,
+            udp_tunnels_direct: 0,
             direct_fallbacks: 0,
             direct_budget_refusals: 0,
             udp_direct_slots_available: None,
@@ -1001,6 +1030,7 @@ mod tests {
             ssh_tunnels: 0,
             transport_bore: 0,
             transport_ssh: 0,
+            last_day: Vec::new(),
         };
         let json = serde_json::to_value(&metrics).unwrap();
         assert_eq!(json["active_connections"], 42);
@@ -1021,8 +1051,12 @@ mod tests {
             #[cfg(feature = "vpn")]
             vpn_links: 0,
             active_connections: 10,
+            conn_slots_used: 0,
+            conn_slots_total: 0,
             auth_failures: 5,
             conn_rejections: 3,
+            udp_tunnels: 0,
+            udp_tunnels_direct: 0,
             direct_fallbacks: 2,
             direct_budget_refusals: 5,
             udp_direct_slots_available: Some(30),
@@ -1046,6 +1080,7 @@ mod tests {
             ssh_tunnels: 0,
             transport_bore: 0,
             transport_ssh: 0,
+            last_day: Vec::new(),
         };
         let json = serde_json::to_value(&metrics).unwrap();
         assert_eq!(json["auth_failures"], 5);

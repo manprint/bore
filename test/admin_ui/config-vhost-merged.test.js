@@ -7,17 +7,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
+import { deepText } from './read.js';
 import configPanel from '../../src/admin_ui/panels/config.js';
-
-/** Recursively collect text from a stub node tree (badges sit one level down). */
-function deepText(node) {
-    if (!node) return '';
-    let out = node.textContent || '';
-    (node.children || []).forEach(child => {
-        out += deepText(child);
-    });
-    return out;
-}
 
 function rowFor(container, label) {
     let found = null;
@@ -95,4 +86,12 @@ test('T-CFGVHOST: multi-line values are stacked, not laid out side by side', asy
     const valEl = rowFor(container, 'Vhost Default Response Headers').children[1];
     assert.match(valEl.className, /config-value-stack/);
     assert.equal(valEl.children.length, 2, 'one line per header');
+});
+
+test('T-CFGVHOST: a header that is only added when missing says so, without its mark', async () => {
+    const el = document.createElement('div');
+    await configPanel.render(el, { vhost_default_response_headers: { '?X-Frame-Options': 'SAMEORIGIN' } });
+    const text = deepText(rowFor(el.children[0], 'Vhost Default Response Headers').children[1]);
+    assert.match(text, /^X-Frame-Options: SAMEORIGIN/);
+    assert.match(text, /only if missing/);
 });

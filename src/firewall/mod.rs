@@ -29,7 +29,7 @@ mod view;
 pub mod waf;
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ pub(crate) use http::{admit, BodyCheck, Visit};
 pub(crate) use port::carry;
 #[cfg(feature = "ssh-gateway")]
 pub(crate) use port::PortVisit;
+pub(crate) use update::write;
 pub(crate) use view::{Active, Filter, Question, Shielded};
 
 use config::Mode;
@@ -132,6 +133,11 @@ impl Firewall {
         tokio::spawn(follow(Arc::downgrade(&firewall), store));
         tokio::spawn(save(Arc::downgrade(&firewall)));
         Ok(firewall)
+    }
+
+    /// The directory of what is kept from one start to the next.
+    pub(crate) fn log_dir(&self) -> Option<&Path> {
+        self.config.log.as_deref()
     }
 
     /// Keep what happened. The numbers are written less often than the events,

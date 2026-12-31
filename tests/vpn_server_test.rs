@@ -82,6 +82,7 @@ async fn vpn_ctrl_connect() -> Delimited<bore_cli::mux::Stream> {
 
 fn pool_hello_vpn(id: &str) -> ClientMessage {
     ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         max_clients: 0,
         id: id.to_string(),
@@ -103,6 +104,7 @@ fn pool_hello_vpn(id: &str) -> ClientMessage {
 
 fn pool_connect_vpn(id: &str) -> ClientMessage {
     ClientMessage::ConnectVpn {
+        options: None,
         id: id.to_string(),
         advertised: vec![],
         addr: VpnAddrRequest::Pool,
@@ -556,6 +558,7 @@ async fn vpn_server_overlap_rejected() {
     let listener_task = tokio::spawn(async move {
         let mut ctrl = vpn_ctrl_connect().await;
         ctrl.send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 0,
             id: "ov".into(),
@@ -583,6 +586,7 @@ async fn vpn_server_overlap_rejected() {
     // Connector also advertises 192.168.1.0/24 → overlap
     let mut ctrl = vpn_ctrl_connect().await;
     ctrl.send(ClientMessage::ConnectVpn {
+        options: None,
         id: "ov".into(),
         advertised: vec![cidr],
         addr: VpnAddrRequest::Pool,
@@ -628,6 +632,7 @@ async fn vpn_server_addr_mode_mismatch_rejected() {
     // Connector uses Static → mode mismatch.
     let mut ctrl = vpn_ctrl_connect().await;
     ctrl.send(ClientMessage::ConnectVpn {
+        options: None,
         id: "mm".into(),
         advertised: vec![],
         addr: VpnAddrRequest::Static {
@@ -666,6 +671,7 @@ async fn vpn_server_static_inconsistent_pair_rejected() {
     let _listener = tokio::spawn(async {
         let mut ctrl = vpn_ctrl_connect().await;
         ctrl.send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 0,
             id: "si".into(),
@@ -697,6 +703,7 @@ async fn vpn_server_static_inconsistent_pair_rejected() {
     // Connector: .2/.1 but wrong peer (inconsistent mirror)
     let mut ctrl = vpn_ctrl_connect().await;
     ctrl.send(ClientMessage::ConnectVpn {
+        options: None,
         id: "si".into(),
         advertised: vec![],
         addr: VpnAddrRequest::Static {
@@ -1024,6 +1031,7 @@ async fn vpn_hub_broker_timeout_honours_the_configured_punch_timeout() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 4,
             id: "hubto".into(),
@@ -1513,6 +1521,7 @@ async fn vpn_carriers_negotiation() {
     let mut l_ctrl = vpn_ctrl_connect().await;
     l_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 0,
             id: "neg1".into(),
@@ -1537,6 +1546,7 @@ async fn vpn_carriers_negotiation() {
     let mut c_ctrl = vpn_ctrl_connect().await;
     c_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "neg1".into(),
             advertised: vec![],
             addr: VpnAddrRequest::Pool,
@@ -1712,6 +1722,7 @@ async fn vpn_server_hub_pairs_multiple_connectors() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 4,
             id: "hub1".into(),
@@ -1756,6 +1767,7 @@ async fn vpn_server_hub_pairs_multiple_connectors() {
         let mut c_ctrl = vpn_ctrl_connect().await;
         c_ctrl
             .send(ClientMessage::ConnectVpn {
+                options: None,
                 id: "hub1".into(),
                 advertised: vec![],
                 addr: VpnAddrRequest::Pool,
@@ -1832,6 +1844,7 @@ async fn vpn_server_hub_rejects_connector_advertise() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 2,
             id: "hub_no_advertise".into(),
@@ -1856,6 +1869,7 @@ async fn vpn_server_hub_rejects_connector_advertise() {
     let mut c_ctrl = vpn_ctrl_connect().await;
     c_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "hub_no_advertise".into(),
             advertised: vec!["10.10.0.0/16".parse().unwrap()],
             addr: VpnAddrRequest::Pool,
@@ -1891,6 +1905,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 2,
             id: "hub_cap".into(),
@@ -1918,6 +1933,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
         let mut c_ctrl = vpn_ctrl_connect().await;
         c_ctrl
             .send(ClientMessage::ConnectVpn {
+                options: None,
                 id: "hub_cap".into(),
                 advertised: vec![],
                 addr: VpnAddrRequest::Pool,
@@ -1954,6 +1970,7 @@ async fn vpn_server_hub_rejects_when_at_capacity() {
     let mut c3_ctrl = vpn_ctrl_connect().await;
     c3_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "hub_cap".into(),
             advertised: vec![],
             addr: VpnAddrRequest::Pool,
@@ -1989,6 +2006,7 @@ async fn vpn_relay_hub_injects_peer_id_header() {
     let mut hub_ctrl = vpn_ctrl_connect().await;
     hub_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 2,
             id: "hub_relay".into(),
@@ -2013,6 +2031,7 @@ async fn vpn_relay_hub_injects_peer_id_header() {
     let mut c_ctrl = vpn_ctrl_connect().await;
     c_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "hub_relay".into(),
             advertised: vec![],
             addr: VpnAddrRequest::Pool,
@@ -2046,6 +2065,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
     let mut l_ctrl = vpn_ctrl_connect().await;
     l_ctrl
         .send(ClientMessage::HelloVpn {
+            options: None,
             quic_cert: None,
             max_clients: 1, // or 0 = default
             id: "1to1_consume".into(),
@@ -2072,6 +2092,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
     let mut c_ctrl = vpn_ctrl_connect().await;
     c_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "1to1_consume".into(),
             advertised: vec![],
             addr: VpnAddrRequest::Pool,
@@ -2098,6 +2119,7 @@ async fn vpn_server_legacy_1to1_still_consumes_entry() {
     let mut c2_ctrl = vpn_ctrl_connect().await;
     c2_ctrl
         .send(ClientMessage::ConnectVpn {
+            options: None,
             id: "1to1_consume".into(),
             advertised: vec![],
             addr: VpnAddrRequest::Pool,
@@ -2157,6 +2179,7 @@ async fn vpn_broker_hands_the_listener_certificate_to_the_connector() {
     for (id, max_clients, sent, forwarded) in cases {
         let mut hello = pool_hello_vpn(id);
         if let ClientMessage::HelloVpn {
+            options: None,
             quic_cert,
             max_clients: clients,
             ..

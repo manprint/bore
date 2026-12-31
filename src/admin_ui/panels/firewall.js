@@ -25,7 +25,11 @@ const DATA = {
     countries: { label: 'Countries', days: 62 },
     attackers: { label: 'Addresses of attackers', days: 30 },
     scanners: { label: 'Addresses of scanners', days: 30 },
-    ddos: { label: 'Addresses of DDoS', days: 30 },
+    ddos: {
+        label: 'Addresses seen in DDoS attacks',
+        days: 30,
+        without: 'no list, as nobody publishes a reliable one. It is optional, and it is not what protects from DDoS (manual, section 16)',
+    },
 };
 
 // ─── Rules ───────────────────────────────────────────────────────────────────
@@ -160,8 +164,8 @@ function rulesTab(view, openVhost) {
 }
 
 function dataLine(data) {
-    const { label, days } = DATA[data.what] ?? { label: data.what, days: Infinity };
-    if (!data.file) return node('p', 'fw-hint', `${label}: none`);
+    const { label, days, without } = DATA[data.what] ?? { label: data.what, days: Infinity };
+    if (!data.file) return node('p', 'fw-hint', `${label}: ${without ?? 'none'}`);
     const age = Math.floor(Date.now() / 1000) - (data.made ?? 0);
     const old = data.made && age > days * 86400;
     return node('p', 'fw-hint',
@@ -297,6 +301,7 @@ let view = null;
 export default {
     id: 'firewall',
     title: 'Firewall',
+    about: 'Who may enter where, and who was refused. Read only: the rules are files on the server.',
     route: 'firewall',
     endpoint: API,
     refreshMs: 5000,

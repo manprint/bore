@@ -614,6 +614,9 @@ pub struct VhostEntry {
     /// invisible from the admin API.
     #[cfg(feature = "udp")]
     pub direct_fallbacks: AtomicU64,
+    /// The same count, of the whole server: it stays when this provider leaves.
+    #[cfg(feature = "udp")]
+    pub(crate) server_fallbacks: Arc<AtomicU64>,
     /// Which transport the most recent proxied connection actually used
     /// ([`VHOST_PATH_UNKNOWN`] / [`VHOST_PATH_RELAY`] / [`VHOST_PATH_DIRECT`]).
     pub last_path: std::sync::atomic::AtomicU8,
@@ -1098,6 +1101,8 @@ pub async fn serve_vhost_provider(
                 direct_stream_opens: AtomicU64::new(0),
                 #[cfg(feature = "udp")]
                 direct_fallbacks: AtomicU64::new(0),
+                #[cfg(feature = "udp")]
+                server_fallbacks: Arc::clone(&admin.totals().direct_fallbacks),
                 last_path: std::sync::atomic::AtomicU8::new(VHOST_PATH_UNKNOWN),
                 active: Arc::new(AtomicUsize::new(0)),
                 carrier_target: Arc::clone(&carrier_target_pub),
@@ -1647,9 +1652,9 @@ pub(crate) async fn relay_vhost(
                     // Only a tunnel that ASKED for the direct path can fall back
                     // from it; a plain relay tunnel is not "falling back".
                     if entry.udp {
-                        entry
-                            .direct_fallbacks
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for counter in [&entry.direct_fallbacks, &*entry.server_fallbacks] {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     let (stream, bulk) =
                         open_relay_carrier(entry, forward_ip.as_deref(), addr).await?;
@@ -1704,6 +1709,10 @@ pub(crate) async fn relay_vhost(
     // close, so the admin Vhost TX/RX columns update for open connections.
     // Wrapping the public side captures both directions: request bytes are
     // read from it, response bytes are written to it.
+    // The first head was read before there was where to count it.
+    for received in [&entry.relay_rx_bytes, &grx] {
+        received.fetch_add(head.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let counted = crate::shared::CountingStream::new(
         public,
         entry.relay_rx_bytes.clone(),
@@ -3355,6 +3364,8 @@ reservations:
             direct_stream_opens: AtomicU64::new(0),
             #[cfg(feature = "udp")]
             direct_fallbacks: AtomicU64::new(0),
+            #[cfg(feature = "udp")]
+            server_fallbacks: Arc::default(),
             last_path: std::sync::atomic::AtomicU8::new(crate::vhost::VHOST_PATH_UNKNOWN),
             active: Arc::new(AtomicUsize::new(0)),
             carrier_target: Arc::new(AtomicUsize::new(1)),

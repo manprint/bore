@@ -700,8 +700,12 @@ fn t_views_serialize_stable() {
         #[cfg(feature = "vpn")]
         vpn_links: 0,
         active_connections: 5,
+        conn_slots_used: 0,
+        conn_slots_total: 0,
         auth_failures: 0,
         conn_rejections: 0,
+        udp_tunnels: 0,
+        udp_tunnels_direct: 0,
         direct_fallbacks: 0,
         direct_budget_refusals: 0,
         udp_direct_slots_available: None,
@@ -725,6 +729,7 @@ fn t_views_serialize_stable() {
         ssh_tunnels: 0,
         transport_bore: 0,
         transport_ssh: 0,
+        last_day: Vec::new(),
     };
     let json_metrics = serde_json::to_value(&metrics).expect("serialize MetricsView");
     assert_no_secret_keys(&json_metrics, "");
@@ -733,6 +738,8 @@ fn t_views_serialize_stable() {
     #[cfg(feature = "vpn")]
     {
         let vpn_link = VpnLinkView {
+            max_clients: None,
+            options: None,
             client_version: Some("1.5.0 - main - 0123abcd".into()),
             client_version_status: bore_cli::admin::ClientVersionStatus::Same,
             id: 3,
@@ -764,6 +771,8 @@ fn t_views_serialize_stable() {
 
         // VpnLinkView with hub_peers (nested VpnPeerView objects).
         let vpn_hub = VpnLinkView {
+            max_clients: None,
+            options: None,
             client_version: Some("1.5.0 - main - 0123abcd".into()),
             client_version_status: bore_cli::admin::ClientVersionStatus::Same,
             id: 4,
@@ -1597,9 +1606,18 @@ fn t_secret_counts_track_registry() {
     let c2 = reg.register(secret_entry(Role::SecretConsumer, "203.0.113.2:40002"));
     let zombie = reg.register(secret_entry(Role::SecretConsumer, "203.0.113.2:40003"));
 
-    // 1 provider + 3 consumers = 4.
-    assert_eq!(bore_cli::admin_api::summary(&server).secret_tunnels, 4);
-    assert_eq!(bore_cli::admin_api::metrics(&server).secret_tunnels, 4);
+    // One tunnel, whoever uses it, and another.
+    let count = |server: &Server| {
+        let summary = bore_cli::admin_api::summary(server).secret_tunnels;
+        assert_eq!(bore_cli::admin_api::metrics(server).secret_tunnels, summary);
+        summary
+    };
+    let mut other = secret_entry(Role::SecretConsumer, "203.0.113.3:40001");
+    other.secret_id = Some("svc-b".into());
+    let other = reg.register(other);
+    assert_eq!(count(&server), 2);
+    drop(other);
+    assert_eq!(count(&server), 1);
 
     // T-COUNT2: dropping a Registration (what the recv-deadline reaper triggers
     // when it returns from the loop) removes the entry from the snapshot...
@@ -1609,12 +1627,12 @@ fn t_secret_counts_track_registry() {
         3,
         "dropped registration must vanish from the snapshot"
     );
-    // ...and the counts drop with it (no zombie inflation).
-    assert_eq!(bore_cli::admin_api::summary(&server).secret_tunnels, 3);
-    assert_eq!(bore_cli::admin_api::metrics(&server).secret_tunnels, 3);
-
+    // ...and the count goes with the last of them (no zombie inflation).
+    assert_eq!(count(&server), 1);
+    drop((_p, _c1));
+    assert_eq!(count(&server), 1);
     drop(c2);
-    assert_eq!(bore_cli::admin_api::summary(&server).secret_tunnels, 2);
+    assert_eq!(count(&server), 0);
 }
 
 /// Phase 4.5 (SSH gateway): `Entry`/`NewEntry` gained additive `transport` +

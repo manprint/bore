@@ -209,7 +209,7 @@ async fn addresses(web: &Web, file: PathBuf, urls: &[String]) -> Result<String> 
 }
 
 /// Replace a file at once: there is never half of it, nor none.
-pub(super) fn write(file: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write(file: &Path, bytes: &[u8]) -> Result<()> {
     let folder = file.parent().context("a file is in a folder")?;
     let mut name = OsString::from(".");
     name.push(file.file_name().unwrap_or_default());

@@ -12,6 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
+import { rowsOf } from './read.js';
 import { clientVersionInfo, versionCell } from '../../src/admin_ui/ui.js';
 import { detailRows } from '../../src/admin_ui/modal.js';
 import tunnelsPanel from '../../src/admin_ui/panels/tunnels.js';
@@ -199,17 +200,13 @@ test('T-CLIENTVER: VPN sides and hub peers show their own client version', async
             { id: 2, link_id: 'site-a', role: 'vpnconnector', peer: '198.51.100.9:4000', overlay: '10.99.0.2/32', path: 'relay', ...OLDER },
         ],
     });
-    const sides = byClass(el, 'vpn-side');
-    assert.equal(sides.length, 2);
-    assert.ok(sides[0].innerHTML.includes('Client Version:'), 'labelled on the side');
-    assert.ok(sides[0].innerHTML.includes('1.5.0'), 'listener shows its own version');
-    assert.ok(sides[1].innerHTML.includes('1.4.2') && sides[1].innerHTML.includes('older'), 'connector shows its own');
-    assert.ok(sides[0].innerHTML.includes('cv-inline'), 'one-line variant inside a card');
+    const inline = byClass(byClass(el, 'vpn-side')[0], 'cv-inline');
+    assert.equal(inline.length, 1, 'one-line variant inside a card');
+    assert.ok(deepText(inline[0]).includes('1.5.0'), 'the listener shows its own version');
 
-    const peers = byClass(el, 'vpn-peer-row');
-    assert.equal(peers.length, 1);
-    assert.ok(peers[0].innerHTML.includes('vpn-peer-version'));
-    assert.ok(peers[0].innerHTML.includes('1.4.2'), 'hub roster shows the spoke\'s version');
+    const [spoke] = rowsOf(el);
+    assert.ok(deepText(spoke['Client Version']).includes('1.4.2'), "the hub's list shows the spoke's version");
+    assert.ok(deepText(spoke['Client Version']).includes('older'));
 });
 
 test('T-CLIENTVER: the detail modal folds version + status into one row', () => {

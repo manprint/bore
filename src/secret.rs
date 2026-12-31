@@ -423,7 +423,8 @@ pub async fn serve_provider(
         id: id.clone(),
     };
     // Live admin entry for this provider; dropped (removed) when it disconnects.
-    let admin_reg = admin.register(display.fill(NewEntry {
+    let served = pool.served.clone();
+    let row = display.fill(NewEntry {
         role: Role::SecretProvider,
         peer,
         secret_id: Some(id.clone()),
@@ -456,7 +457,9 @@ pub async fn serve_provider(
         transport: crate::admin::Transport::Bore,
         identity: None,
         client_version: None,
-    }));
+    });
+    let admin_reg =
+        admin.register_with_counters(row, served.active, served.tx_bytes, served.rx_bytes);
     info!(%id, "secret provider registered");
     control.send(ServerMessage::Ok).await?;
 
@@ -615,6 +618,7 @@ pub async fn serve_consumer(
     }
     control.send(ServerMessage::Ok).await?;
 
+    let local_proxy_port = display.local_proxy_port;
     // A primary consumer registers a live admin entry (removed when it disconnects).
     // An extra relay *carrier* (`--carriers N` opens N-1 of these) registers NOTHING
     // and is never reaped (I-2/I-3): its data substreams are still accepted and
@@ -659,23 +663,19 @@ pub async fn serve_consumer(
             client_version: None,
         })))
     };
-    let active = admin_reg
-        .as_ref()
-        .map(|r| r.active())
-        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-    // Per-tunnel relay byte counters for this consumer (shown on the admin page),
-    // summed off the hot path once per closed relayed substream. A carrier owns no
-    // entry, so it gets throwaway counters here; its bytes still count toward the
-    // global server totals inside `relay()`.
-    let (relay_tx, relay_rx) = admin_reg
-        .as_ref()
-        .map(|r| r.relay_bytes())
-        .unwrap_or_else(|| {
-            (
-                Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            )
-        });
+    // What this consumer uses (shown on the admin page). A carrier owns no entry: it
+    // counts in the one of the consumer it belongs to. That is not known for a
+    // client older than 2.2.0, whose carriers are counted only in the provider's
+    // row and in the totals of the server.
+    let (active, relay_tx, relay_rx) = match &admin_reg {
+        Some(reg) => {
+            let (relay_tx, relay_rx) = reg.relay_bytes();
+            (reg.active(), relay_tx, relay_rx)
+        }
+        None => admin
+            .consumer_counters(&id, peer.ip(), local_proxy_port)
+            .unwrap_or_default(),
+    };
 
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -779,6 +779,7 @@ pub async fn serve_consumer(
                 let permit = match Arc::clone(&permits).try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
+                        admin.totals().conn_rejections.fetch_add(1, Ordering::Relaxed);
                         warn!(%id, "too many active connections, dropping");
                         continue;
                     }
@@ -804,6 +805,9 @@ pub async fn serve_consumer(
         }
     }
 }
+
+/// Why a consumer is on the relay when the other end offers no direct path.
+const NO_UDP_PROVIDER: &str = "no udp-capable provider registered";
 
 /// Broker a UDP direct path: look up the provider, mint a shared nonce, tell the
 /// provider to punch toward the consumer, and reply to the consumer with the
@@ -859,7 +863,7 @@ async fn broker_udp(
         // registered`, which is the ordinary order of events for a pair that
         // comes up together.
         if let Some(reg) = admin_reg {
-            reg.set_secret_path("relay", Some("no udp-capable provider registered".into()));
+            reg.set_secret_path("relay", Some(NO_UDP_PROVIDER.into()));
         }
         control.send(ServerMessage::UdpUnavailable).await?;
         return Ok(());
@@ -935,6 +939,9 @@ async fn broker_udp(
         return Ok(());
     }
     info!(%id, "brokered udp direct path (consumer told to punch)");
+    if let Some(reg) = admin_reg {
+        reg.correct_path_reason(NO_UDP_PROVIDER, "no direct path yet: bore keeps trying");
+    }
     control
         .send(ServerMessage::UdpPunch {
             nonce,
@@ -1014,12 +1021,14 @@ async fn relay(
         .await
         .context("all provider carriers unavailable")?;
 
+    let _served = ActiveGuard::new(Arc::clone(&pool.served.active));
     let buf = proxy_buffer_size();
     // Count bytes LIVE as they flow (not only on close) so the admin secret-tunnel
     // TX/RX columns update while the connection is open. `rx`/`tx` map to the
     // (consumer→provider, provider→consumer) directions `copy_bidirectional`
     // would have returned.
-    let mut counted = crate::shared::CountingStream::new(consumer, erx, etx, grx, gtx);
+    let mut counted =
+        crate::shared::CountingStream::new(consumer, erx, etx, grx, gtx).served_by(&pool.served);
     tokio::io::copy_bidirectional_with_sizes(&mut counted, &mut provider, buf, buf).await?;
     Ok(())
 }
@@ -1543,6 +1552,7 @@ impl Proxy {
                     insecure,
                     secret,
                     tcp_secret_id,
+                    bind_addr.port(),
                     &pool,
                     carriers,
                     &carrier_activities,
@@ -2243,11 +2253,13 @@ fn spawn_closed_monitor(conn: crate::holepunch::DirectConn) -> oneshot::Receiver
 /// server, register as a consumer of `id`, and add its substream opener to `pool`.
 /// A drain task reads (and discards) the server heartbeats so the connection stays
 /// alive, and marks the carrier dead when it drops (so the pool prunes it).
+#[allow(clippy::too_many_arguments)]
 async fn open_consumer_carrier(
     endpoint: &Endpoint,
     insecure: bool,
     secret: Option<&str>,
     id: &str,
+    local_proxy_port: u16,
     pool: &Arc<CarrierPool>,
     max: u16,
     activities: &crate::liveness::ConnActivities,
@@ -2269,7 +2281,8 @@ async fn open_consumer_carrier(
             carriers: 0,
             auto_reconnect: false,
             udp: false,
-            local_proxy_port: 0,
+            // By this, and by the address, the server knows whose carrier it is.
+            local_proxy_port,
             nat_udp_preferred_port: 0,
             nat_udp_release_timeout: 0,
             stun_server: None,

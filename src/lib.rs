@@ -47,6 +47,7 @@ pub mod holepunch;
 mod http_framing;
 mod http_inject;
 mod http_requests;
+pub mod last_day;
 mod limits;
 pub mod liveness;
 pub mod mux;

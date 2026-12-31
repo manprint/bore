@@ -180,6 +180,21 @@ impl Drop for BulkTicket {
 pub struct CarrierPool {
     carriers: Mutex<Vec<Carrier>>,
     next: AtomicUsize,
+    /// What a secret provider served, whoever asked. The row of the provider
+    /// shows it; nothing writes it for the other kinds of tunnel.
+    pub(crate) served: Served,
+}
+
+/// What a secret provider served over the relay. Each consumer counts what is its
+/// own, and takes the numbers away when it leaves: these stay.
+#[derive(Clone, Default)]
+pub(crate) struct Served {
+    /// Connections open now.
+    pub(crate) active: Arc<AtomicUsize>,
+    /// Bytes sent to consumers.
+    pub(crate) tx_bytes: Arc<AtomicU64>,
+    /// Bytes received from consumers.
+    pub(crate) rx_bytes: Arc<AtomicU64>,
 }
 
 impl CarrierPool {
@@ -189,6 +204,7 @@ impl CarrierPool {
         Self {
             carriers: Mutex::new(vec![Carrier::new(first)]),
             next: AtomicUsize::new(0),
+            served: Served::default(),
         }
     }
 

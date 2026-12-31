@@ -966,14 +966,15 @@ sopravvivere a un riavvio:
 | `firewall.log` | gli eventi, uno per riga; al massimo 5 file da 20 MB | ogni 5 secondi |
 | `traffic.json` | chi è arrivato negli ultimi 7 giorni e chi è bannato adesso | ogni minuto |
 | `history.json` | i totali di ogni giorno, per un anno: pochi MB | a mezzanotte UTC |
+| `last-day.json` | traffico e connessioni delle ultime 24 ore, per i grafici di Metrics: niente indirizzi | ogni minuto |
 
 - Quando il server si ferma (`docker stop`, `systemctl stop`) scrive ciò che manca. Se invece cade
   la corrente si perde al massimo l'ultimo minuto.
-- `traffic.json` e `history.json` sono solo per bore, e si possono cancellare a server fermo: i
-  numeri ricominciano da zero e i ban finiscono. Se uno è rovinato il server parte lo stesso, lo
-  dice nel log e lo mette da parte come `.damaged`.
+- `traffic.json`, `history.json` e `last-day.json` sono solo per bore, e si possono cancellare a
+  server fermo: i numeri ricominciano da zero e i ban finiscono. Se uno è rovinato il server parte
+  lo stesso e lo dice nel log; i primi due li mette da parte come `.damaged`.
 - `firewall.log` e `traffic.json` contengono gli **indirizzi IP dei visitatori**: tienine conto se
-  copi o conservi quella cartella. In `history.json` non ce ne sono.
+  copi o conservi quella cartella. In `history.json` e `last-day.json` non ce ne sono.
 
 `firewall.log` si può leggere anche con altri programmi. Ogni riga è un oggetto JSON:
 
@@ -1175,6 +1176,11 @@ visitatore sarebbe rifiutato.
 | `reputation/attackers.txt` | chi attacca | [IPsum](https://github.com/stamparm/ipsum) (indirizzi presenti in almeno 3 liste nere) e [Spamhaus DROP](https://www.spamhaus.org/drop/) (reti in mano a criminali) |
 | `reputation/scanners.txt` | chi scandaglia Internet | [Maltrail](https://github.com/stamparm/maltrail) |
 | `reputation/ddos.txt` | chi fa attacchi DDoS | solo tu |
+
+> **`ddos.txt` che manca non vuol dire niente protezione dai DDoS.** È solo un elenco di indirizzi
+> facoltativo, e nessuno ne pubblica uno affidabile: per questo nella dashboard si legge
+> *no list, as nobody publishes a reliable one*. Che cosa protegge davvero è nella
+> [sezione 16](#16-che-cosa-il-firewall-non-fa).
 
 Il server li cerca prima nella cartella del firewall, poi in quella di `--firewall-data`
 (`BORE_FIREWALL_DATA`). L'immagine Docker ha i suoi in `/usr/share/bore`, del giorno in cui
@@ -1509,7 +1515,12 @@ sulla stessa macchina, una richiesta alla volta):
   riconosce gli attacchi noti, non quelli mirati.
 - **Non guarda dentro ciò che è cifrato** da altri: tunnel segreti, VPN, una porta che fa
   HTTPS da sé.
-- **Non ferma un attacco DDoS** che riempie la banda: quello va fermato prima del server.
+- **Non ferma un attacco DDoS** che riempie la banda: quello va fermato prima del server, dal
+  fornitore della macchina. Contro quelli più piccoli, che cercano di esaurire il server, bore ha
+  altre difese. Sempre attive: `--max-conns`, 10 secondi al massimo per l'handshake TLS, 256
+  handshake QUIC in attesa al massimo, e chi non dice che cosa vuole è il primo a essere chiuso
+  quando i posti finiscono. Da accendere: `--max-conns-per-tunnel` e `--max-conns-per-ip`. Le
+  regole per paese, i `rate-limit` e i ban di questo manuale si aggiungono a quelle.
 - Il controllo per paese si aggira con una VPN.
 - Il WAF vede i primi 8 KB del contenuto, e nulla di ciò che è compresso o che passa in un
   WebSocket.

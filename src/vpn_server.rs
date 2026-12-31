@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use crate::mux;
 use crate::secret;
 use crate::shared::{
     proxy_buffer_size, ClientMessage, CountingStream, Delimited, Ipv4Net, ServerMessage,
-    UdpDirectTuning, VpnAddrRequest, UDP_NONCE_LEN,
+    UdpDirectTuning, VpnAddrRequest, VpnOptions, UDP_NONCE_LEN,
 };
 
 /// VPN provider registry, keyed by VPN link ID.
@@ -626,6 +626,7 @@ pub async fn serve_vpn_listener(
     transport: Option<crate::liveness::TransportReaper>,
     client_version: Option<String>,
     quic_cert: Option<String>,
+    options: Option<VpnOptions>,
 ) -> Result<()> {
     // Plan 005, D6: a listener that declared a heartbeat is heartbeated while
     // it waits, may beat back, and is reaped on transport silence. `None` is
@@ -821,6 +822,10 @@ pub async fn serve_vpn_listener(
         identity: None,
         client_version: client_version.clone(),
     });
+    admin_reg.set_vpn_options(
+        options.map(VpnOptions::bounded),
+        (effective_max_clients > 1).then_some(effective_max_clients),
+    );
 
     info!(%id, "vpn listener registered, waiting for connector");
 
@@ -1180,6 +1185,7 @@ pub async fn serve_vpn_connector(
     nat_udp_preferred_port: u16,
     transport: Option<crate::liveness::TransportReaper>,
     client_version: Option<String>,
+    options: Option<VpnOptions>,
 ) -> Result<()> {
     info!(%id, "vpn connector connecting");
     // Plan 005, D6: a connector that declared a heartbeat may beat and is
@@ -1198,6 +1204,10 @@ pub async fn serve_vpn_connector(
     let _permit = match Arc::clone(&conn_permits).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
+            admin
+                .totals()
+                .conn_rejections
+                .fetch_add(1, Ordering::Relaxed);
             warn!(%id, "vpn max connections reached");
             control
                 .send(ServerMessage::VpnError(
@@ -1356,6 +1366,7 @@ pub async fn serve_vpn_connector(
             identity: None,
             client_version: client_version.clone(),
         });
+        admin_reg.set_vpn_options(options.map(VpnOptions::bounded), None);
         admin_reg.set_overlay(format!("{}/32", peer_slot.overlay));
 
         // Set up relay acceptor for this peer
@@ -1363,26 +1374,28 @@ pub async fn serve_vpn_connector(
         let active_counter = admin_reg.active();
         let (relay_tx, relay_rx) = admin_reg.relay_bytes();
         let peer_id = peer_slot.peer_id;
+        let rejections = Arc::clone(&admin.totals().conn_rejections);
         let acceptor_handle = tokio::spawn(async move {
             while let Some(connector_stream) = acceptor.accept().await {
                 let permit = match Arc::clone(&conn_permits).try_acquire_owned() {
                     Ok(p) => p,
-                    Err(_) => continue,
+                    Err(_) => {
+                        rejections.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                 };
                 let listener_opener = listener_opener.clone();
                 let id = id_clone.clone();
                 let guard = crate::admin::ActiveGuard::new(Arc::clone(&active_counter));
                 let grx_clone = Arc::clone(&grx);
                 let gtx_clone = Arc::clone(&gtx);
-                let counted = CountingStream {
-                    inner: connector_stream,
-                    rx: Arc::clone(&relay_rx),
-                    tx: Arc::clone(&relay_tx),
-                    grx: grx_clone,
-                    gtx: gtx_clone,
-                    // VPN relay is not scheduled per proxied HTTP connection.
-                    bulk: None,
-                };
+                let counted = CountingStream::new(
+                    connector_stream,
+                    Arc::clone(&relay_rx),
+                    Arc::clone(&relay_tx),
+                    grx_clone,
+                    gtx_clone,
+                );
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _guard = guard;
@@ -1793,6 +1806,7 @@ pub async fn serve_vpn_connector(
         identity: None,
         client_version: client_version.clone(),
     });
+    admin_reg.set_vpn_options(options.map(VpnOptions::bounded), None);
     admin_reg.set_overlay(format!("{connector_overlay}/30"));
 
     // Set up relay: accept substreams from connector, forward to listener.
@@ -1801,26 +1815,28 @@ pub async fn serve_vpn_connector(
     let id_clone = id.clone();
     let active_counter = admin_reg.active();
     let (relay_tx, relay_rx) = admin_reg.relay_bytes();
+    let rejections = Arc::clone(&admin.totals().conn_rejections);
     let acceptor_handle = tokio::spawn(async move {
         while let Some(connector_stream) = acceptor.accept().await {
             let permit = match Arc::clone(&conn_permits).try_acquire_owned() {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(_) => {
+                    rejections.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             };
             let listener_opener = listener_opener.clone();
             let id = id_clone.clone();
             let guard = crate::admin::ActiveGuard::new(Arc::clone(&active_counter));
             let grx_clone = Arc::clone(&grx);
             let gtx_clone = Arc::clone(&gtx);
-            let counted = CountingStream {
-                inner: connector_stream,
-                rx: Arc::clone(&relay_rx),
-                tx: Arc::clone(&relay_tx),
-                grx: grx_clone,
-                gtx: gtx_clone,
-                // VPN relay is not scheduled per proxied HTTP connection.
-                bulk: None,
-            };
+            let counted = CountingStream::new(
+                connector_stream,
+                Arc::clone(&relay_rx),
+                Arc::clone(&relay_tx),
+                grx_clone,
+                gtx_clone,
+            );
             tokio::spawn(async move {
                 let _permit = permit;
                 let _guard = guard;
@@ -2197,15 +2213,13 @@ mod tests {
         let global_tx = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         // Wrap the right side with CountingStream
-        let mut counted = CountingStream {
-            inner: right,
-            rx: Arc::clone(&entry_rx),
-            tx: Arc::clone(&entry_tx),
-            grx: Arc::clone(&global_rx),
-            gtx: Arc::clone(&global_tx),
-            // VPN relay is not scheduled per proxied HTTP connection.
-            bulk: None,
-        };
+        let mut counted = CountingStream::new(
+            right,
+            Arc::clone(&entry_rx),
+            Arc::clone(&entry_tx),
+            Arc::clone(&global_rx),
+            Arc::clone(&global_tx),
+        );
 
         // Spawn a task to write and read through the counting stream
         let counted_task = tokio::spawn(async move {

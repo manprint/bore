@@ -5,7 +5,7 @@
  * reach the page as text nodes only, through `node()`.
  */
 
-import { badge, table, fmtDuration } from '../ui.js';
+import { LOCALE, badge, table, fmtDuration } from '../ui.js';
 import { openModal } from '../modal.js';
 import { purpose, readable, shortened } from './request.js';
 
@@ -150,9 +150,6 @@ export function percent(part, whole) {
     return `${share < 10 ? share.toFixed(1) : Math.round(share)}%`;
 }
 
-/** The page is in English, wherever the browser is; the time is the one there. */
-export const LOCALE = 'en-GB';
-
 /** `30 Dec 2026, 18:55:59`. */
 export function when(secs) {
     return secs ? new Date(secs * 1000).toLocaleString(LOCALE, {
@@ -264,7 +261,7 @@ export function wide(tbl) {
     return node('div', 'fw-wide', tbl);
 }
 
-export { badge, table };
+export { LOCALE, badge, table };
 
 /** Numbers in boxes: `[label, value, hint]`. */
 export function cards(entries) {

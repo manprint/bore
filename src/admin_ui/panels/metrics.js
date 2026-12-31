@@ -1,346 +1,188 @@
 /**
- * Metrics panel: server uptime, memory, bandwidth, live counts.
+ * Metrics panel: the numbers of the server, by topic, each with what it means and
+ * when it is of: now, or since the server started.
+ *
+ * A number that is 0 is always shown: no free place, or no refusal, is what one
+ * comes here to see (P-11). One that is not there, `null` or missing, is of a
+ * service that is off, and has no row.
  */
 
-import { fmtDuration, fmtBytes, escapeHtml } from '../ui.js';
+import { fmtBytes, fmtDuration, escapeHtml } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
+import { node, number } from '../firewall/pieces.js';
+import { chart } from '../firewall/chart.js';
 
-// Rate TX/RX come straight from the server's own 1 s sampler
-// (`rate_tx_bps`/`rate_rx_bps`); the old client-side two-sample delta was dropped
-// because it depended on the poll cadence + wall clock and showed 0/— when idle.
+const NOW = 'now';
+const START = 'since start';
+
+const perSecond = (value) => `${fmtBytes(value)}/s`;
+
+/** `[key, label, when, meaning, how it is written]`; `key` may read the whole answer. */
+const SECTIONS = [
+    { title: 'Server', rows: [
+        ['uptime_secs', 'Uptime', '', 'Since the server started. What is marked “since start” began from zero then.', fmtDuration],
+        ['mem_rss_bytes', 'Memory', NOW, 'Used by bore alone, not by the other programs of this machine.', fmtBytes],
+    ] },
+    { title: 'Traffic', about: 'Between this server and visitors. The network card moves about twice as much: each byte also travels to, or from, the client that holds the tunnel.', rows: [
+        ['rate_tx_bps', 'Rate TX', NOW, 'Sent to visitors each second: pages, downloads.', perSecond],
+        ['rate_rx_bps', 'Rate RX', NOW, 'Received from visitors each second: requests, uploads.', perSecond],
+        ['bandwidth_tx_bytes', 'Total TX', START, 'All that was sent to visitors.', fmtBytes],
+        ['bandwidth_rx_bytes', 'Total RX', START, 'All that was received from visitors.', fmtBytes],
+    ] },
+    { title: 'Connections', rows: [
+        ['active_connections', 'Active Connections', NOW, 'Of visitors, open in all the tunnels and vhosts. A browser opens several for one page.'],
+        [({ conn_slots_used: used, conn_slots_total: all }) => (all ? `${number(used)} of ${number(all)}` : null),
+            'Places Taken', NOW, 'Of those of --max-conns. When all are taken, newcomers are turned away. SSH and VPN clients take a place too.', String],
+    ] },
+    { title: 'Refused', about: 'What the firewall refuses is not here: it has a section of its own.', rows: [
+        ['auth_failures', 'Auth Failures', START, 'bore clients with a wrong secret or reservation key. Wrong SSH passwords and dashboard tokens are among the events of the firewall.'],
+        ['conn_rejections', 'Conn Rejections', START, 'Turned away because a limit was reached, or because too many were waiting without having sent a request.'],
+    ] },
+    { title: 'Tunnels', about: 'Who is connected now. Each kind has a section of its own.', rows: [
+        ['public_tunnels', 'Public Tunnels', NOW, 'A port of this server that leads to a program of a client.'],
+        ['secret_tunnels', 'Secret Tunnels', NOW, 'Reached only by those who know their id. One for each id, however many use it.'],
+        ['vhost_domains', 'Vhost Domains', NOW, 'Sites under a name of their own.'],
+        ['ssh_jump_hosts', 'Jump Hosts', NOW, 'Machines reached with ssh -J.'],
+        ['vpn_links', 'VPN Links', NOW, 'Private networks between machines.'],
+        ['ssh_tunnels', 'SSH Tunnels', NOW, 'How many of the above were opened with a plain ssh command.'],
+        { subtitle: 'Transport Breakdown', about: 'Connected programs. A secret tunnel or a VPN has one at each end.' },
+        ['transport_bore', 'Bore', NOW, 'The bore program.'],
+        ['transport_ssh', 'OpenSSH', NOW, 'Plain ssh, through the gateway.'],
+    ] },
+    { title: 'Direct UDP Path', about: 'With --udp the data goes over UDP, which is quicker on bad links. Where UDP does not work bore uses TCP by itself, and nobody notices.', rows: [
+        [({ udp_tunnels: all, udp_tunnels_direct: direct }) => (all === undefined ? null : `${number(direct)} of ${number(all)}`),
+            'Tunnels On UDP', NOW, 'Of the tunnels and VPNs that asked for it.', String],
+        ['direct_fallbacks', 'Direct Fallbacks', START, 'Connections that wanted UDP and went over TCP. They worked all the same; if this grows fast, UDP is blocked or unsteady somewhere.'],
+        ['udp_direct_slots_available', 'Direct Slots Free', NOW, 'UDP connections that still fit in --udp-memory-budget. At 0 the next ones use TCP.'],
+        [({ direct_budget_refusals: refused, udp_direct_slots_available: free }) => (refused || free != null ? refused : null),
+            'Direct Budget Refusals', START, 'UDP connections that did not fit, and used TCP.'],
+    ] },
+    { title: 'Web Transfer', isOn: (data) => data.web_transfer_rooms_current != null, about: 'Files exchanged between browsers.', rows: [
+        ['web_transfer_rooms_current', 'Rooms', NOW, 'Open now.'],
+        ['web_transfer_peers_current', 'Peers', NOW, 'Browsers in them.'],
+        ['web_transfer_offers_current', 'Offers', NOW, 'Files and folders offered in them.'],
+        ['web_transfer_metadata_bytes_current', 'Catalog Metadata', NOW, 'Memory taken by their names and sizes, never by the files.', fmtBytes],
+        ['web_transfer_transfers_active', 'Transfers Active', NOW, 'Going on.'],
+        ['web_transfer_relays_active', 'Relays Active', NOW, 'Of those, the ones through this server: the two browsers cannot reach each other.'],
+        ['web_transfer_relay_slots_available', 'Relay Slots Free', NOW, 'How many more may go through this server. At 0 the next ones wait.'],
+        ['web_transfer_relay_ciphertext_bytes_total', 'Relay Ciphertext', START, 'Passed through this server, encrypted: it cannot read it.', fmtBytes],
+        ['web_transfer_direct_commits_total', 'Direct Commits', START, 'Transfers from browser to browser.'],
+        ['web_transfer_relay_commits_total', 'Relay Commits', START, 'Transfers through this server.'],
+        ['web_transfer_completed_total', 'Completed', START, 'Ended well.'],
+        ['web_transfer_cancelled_total', 'Cancelled', START, 'Stopped by one of the two.'],
+        ['web_transfer_rejected_total', 'Rejected', START, 'Not started: a limit was reached.'],
+    ] },
+    { title: 'Fast Link', isOn: (data) => data.fast_link != null, of: (data) => data.fast_link, about: 'One upload with curl, one download with a link.', rows: [
+        ['waiting', 'Waiting', NOW, 'Uploads waiting for someone to download them.'],
+        ['streaming', 'Streaming', NOW, 'Being downloaded.'],
+        ['uploads_total', 'Uploads', START, 'Started.'],
+        ['completed_total', 'Completed', START, 'Downloaded to the end.'],
+        ['failed_total', 'Failed', START, 'Broken off for good.'],
+        ['expired_total', 'Expired', START, 'Nobody downloaded them in time.'],
+        ['rearmed_total', 'Re-armed', START, 'Downloads that broke at the beginning, and could start again.'],
+        ['previews_blocked_total', 'Previews Blocked', START, 'Chat programs that opened the link to show a preview: the one download was not spent on them.'],
+        ['auth_failures_total', 'Auth Failures', START, 'Uploads with a wrong user or password.'],
+        ['rejected_busy_total', 'Rejected (Busy)', START, 'Uploads refused: too many at the same time.'],
+        ['bytes_total', 'Bytes', START, 'Passed from uploads to downloads.', fmtBytes],
+    ] },
+];
+
+function rowOf(data, entry) {
+    if (entry.subtitle) {
+        return node('div', 'metric-subtitle', node('strong', '', entry.subtitle), node('div', 'metric-hint', entry.about));
+    }
+    const [key, label, when, meaning, write = number] = entry;
+    const value = typeof key === 'function' ? key(data) : data[key];
+    if (value === undefined || value === null) return null;
+    const el = document.createElement('div');
+    el.className = 'metric-row';
+    el.innerHTML = `<div class="metric-name">${escapeHtml(label)}</div>`
+        + `<div class="metric-value">${escapeHtml(write(value))}</div>`
+        + `<div class="metric-hint">${escapeHtml(meaning)}</div>`
+        + `<div class="metric-when">${escapeHtml(when)}</div>`;
+    return el;
+}
+
+function sectionCard(data, { title, about, rows, isOn, of }) {
+    if (isOn && !isOn(data)) return null;
+    const from = of ? of(data) : data;
+    const all = rows.map((entry) => rowOf(from, entry));
+    // A subtitle with nothing under it.
+    const shown = all.filter((el, i) => el && !(rows[i].subtitle && !all.slice(i + 1).some(Boolean)));
+    if (!shown.some((el) => el.classList.contains('metric-row'))) return null;
+    return node('section', 'card metric-section',
+        node('h2', 'fw-top-title', title),
+        about && node('p', 'metric-about', about),
+        ...shown);
+}
+
+// ─── The last 24 hours ───────────────────────────────────────────────────────
+
+const QUARTER = 0.25;
+
+/** The first power of two that holds it: half of it is a round number as well. */
+export function roundTopOfBytes(highest) {
+    return 2 ** Math.max(1, Math.ceil(Math.log2(highest)));
+}
+
+const exact = (value) => fmtBytes(value).replace('.00', '');
+
+/** `last_day`: quarters of an hour, `{ at, tx_bytes, rx_bytes, most_connections }`. */
+function charts(quarters) {
+    if (!quarters?.length) return [];
+    const common = {
+        hours: quarters,
+        since: Math.floor(Date.now() / 1000) - 24 * 3600 + 900,
+        knownSince: quarters[0].at,
+        size: QUARTER,
+        most: 100,
+    };
+    const total = (values) => values.reduce((a, b) => a + b, 0);
+    return [
+        chart({
+            ...common,
+            title: 'Traffic in the last 24 hours',
+            hint: 'Data sent to visitors and received from them.',
+            unit: ['byte', 'traffic'],
+            series: [
+                { key: 'tx_bytes', label: 'sent', className: 'metric-c-tx' },
+                { key: 'rx_bytes', label: 'received', className: 'metric-c-rx' },
+            ],
+            measure: { write: exact, top: roundTopOfBytes, sum: (values) => fmtBytes(total(values)) },
+        }),
+        chart({
+            ...common,
+            title: 'Connections in the last 24 hours',
+            hint: 'The most that were open at the same time.',
+            unit: ['connection', 'connections'],
+            series: [{ key: 'most_connections', label: 'open at the same time, at most', className: 'metric-c-tx' }],
+            measure: { write: number, top: undefined, sum: (values) => number(Math.max(...values)) },
+        }),
+    ];
+}
+
+// ─── The panel ───────────────────────────────────────────────────────────────
 
 export default {
     id: 'metrics',
     title: 'Metrics',
+    about: 'How much this server is used, and what it turned away.',
     route: 'metrics',
     endpoint: '/admin/api/v1/metrics',
     refreshMs: DEFAULT_REFRESH_MS,
 
     async render(el, data) {
-        if (!data || typeof data !== 'object') {
-            el.innerHTML = '<p class="empty-state">No metrics data</p>';
+        if (!data) {
+            el.innerHTML = '<p class="empty-state">No metrics</p>';
             return;
         }
-
-        const container = document.createElement('div');
-        container.className = 'metrics-container';
-
-        // Uptime
-        const uptimeCard = document.createElement('div');
-        uptimeCard.className = 'metric-card';
-        uptimeCard.innerHTML = `
-            <div class="metric-label">Uptime</div>
-            <div class="metric-value">${escapeHtml(fmtDuration(data.uptime_secs))}</div>
-        `;
-        container.appendChild(uptimeCard);
-
-        // Memory RSS
-        const memCard = document.createElement('div');
-        memCard.className = 'metric-card';
-        const memValue = data.mem_rss_bytes !== null && data.mem_rss_bytes !== undefined
-            ? escapeHtml(fmtBytes(data.mem_rss_bytes))
-            : 'N/A (non-Linux)';
-        memCard.innerHTML = `
-            <div class="metric-label">Memory RSS</div>
-            <div class="metric-value">${memValue}</div>
-        `;
-        container.appendChild(memCard);
-
-        // Total TX/RX are cumulative byte counters from server. Rate now comes
-        // from server's own sampler (rate_tx_bps, rate_rx_bps), eliminating the
-        // previous client-side delta logic that was fragile on polling issues.
-        const cur = {
-            tx: data.bandwidth_tx_bytes ?? 0,
-            rx: data.bandwidth_rx_bytes ?? 0,
-        };
-
-        // Total TX (cumulative)
-        const txCard = document.createElement('div');
-        txCard.className = 'metric-card';
-        txCard.innerHTML = `
-            <div class="metric-label">Total TX</div>
-            <div class="metric-value">${escapeHtml(fmtBytes(cur.tx))}</div>
-        `;
-        container.appendChild(txCard);
-
-        // Total RX (cumulative)
-        const rxCard = document.createElement('div');
-        rxCard.className = 'metric-card';
-        rxCard.innerHTML = `
-            <div class="metric-label">Total RX</div>
-            <div class="metric-value">${escapeHtml(fmtBytes(cur.rx))}</div>
-        `;
-        container.appendChild(rxCard);
-
-        // Rate TX (from server)
-        const rateTxBps = data.rate_tx_bps ?? 0;
-        const rateTxCard = document.createElement('div');
-        rateTxCard.className = 'metric-card';
-        rateTxCard.innerHTML = `
-            <div class="metric-label">Rate TX</div>
-            <div class="metric-value">${escapeHtml(fmtBytes(rateTxBps))}/s</div>
-        `;
-        container.appendChild(rateTxCard);
-
-        // Rate RX (from server)
-        const rateRxBps = data.rate_rx_bps ?? 0;
-        const rateRxCard = document.createElement('div');
-        rateRxCard.className = 'metric-card';
-        rateRxCard.innerHTML = `
-            <div class="metric-label">Rate RX</div>
-            <div class="metric-value">${escapeHtml(fmtBytes(rateRxBps))}/s</div>
-        `;
-        container.appendChild(rateRxCard);
-
-        // Live counts section
-        const countsSection = document.createElement('div');
-        countsSection.className = 'metrics-counts';
-
-        const countsCard = document.createElement('div');
-        countsCard.className = 'card';
-
-        const countsList = document.createElement('div');
-        countsList.className = 'counts-list';
-
-        // Public tunnels
-        const publicCount = document.createElement('div');
-        publicCount.className = 'count-row';
-        publicCount.innerHTML = `
-            <span class="count-label">Public Tunnels</span>
-            <span class="count-value">${escapeHtml(String(data.public_tunnels ?? 0))}</span>
-        `;
-        countsList.appendChild(publicCount);
-
-        // Secret tunnels
-        const secretCount = document.createElement('div');
-        secretCount.className = 'count-row';
-        secretCount.innerHTML = `
-            <span class="count-label">Secret Tunnels</span>
-            <span class="count-value">${escapeHtml(String(data.secret_tunnels ?? 0))}</span>
-        `;
-        countsList.appendChild(secretCount);
-
-        // Vhost domains
-        const vhostCount = document.createElement('div');
-        vhostCount.className = 'count-row';
-        vhostCount.innerHTML = `
-            <span class="count-label">Vhost Domains</span>
-            <span class="count-value">${escapeHtml(String(data.vhost_domains ?? 0))}</span>
-        `;
-        countsList.appendChild(vhostCount);
-
-        // SSH Tunnels (if present)
-        if (data.ssh_tunnels !== undefined) {
-            const sshCount = document.createElement('div');
-            sshCount.className = 'count-row';
-            sshCount.innerHTML = `
-                <span class="count-label">SSH Tunnels</span>
-                <span class="count-value">${escapeHtml(String(data.ssh_tunnels ?? 0))}</span>
-            `;
-            countsList.appendChild(sshCount);
-        }
-
-        // Active Connections
-        if (data.active_connections !== undefined) {
-            const activeConn = document.createElement('div');
-            activeConn.className = 'count-row';
-            activeConn.innerHTML = `
-                <span class="count-label">Active Connections</span>
-                <span class="count-value">${escapeHtml(String(data.active_connections ?? 0))}</span>
-            `;
-            countsList.appendChild(activeConn);
-        }
-
-        // Auth Failures
-        if (data.auth_failures !== undefined) {
-            const authFail = document.createElement('div');
-            authFail.className = 'count-row';
-            authFail.innerHTML = `
-                <span class="count-label">Auth Failures</span>
-                <span class="count-value">${escapeHtml(String(data.auth_failures ?? 0))}</span>
-            `;
-            countsList.appendChild(authFail);
-        }
-
-        // Conn Rejections
-        if (data.conn_rejections !== undefined) {
-            const connRej = document.createElement('div');
-            connRej.className = 'count-row';
-            connRej.innerHTML = `
-                <span class="count-label">Conn Rejections</span>
-                <span class="count-value">${escapeHtml(String(data.conn_rejections ?? 0))}</span>
-            `;
-            countsList.appendChild(connRej);
-        }
-
-        // Direct Fallbacks
-        if (data.direct_fallbacks !== undefined) {
-            const directFb = document.createElement('div');
-            directFb.className = 'count-row';
-            directFb.innerHTML = `
-                <span class="count-label">Direct Fallbacks</span>
-                <span class="count-value">${escapeHtml(String(data.direct_fallbacks ?? 0))}</span>
-            `;
-            countsList.appendChild(directFb);
-        }
-
-        // Direct admissions refused for the server-wide memory budget. Shown
-        // only when a budget is configured, i.e. when the number can be
-        // nonzero — an always-zero row is noise on a default server.
-        if (data.direct_budget_refusals) {
-            const budgetRef = document.createElement('div');
-            budgetRef.className = 'count-row';
-            budgetRef.innerHTML = `
-                <span class="count-label">Direct Budget Refusals</span>
-                <span class="count-value">${escapeHtml(String(data.direct_budget_refusals ?? 0))}</span>
-            `;
-            countsList.appendChild(budgetRef);
-        }
-
-        // Direct-path admission slots still free. Shown whenever a budget is
-        // configured — `!= null`, not truthiness, because ZERO is the most
-        // important value this row can take: it means the budget is saturated
-        // and the next direct connection will take the relay. The configured
-        // TOTAL is a configuration value and lives on the Config panel; this
-        // is the live gauge (P-11).
-        if (data.udp_direct_slots_available !== undefined && data.udp_direct_slots_available !== null) {
-            const slots = document.createElement('div');
-            slots.className = 'count-row';
-            slots.innerHTML = `
-                <span class="count-label">Direct Slots Free</span>
-                <span class="count-value">${escapeHtml(String(data.udp_direct_slots_available))}</span>
-            `;
-            countsList.appendChild(slots);
-        }
-
-        // Transport breakdown
-        if (data.transport_bore !== undefined || data.transport_ssh !== undefined) {
-            const transportLabel = document.createElement('div');
-            transportLabel.className = 'count-label' ;
-            transportLabel.textContent = 'Transport Breakdown';
-            countsList.appendChild(transportLabel);
-
-            if (data.transport_bore !== undefined) {
-                const boreTrans = document.createElement('div');
-                boreTrans.className = 'count-row';
-                boreTrans.innerHTML = `
-                    <span class="count-label count-part">Bore</span>
-                    <span class="count-value">${escapeHtml(String(data.transport_bore ?? 0))}</span>
-                `;
-                countsList.appendChild(boreTrans);
-            }
-
-            if (data.transport_ssh !== undefined) {
-                const sshTrans = document.createElement('div');
-                sshTrans.className = 'count-row';
-                sshTrans.innerHTML = `
-                    <span class="count-label count-part">SSH</span>
-                    <span class="count-value">${escapeHtml(String(data.transport_ssh ?? 0))}</span>
-                `;
-                countsList.appendChild(sshTrans);
-            }
-        }
-
-        countsCard.appendChild(countsList);
-        countsSection.appendChild(countsCard);
-        container.appendChild(countsSection);
-
-        // Web Transfer. The whole section appears only when the service is
-        // enabled: every field is `null` on a server without it, and a row of
-        // zeros would claim a browser surface that does not exist. Inside the
-        // section the test is `!= null` and never truthiness — a live gauge
-        // reading 0 (no free relay slot, for instance) is the value an
-        // operator most needs to see, and truthiness hides exactly it (P-11).
-        if (data.web_transfer_rooms_current !== undefined && data.web_transfer_rooms_current !== null) {
-            const webSection = document.createElement('div');
-            webSection.className = 'metrics-counts';
-            const webCard = document.createElement('div');
-            webCard.className = 'card';
-            const webTitle = document.createElement('div');
-            webTitle.className = 'count-label';
-            webTitle.textContent = 'Web Transfer';
-            webCard.appendChild(webTitle);
-            const webList = document.createElement('div');
-            webList.className = 'counts-list';
-
-            const webRow = (label, value, format) => {
-                if (value === undefined || value === null) return;
-                const row = document.createElement('div');
-                row.className = 'count-row';
-                const shown = format ? format(value) : String(value);
-                row.innerHTML = `
-                    <span class="count-label">${escapeHtml(label)}</span>
-                    <span class="count-value">${escapeHtml(shown)}</span>
-                `;
-                webList.appendChild(row);
-            };
-
-            webRow('Rooms', data.web_transfer_rooms_current);
-            webRow('Peers', data.web_transfer_peers_current);
-            webRow('Offers', data.web_transfer_offers_current);
-            webRow('Catalog Metadata', data.web_transfer_metadata_bytes_current, fmtBytes);
-            webRow('Transfers Active', data.web_transfer_transfers_active);
-            webRow('Relays Active', data.web_transfer_relays_active);
-            webRow('Relay Slots Free', data.web_transfer_relay_slots_available);
-            webRow('Relay Ciphertext', data.web_transfer_relay_ciphertext_bytes_total, fmtBytes);
-            webRow('Direct Commits', data.web_transfer_direct_commits_total);
-            webRow('Relay Commits', data.web_transfer_relay_commits_total);
-            webRow('Completed', data.web_transfer_completed_total);
-            webRow('Cancelled', data.web_transfer_cancelled_total);
-            webRow('Rejected', data.web_transfer_rejected_total);
-
-            webCard.appendChild(webList);
-            webSection.appendChild(webCard);
-            container.appendChild(webSection);
-        }
-
-        // Fast Link. Same rule as Web Transfer above: the section appears
-        // only when `data.fast_link` is a non-null object (D6: `null` means
-        // the service is off), and every row inside it is tested `!= null`,
-        // never truthiness, so a live gauge reading 0 (no upload waiting,
-        // for instance) still renders (P-11).
-        if (data.fast_link !== undefined && data.fast_link !== null) {
-            const fast = data.fast_link;
-            const fastSection = document.createElement('div');
-            fastSection.className = 'metrics-counts';
-            const fastCard = document.createElement('div');
-            fastCard.className = 'card';
-            const fastTitle = document.createElement('div');
-            fastTitle.className = 'count-label';
-            fastTitle.textContent = 'Fast Link';
-            fastCard.appendChild(fastTitle);
-            const fastList = document.createElement('div');
-            fastList.className = 'counts-list';
-
-            const fastRow = (label, value, format) => {
-                if (value === undefined || value === null) return;
-                const row = document.createElement('div');
-                row.className = 'count-row';
-                const shown = format ? format(value) : String(value);
-                row.innerHTML = `
-                    <span class="count-label">${escapeHtml(label)}</span>
-                    <span class="count-value">${escapeHtml(shown)}</span>
-                `;
-                fastList.appendChild(row);
-            };
-
-            fastRow('Waiting', fast.waiting);
-            fastRow('Streaming', fast.streaming);
-            fastRow('Uploads', fast.uploads_total);
-            fastRow('Completed', fast.completed_total);
-            fastRow('Failed', fast.failed_total);
-            fastRow('Expired', fast.expired_total);
-            fastRow('Re-armed', fast.rearmed_total);
-            fastRow('Previews Blocked', fast.previews_blocked_total);
-            fastRow('Auth Failures', fast.auth_failures_total);
-            fastRow('Rejected (Busy)', fast.rejected_busy_total);
-            fastRow('Bytes', fast.bytes_total, fmtBytes);
-
-            fastCard.appendChild(fastList);
-            fastSection.appendChild(fastCard);
-            container.appendChild(fastSection);
-        }
-
-        el.appendChild(container);
-    }
+        const cards = SECTIONS.map((section) => sectionCard(data, section));
+        const isMain = (i) => i < 4;
+        el.appendChild(node('div', 'metric-sections', ...cards.filter((_, i) => isMain(i))));
+        el.appendChild(node('div', 'metric-charts', ...charts(data.last_day)));
+        el.appendChild(node('div', 'metric-sections', ...cards.filter((_, i) => !isMain(i))));
+    },
 };
+
+/** The numbers that have their words, for the test that compares them with the server. */
+export const KNOWN = SECTIONS.flatMap(({ rows }) => rows.map((entry) => entry[0])).filter((key) => typeof key === 'string');

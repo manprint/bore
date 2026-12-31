@@ -1275,6 +1275,7 @@ async fn a_vpn_lets_in_only_who_its_file_allows() -> Result<()> {
         Ok(control)
     }
     let offer = || ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         max_clients: 0,
         id: "lab".to_string(),
@@ -1293,6 +1294,7 @@ async fn a_vpn_lets_in_only_who_its_file_allows() -> Result<()> {
         client_version: String::new(),
     };
     let join = || ClientMessage::ConnectVpn {
+        options: None,
         id: "lab".to_string(),
         advertised: vec![],
         addr: VpnAddrRequest::Pool,

@@ -1014,6 +1014,15 @@ async fn run_listen_once(args: VpnListenArgs, progress: LinkProgress) -> Result<
     // Send HelloVpn first (yamux lazy-init invariant). Only the exposed
     // (virtual) CIDRs go on the wire (N3/I-NAT2); real subnets stay local.
     let hello = crate::shared::ClientMessage::HelloVpn {
+        options: Some(crate::shared::VpnOptions {
+            auto_reconnect: args.auto_reconnect,
+            tun_queues: args.tun_queues as u16,
+            no_route_manage: args.no_route_manage,
+            stun_server: args.stun_server.clone(),
+            upnp: args.upnp,
+            try_port_prediction: args.try_port_prediction,
+            nat_udp_release_timeout: args.nat_udp_release_timeout,
+        }),
         quic_cert: crate::holepunch::local_cert_fingerprint(),
         id: args.id.clone(),
         advertised: routes::advertised_exposed(&args.advertise_entries),
@@ -1026,7 +1035,13 @@ async fn run_listen_once(args: VpnListenArgs, progress: LinkProgress) -> Result<
         mtu: Some(args.mtu),
         forward_accept: args.forward_accept,
         nat_masquerade: args.nat_masquerade,
-        route_policy: None,
+        // Every route is installed unless told otherwise, unlike a connector.
+        route_policy: compose_route_policy(
+            args.accept_routes.is_empty() && args.refuse_routes.is_empty(),
+            args.refuse_all_routes,
+            args.accept_routes.len(),
+            args.refuse_routes.len(),
+        ),
         nat_udp_preferred_port: args.nat_udp_preferred_port,
         // Plan 005, D6: this client beats whenever the server accepts it
         // (`VpnReady.ctrl_heartbeat`, and while waiting once heartbeated).
@@ -2659,6 +2674,15 @@ async fn run_connect_once(args: VpnConnectArgs, progress: LinkProgress) -> Resul
         args.refuse_routes.len(),
     );
     let connect_msg = crate::shared::ClientMessage::ConnectVpn {
+        options: Some(crate::shared::VpnOptions {
+            auto_reconnect: args.auto_reconnect,
+            tun_queues: args.tun_queues as u16,
+            no_route_manage: args.no_route_manage,
+            stun_server: args.stun_server.clone(),
+            upnp: args.upnp,
+            try_port_prediction: args.try_port_prediction,
+            nat_udp_release_timeout: args.nat_udp_release_timeout,
+        }),
         id: args.id.clone(),
         advertised: routes::advertised_exposed(&args.advertise_entries),
         addr: args.addr_request.clone(),

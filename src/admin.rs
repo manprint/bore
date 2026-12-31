@@ -16,6 +16,8 @@ use std::time::Instant;
 use dashmap::DashMap;
 use serde::Serialize;
 
+use crate::shared::VpnOptions;
+
 /// The role a registered control connection plays.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -315,6 +317,8 @@ pub struct Entry {
     pub vpn_advertised: Vec<String>,
     /// VPN display-only: client's `--nat-udp-preferred-port` (None when 0/unset).
     pub vpn_nat_udp_port: Option<u16>,
+    /// VPN display-only: see [`Registration::set_vpn_options`].
+    pub(crate) vpn_options: std::sync::OnceLock<(Option<VpnOptions>, Option<u16>)>,
     /// Consumer (secret) display-only: local proxy listen port (`--local-proxy-port`).
     pub local_proxy_port: Option<u16>,
     /// Display-only: local service host the client forwards to (`-l/--local-host`).
@@ -481,6 +485,10 @@ pub struct EntryView {
     pub vpn_advertised: Vec<String>,
     /// See [`Entry::vpn_nat_udp_port`].
     pub vpn_nat_udp_port: Option<u16>,
+    /// What a VPN client was started with (`None`: it does not say).
+    pub vpn_options: Option<VpnOptions>,
+    /// How many clients a VPN hub takes (`None`: it is not a hub).
+    pub vpn_max_clients: Option<u16>,
     /// See [`Entry::local_proxy_port`].
     pub local_proxy_port: Option<u16>,
     /// See [`Entry::local_host`].
@@ -518,6 +526,18 @@ pub struct AdminRegistry {
 struct Inner {
     entries: DashMap<u64, Arc<Entry>>,
     next_id: AtomicU64,
+    totals: Totals,
+}
+
+/// Counters of the whole server, since it started. They are here because every
+/// kind of tunnel already holds the registry: a tunnel that counts only for
+/// itself is lost when its client leaves.
+#[derive(Clone, Default)]
+pub(crate) struct Totals {
+    /// Connections that wanted the direct UDP path and were served over TCP.
+    pub(crate) direct_fallbacks: Arc<AtomicU64>,
+    /// Connections turned away because a limit was reached.
+    pub(crate) conn_rejections: Arc<AtomicU64>,
 }
 
 impl Default for AdminRegistry {
@@ -526,12 +546,56 @@ impl Default for AdminRegistry {
             inner: Arc::new(Inner {
                 entries: DashMap::new(),
                 next_id: AtomicU64::new(1),
+                totals: Totals::default(),
             }),
         }
     }
 }
 
 impl AdminRegistry {
+    pub(crate) fn totals(&self) -> &Totals {
+        &self.inner.totals
+    }
+
+    /// Where the consumer of `id` that listens on `port` at `ip` counts what it
+    /// uses: its connections, then the bytes sent to it and received from it.
+    pub(crate) fn consumer_counters(
+        &self,
+        id: &str,
+        ip: std::net::IpAddr,
+        port: u16,
+    ) -> Option<(Arc<AtomicUsize>, Arc<AtomicU64>, Arc<AtomicU64>)> {
+        let mut entries = self.inner.entries.iter();
+        let entry = entries.find(|entry| {
+            entry.role == Role::SecretConsumer
+                && entry.secret_id.as_deref() == Some(id)
+                && entry.peer.ip() == ip
+                && port != 0
+                && entry.local_proxy_port == Some(port)
+        })?;
+        Some((
+            Arc::clone(&entry.active),
+            Arc::clone(&entry.relay_tx_bytes),
+            Arc::clone(&entry.relay_rx_bytes),
+        ))
+    }
+
+    /// Connections open now in every tunnel but the vhosts, which count their
+    /// own (`VhostEntry::active`): the one of their row here stays 0. Of a secret
+    /// tunnel the provider counts, which has all of them. A VPN has none: its
+    /// channels are always open.
+    pub(crate) fn active_connections(&self) -> usize {
+        let entries = self.inner.entries.iter().filter(|entry| {
+            matches!(
+                entry.role,
+                Role::Public | Role::SecretProvider | Role::SshJumpHost
+            )
+        });
+        entries
+            .map(|entry| entry.active.load(Ordering::Relaxed))
+            .sum()
+    }
+
     /// Register a new live tunnel and return an RAII [`Registration`]. The entry is
     /// removed automatically when the registration is dropped.
     pub fn register(&self, new: NewEntry) -> Registration {
@@ -587,6 +651,7 @@ impl AdminRegistry {
             vpn_route_policy: new.vpn_route_policy,
             vpn_advertised: new.vpn_advertised,
             vpn_nat_udp_port: new.vpn_nat_udp_port,
+            vpn_options: std::sync::OnceLock::new(),
             local_proxy_port: new.local_proxy_port,
             local_host: new.local_host,
             local_port: new.local_port,
@@ -666,6 +731,11 @@ impl AdminRegistry {
                     vpn_route_policy: entry.vpn_route_policy.clone(),
                     vpn_advertised: entry.vpn_advertised.clone(),
                     vpn_nat_udp_port: entry.vpn_nat_udp_port,
+                    vpn_options: entry
+                        .vpn_options
+                        .get()
+                        .and_then(|(options, _)| options.clone()),
+                    vpn_max_clients: entry.vpn_options.get().and_then(|(_, most)| *most),
                     local_proxy_port: entry.local_proxy_port,
                     local_host: entry.local_host.clone(),
                     local_port: entry.local_port,
@@ -760,6 +830,23 @@ impl Registration {
         } else {
             reason
         };
+    }
+
+    /// Say `why` instead of `wrong`, which turned out not to be so. Another reason,
+    /// or none, stays.
+    pub(crate) fn correct_path_reason(&self, wrong: &str, why: &str) {
+        let reason = self.entry.secret_path_reason.lock();
+        let mut reason = reason.unwrap_or_else(|p| p.into_inner());
+        if reason.as_deref() == Some(wrong) {
+            *reason = Some(why.to_string());
+        }
+    }
+
+    /// What a VPN client says it was started with, and how many clients its hub
+    /// takes (`None` when it is not one).
+    #[cfg(feature = "vpn")]
+    pub(crate) fn set_vpn_options(&self, options: Option<VpnOptions>, max_clients: Option<u16>) {
+        let _ = self.entry.vpn_options.set((options, max_clients));
     }
 
     /// Update the carrier count once the effective (negotiated) value is known.

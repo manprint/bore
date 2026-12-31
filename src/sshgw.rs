@@ -1426,6 +1426,8 @@ impl GatewayHandler {
                 direct_stream_opens: AtomicU64::new(0),
                 #[cfg(feature = "udp")]
                 direct_fallbacks: AtomicU64::new(0),
+                #[cfg(feature = "udp")]
+                server_fallbacks: Arc::clone(&gateway.admin.totals().direct_fallbacks),
                 last_path: std::sync::atomic::AtomicU8::new(crate::vhost::VHOST_PATH_UNKNOWN),
                 active: Arc::new(AtomicUsize::new(0)),
                 carrier_target: Arc::new(AtomicUsize::new(1)),
@@ -1725,7 +1727,8 @@ impl GatewayHandler {
                 token,
             };
 
-            let registration = gateway.admin.register(NewEntry {
+            let served = pool.served.clone();
+            let row = NewEntry {
                 role: Role::SecretProvider,
                 peer,
                 secret_id: Some(id.clone()),
@@ -1758,7 +1761,13 @@ impl GatewayHandler {
                 transport: Transport::Ssh,
                 identity: Some(grant.identity.clone()),
                 client_version: state.client_version(),
-            });
+            };
+            let registration = gateway.admin.register_with_counters(
+                row,
+                served.active,
+                served.tx_bytes,
+                served.rx_bytes,
+            );
 
             deliver_inapplicable_warnings(
                 &state,
@@ -2373,7 +2382,9 @@ impl Handler for GatewayHandler {
                 Arc::clone(&consumer_entry.relay_tx),
                 total_rx_bytes,
                 total_tx_bytes,
-            );
+            )
+            .served_by(&pool.served);
+            let _served = ActiveGuard::new(Arc::clone(&pool.served.active));
             let buf = proxy_buffer_size();
             if let Err(err) =
                 tokio::io::copy_bidirectional_with_sizes(&mut counted, &mut provider, buf, buf)
@@ -2712,7 +2723,7 @@ impl Handler for GatewayHandler {
                 stun_server: None,
                 upnp: false,
                 try_port_prediction: false,
-                max_conns: Some(effective_max_conns),
+                max_conns: Some(gateway.limits.tunnel_cap(effective_max_conns)),
                 transport: Transport::Ssh,
                 identity: Some(grant.identity.clone()),
                 client_version,
@@ -2961,6 +2972,7 @@ async fn open_ssh_jump_channel(
     let pool = Arc::clone(&entry.pool);
     let total_rx_bytes = Arc::clone(&handler.gateway.total_rx_bytes);
     let total_tx_bytes = Arc::clone(&handler.gateway.total_tx_bytes);
+    let server_fallbacks = Arc::clone(&handler.gateway.admin.totals().direct_fallbacks);
     let active = Arc::clone(&entry.active);
     let relay_rx_bytes = Arc::clone(&entry.relay_rx_bytes);
     let relay_tx_bytes = Arc::clone(&entry.relay_tx_bytes);
@@ -3016,9 +3028,9 @@ async fn open_ssh_jump_channel(
 
         let used_direct = direct_provider.is_some();
         if entry_for_task.registration.udp && !used_direct {
-            entry_for_task
-                .direct_fallbacks
-                .fetch_add(1, Ordering::Relaxed);
+            for counter in [&entry_for_task.direct_fallbacks, &*server_fallbacks] {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let mut provider = if let Some(provider) = direct_provider {
             provider
@@ -3614,6 +3626,7 @@ async fn run_public_forward(
         let conn_permit = match Arc::clone(&conn_permits).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                limits.refused();
                 warn!(?addr, "ssh-gateway: too many active connections, dropping");
                 continue;
             }
@@ -3621,6 +3634,7 @@ async fn run_public_forward(
         let tunnel_permit = match Arc::clone(&tunnel_permits).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                limits.refused();
                 warn!(
                     ?addr,
                     "ssh-gateway: per-tunnel connection cap reached, dropping"

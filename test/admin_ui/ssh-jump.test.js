@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
+import { deepText, rowsOf } from './read.js';
 import registry from '../../src/admin_ui/registry.js';
 import panel from '../../src/admin_ui/panels/ssh-jump.js';
 
@@ -45,5 +46,5 @@ test('T-JH-UI: panel renders operational fields and escapes untrusted text', asy
     assert.ok(!hostname.includes('<script>'), 'hostname escaped');
     assert.equal(notes.innerHTML, '', 'notes never parsed as HTML');
     assert.equal(notes.textContent, SAMPLE[0].notes, 'notes rendered through textContent');
-    assert.equal(row.children[5].children[0].children[0].textContent, 'Relay fallback');
+    assert.equal(deepText(rowsOf(el)[0].Path), 'relay (2 fallbacks)', 'as every other section says it');
 });

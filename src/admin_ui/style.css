@@ -13,7 +13,8 @@ body {
 }
 
 aside#menu {
-    width: 250px;
+    flex: none;
+    width: 210px;
     background-color: #2c3e50;
     color: #ecf0f1;
     overflow-y: auto;
@@ -40,10 +41,49 @@ aside#menu a.active {
     color: #fff;
 }
 
+/* The top of every page. */
+.brand {
+    padding: 0.5rem 1.5rem 1rem;
+    font-size: 1.5rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+}
+
+.page-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.page-head h1 {
+    margin-bottom: 0;
+    font-size: 1.6rem;
+}
+
+.page-about {
+    flex-basis: 100%;
+    margin-top: 0.35rem;
+    color: #5f6f70;
+}
+
+.page-read {
+    font-size: 0.8rem;
+    color: #7f8c8d;
+}
+
+/* A table wider than the window scrolls in its own place. */
+.page-body {
+    overflow-x: auto;
+}
+
 main#view {
     flex: 1;
+    min-width: 0;
     overflow-y: auto;
-    padding: 2rem;
+    padding: 1.5rem;
     background-color: #f5f5f5;
 }
 
@@ -72,13 +112,18 @@ thead {
     border-bottom: 2px solid #bdc3c7;
 }
 
-/* Horizontal gutter 0.625rem (was 1rem): the widest table (Vhost, 12 columns)
-   has to fit a 1440px window, and Public a 1280px one, without a horizontal
-   scrollbar — both did before the "Client Version" column. */
+/* The widest table (Vhost, 11 columns) has to fit a 1440px window, and Public a
+   1280px one, without a horizontal scrollbar. */
 th, td {
-    padding: 0.75rem 0.625rem;
+    padding: 0.7rem 0.55rem;
     text-align: left;
     border-bottom: 1px solid #ecf0f1;
+    font-size: 0.9rem;
+}
+
+th,
+td.one-line {
+    white-space: nowrap;
 }
 
 th {
@@ -90,12 +135,20 @@ tr:hover {
     background-color: #f9f9f9;
 }
 
+/* Several badges in a cell keep their distance also when they wrap. */
+td .badge {
+    margin: 0.1rem 0;
+    padding: 0.2rem 0.6rem;
+    font-size: 0.8rem;
+}
+
 .badge {
     display: inline-block;
     padding: 0.25rem 0.75rem;
     border-radius: 12px;
     font-size: 0.85rem;
     font-weight: 500;
+    line-height: 1.35;
     white-space: nowrap;
 }
 
@@ -121,7 +174,7 @@ tr:hover {
 
 .badge-default {
     background-color: #ecf0f1;
-    color: #7f8c8d;
+    color: #5f6f70;
 }
 
 /* Client version ("Client Version" column, VPN cards, detail modal).
@@ -226,10 +279,52 @@ tr:hover {
     margin-bottom: 0.25rem;
 }
 
+a.card-item {
+    display: block;
+    text-decoration: none;
+}
+
+a.card-item:hover {
+    border-left-color: #e74c3c;
+    background-color: #f9fbfc;
+}
+
 .card-item-value {
     font-size: 1.5rem;
     font-weight: 700;
     color: #2c3e50;
+    overflow-wrap: anywhere;
+}
+
+/* A text where the other boxes have a number. */
+.card-item-value.card-item-text {
+    font-size: 1.05rem;
+}
+
+/* Two cards side by side, where there is room. */
+.card-pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr));
+    gap: 0 1rem;
+}
+
+/* Names and values, one line for each. */
+.fields {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    align-items: baseline;
+    gap: 0.45rem 1.25rem;
+    font-size: 0.925rem;
+}
+
+.fields dt {
+    font-weight: 600;
+    color: #2c3e50;
+}
+
+.fields dd {
+    margin: 0;
+    color: #555;
     overflow-wrap: anywhere;
 }
 
@@ -300,6 +395,12 @@ tr:hover {
     box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.1);
 }
 
+#login-said:not(:empty) {
+    margin: -0.25rem 0 0.75rem;
+    font-size: 0.9rem;
+    color: #c0392b;
+}
+
 #login-form button {
     width: 100%;
     padding: 0.75rem;
@@ -327,35 +428,98 @@ tr:hover {
     margin: 0.5rem 0;
 }
 
-/* VPN panel styles */
-.vpn-link-card {
+/* Cards of tunnels that have more than one side: Secret and VPN. */
+.vpn-link-card,
+.secret-card {
     background-color: #fff;
-    padding: 1.5rem;
-    margin-bottom: 1.5rem;
+    padding: 1.25rem;
+    margin-bottom: 1.25rem;
     border-radius: 4px;
     border-left: 4px solid #3498db;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
-.vpn-link-header {
-    margin-bottom: 1rem;
-    font-size: 0.95rem;
-    color: #2c3e50;
+.vpn-link-header,
+.secret-card-header {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.6rem;
+    margin-bottom: 1rem;
+    color: #2c3e50;
 }
 
-.vpn-link-count {
+.vpn-link-header strong,
+.secret-card-header strong {
+    font-size: 1.15rem;
+    overflow-wrap: anywhere;
+}
+
+.link-summary {
     margin-left: auto;
-    font-size: 0.8rem;
-    color: #7f8c8d;
+    font-size: 0.85rem;
+    color: #5f6f70;
 }
 
-/* The two (or more) endpoints of one link, side by side. */
+.vpn-link-card table,
+.secret-card table {
+    margin-bottom: 0;
+    box-shadow: none;
+    border: 1px solid #ecf0f1;
+}
+
+/* Provider and consumers have the same columns, one table above the other: they
+   share the widths too. */
+@supports (grid-template-columns: subgrid) {
+    .secret-card-body {
+        display: grid;
+        grid-template-columns: repeat(10, auto);
+        overflow-x: auto;
+    }
+
+    .secret-role-section,
+    .secret-entry-table,
+    .secret-entry-table thead,
+    .secret-entry-table tbody,
+    .secret-entry-table tr {
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: subgrid;
+    }
+
+    .secret-role-label {
+        grid-column: 1 / -1;
+    }
+
+    .secret-entry-table tr {
+        align-items: center;
+        border-bottom: 1px solid #ecf0f1;
+    }
+
+    .secret-entry-table tr:last-child,
+    .secret-entry-table td {
+        border-bottom: none;
+    }
+}
+
+.secret-role-label {
+    margin: 0 0 0.4rem;
+    font-size: 0.9rem;
+    color: #5f6f70;
+}
+
+.secret-role-section + .secret-role-section {
+    margin-top: 1rem;
+}
+
+/* The networks a client of a hub takes: a sentence. */
+.vpn-link-card td:nth-child(6) {
+    min-width: 10rem;
+}
+
+/* The two sides of a VPN, one beside the other. */
 .vpn-link-sides {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
     gap: 1rem;
 }
 
@@ -364,6 +528,7 @@ tr:hover {
     border: 1px solid #ecf0f1;
     border-radius: 4px;
     padding: 1rem;
+    cursor: pointer;
     transition: border-color 0.2s;
 }
 
@@ -372,93 +537,30 @@ tr:hover {
 }
 
 .vpn-side-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
     margin-bottom: 0.75rem;
-    font-size: 0.95rem;
-    color: #2c3e50;
 }
 
-.vpn-side-body {
-    font-size: 0.9rem;
-    color: #555;
-    line-height: 1.6;
-}
-
-.vpn-side-body div {
-    margin-bottom: 0.4rem;
-}
-
-.vpn-hub-section {
-    margin-top: 1rem;
-    padding-top: 1rem;
-    border-top: 1px solid #ecf0f1;
-}
-
-.vpn-hub-toggle {
-    background-color: #ecf0f1;
-    border: 1px solid #bdc3c7;
-    padding: 0.5rem 1rem;
-    border-radius: 4px;
-    cursor: pointer;
-    font-size: 0.9rem;
-    color: #2c3e50;
-    font-weight: 500;
-    transition: background-color 0.2s;
-}
-
-.vpn-hub-toggle:hover {
-    background-color: #d5dbdb;
-}
-
-.vpn-hub-toggle.expanded {
-    background-color: #3498db;
-    color: #fff;
-}
-
-.vpn-hub-peers {
-    margin-top: 1rem;
-}
-
-.vpn-hub-peers.hidden {
-    display: none;
-}
-
-.vpn-peers-list {
-    background-color: #f9f9f9;
-    border-radius: 4px;
-    overflow: auto;
-}
-
-.vpn-peer-row {
-    display: grid;
-    grid-template-columns: 60px 1fr 1fr 1.4fr 2fr;
-    gap: 1rem;
-    padding: 0.75rem 1rem;
-    border-bottom: 1px solid #ecf0f1;
+.vpn-role {
     font-size: 0.85rem;
-    align-items: center;
+    color: #5f6f70;
 }
 
-.vpn-peer-row:last-child {
-    border-bottom: none;
+.vpn-address {
+    font-size: 1.05rem;
+    color: #2c3e50;
 }
 
-.vpn-peer-id {
-    font-weight: 600;
-    color: #3498db;
+.vpn-link-sides + .fw-wide {
+    margin-top: 1rem;
 }
 
-.vpn-peer-overlay {
+.vpn-traffic {
+    margin-top: 0.9rem;
+    font-size: 0.9rem;
     color: #555;
-}
-
-.vpn-peer-addr {
-    font-family: monospace;
-    color: #7f8c8d;
-}
-
-.vpn-peer-adv {
-    color: #666;
-    font-size: 0.8rem;
 }
 
 /* Certificate panel styles */
@@ -473,22 +575,11 @@ tr:hover {
 
 .cert-header {
     margin-bottom: 1rem;
-    font-size: 0.95rem;
+    font-size: 1.1rem;
     color: #2c3e50;
     display: flex;
     align-items: center;
     gap: 1rem;
-}
-
-.cert-details {
-    font-size: 0.9rem;
-    color: #555;
-    line-height: 1.6;
-}
-
-.cert-details div {
-    margin-bottom: 0.5rem;
-    word-break: break-all;
 }
 
 .error-message {
@@ -497,12 +588,12 @@ tr:hover {
 }
 
 /* Config panel styles */
-/* One grid for the whole table so every key cell shares ONE column sized to the
-   widest key (`max-content`); rows are `display: contents` so their two cells
+/* One grid for the whole table so that the cells of a column line up: the setting,
+   its value, what it is for; rows are `display: contents` so their two cells
    flow straight into the shared grid. This fixes the per-row key-column width. */
 .config-container {
     display: grid;
-    grid-template-columns: max-content 1fr;
+    grid-template-columns: minmax(13rem, max-content) minmax(12rem, 1fr) minmax(14rem, 1.3fr);
     grid-auto-rows: minmax(3rem, auto);
     background-color: #fff;
     border-radius: 4px;
@@ -516,9 +607,8 @@ tr:hover {
 
 .config-key,
 .config-value {
-    padding: 0.75rem 1rem;
+    padding: 0.55rem 1rem;
     border-bottom: 1px solid #ecf0f1;
-    font-family: monospace;
     font-size: 0.9rem;
     box-sizing: border-box;
     align-self: stretch;
@@ -526,8 +616,7 @@ tr:hover {
     align-items: center;
 }
 
-.config-row:last-child .config-key,
-.config-row:last-child .config-value {
+.config-row:last-child > * {
     border-bottom: none;
 }
 
@@ -545,15 +634,35 @@ tr:hover {
 }
 
 .config-key {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
     background-color: #f9f9f9;
     font-weight: 600;
     color: #2c3e50;
-    white-space: nowrap;
+}
+
+/* The option that sets it. */
+.config-option {
+    margin-top: 0.1rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: #7f8c8d;
+}
+
+.config-about {
+    display: flex;
+    align-items: center;
+    padding: 0.55rem 1rem;
+    border-bottom: 1px solid #ecf0f1;
+    font-size: 0.875rem;
+    color: #5f6f70;
 }
 
 .config-value {
-    color: #555;
-    word-break: break-all;
+    color: #333;
+    overflow-wrap: anywhere;
 }
 
 /* A multi-line config value (the merged vhost header maps and reservation
@@ -570,44 +679,73 @@ tr:hover {
 }
 
 /* Metrics panel styles */
-.metrics-container {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 1.5rem;
-    margin-bottom: 2rem;
+.metric-sections {
+    columns: 26rem;
+    column-gap: 1rem;
+    margin-bottom: 1rem;
 }
 
-.metric-card {
-    background-color: #fff;
-    padding: 1.5rem;
-    border-radius: 4px;
-    border-left: 4px solid #27ae60;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-    text-align: center;
+.metric-section {
+    break-inside: avoid;
+    padding: 1.25rem;
 }
 
-.metric-label {
-    font-size: 0.85rem;
-    color: #7f8c8d;
+.metric-about {
     margin-bottom: 0.5rem;
-    font-weight: 500;
+    font-size: 0.875rem;
+    color: #5f6f70;
+}
+
+/* The name and what it means at the left, the number and when it is of at the right. */
+.metric-row {
+    display: grid;
+    grid-template-columns: 1fr max-content;
+    gap: 0.1rem 1rem;
+    padding: 0.6rem 0;
+    border-top: 1px solid #ecf0f1;
+}
+
+.metric-name {
+    font-weight: 600;
+    color: #2c3e50;
 }
 
 .metric-value {
-    font-size: 1.75rem;
     font-weight: 700;
+    text-align: right;
     color: #2c3e50;
-    word-break: break-word;
+    font-variant-numeric: tabular-nums;
 }
 
-.metrics-counts {
-    grid-column: 1 / -1;
+.metric-hint {
+    font-size: 0.85rem;
+    color: #5f6f70;
 }
 
-.counts-list {
+.metric-when {
+    font-size: 0.75rem;
+    text-align: right;
+    color: #7f8c8d;
+}
+
+.metric-subtitle {
+    padding: 0.9rem 0 0.4rem;
+    border-top: 1px solid #ecf0f1;
+    color: #2c3e50;
+}
+
+.metric-charts {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 1rem;
+    grid-template-columns: repeat(auto-fit, minmax(30rem, 1fr));
+    gap: 0 1rem;
+}
+
+.metric-c-tx {
+    background-color: #3498db;
+}
+
+.metric-c-rx {
+    background-color: #16a085;
 }
 
 .count-row {
@@ -640,9 +778,9 @@ tr:hover {
     background-color: #fff;
     border-radius: 8px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    max-width: 600px;
-    width: 90%;
-    max-height: 80vh;
+    max-width: 760px;
+    width: 92%;
+    max-height: 86vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -692,9 +830,9 @@ tr:hover {
 
 .modal-body dl {
     display: grid;
-    grid-template-columns: 150px 1fr;
-    gap: 0.5rem 1rem;
-    align-items: start;
+    grid-template-columns: 13rem 1fr;
+    align-items: baseline;
+    gap: 0.35rem 1rem;
 }
 
 .modal-body dt {
@@ -707,12 +845,60 @@ tr:hover {
     color: #555;
     margin: 0;
     padding: 0.25rem 0;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
-/* A part of the count above it. */
-.count-part {
-    padding-left: 1.5rem;
+/* The name of a group, and what is as wide as the modal. */
+.modal-body dt.modal-heading {
+    grid-column: 1 / -1;
+    margin-top: 0.9rem;
+    padding-bottom: 0.3rem;
+    border-bottom: 2px solid #ecf0f1;
+    font-size: 0.95rem;
+    color: #2980b9;
+}
+
+.modal-body dt.modal-heading:first-child {
+    margin-top: 0;
+}
+
+.modal-body dd.modal-block {
+    grid-column: 1 / -1;
+}
+
+.modal-hint {
+    font-size: 0.85rem;
+    color: #7f8c8d;
+}
+
+/* HTTP headers */
+.hd-table {
+    margin-bottom: 0;
+    box-shadow: none;
+}
+
+.hd-table th,
+.hd-table td {
+    padding: 0.45rem 0.6rem;
+    font-size: 0.875rem;
+    vertical-align: top;
+}
+
+.hd-table td:nth-child(1),
+.hd-table td:nth-child(3) {
+    white-space: nowrap;
+}
+
+.hd-name {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.hd-value {
+    overflow-wrap: anywhere;
+}
+
+.hd-default {
+    color: #7f8c8d;
 }
 
 /* Firewall panel styles */
@@ -1069,6 +1255,11 @@ tr.fw-clickable:focus-visible {
     font-size: 0.8rem;
     color: #5f6f70;
     white-space: nowrap;
+}
+
+.fw-tick-end {
+    left: auto;
+    right: 0;
 }
 
 .fw-readout {

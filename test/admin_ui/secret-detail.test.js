@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
 import secretPanel from '../../src/admin_ui/panels/secret.js';
+import { pairs } from './read.js';
 import { closeModal } from '../../src/admin_ui/modal.js';
 
 test('T-SECRETDETAIL: row click opens modal with entry details', async () => {
@@ -51,14 +52,14 @@ test('T-SECRETDETAIL: row click opens modal with entry details', async () => {
     const modalBody = modal.children[1];
     const dl = modalBody.children[0];
 
-    const rows = dl.children.length / 2;
-    assert.ok(rows > 0, 'detail rows rendered in modal');
-
-    const dlHtml = dl.innerHTML;
-    assert.ok(dlHtml.includes('Carriers'), 'carriers field in modal');
-    assert.ok(dlHtml.includes('Auto Reconnect'), 'auto_reconnect field in modal');
-    assert.ok(dlHtml.includes('Local Proxy Port'), 'local_proxy_port field in modal');
-    assert.ok(dlHtml.includes('Nat Udp Preferred Port'), 'nat_udp_preferred_port field in modal');
+    const said = Object.fromEntries(pairs(dl));
+    assert.equal(said.Carriers, '4');
+    assert.equal(said['Auto Reconnect'], 'Yes');
+    assert.equal(said['Listens On'], '5432');
+    assert.equal(said['NAT UDP Preferred Port'], '443');
+    assert.equal(said['Connections Open Now'], '3');
+    assert.equal(said['Sent To Visitors'], '1.00 MB');
+    assert.equal(said.Notes, 'Test consumer');
 
     closeModal();
 });

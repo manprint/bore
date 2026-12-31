@@ -2,7 +2,8 @@
  * Reusable modal component for showing detail views.
  *
  * openModal(title, rows): Display a modal with a list of label→value pairs.
- * rows: array of { label, value } objects.
+ * rows: array of { label, value } objects; { heading } starts a group, and
+ * { block } is an element as wide as the modal.
  *
  * Modal features:
  * - Appends overlay to document.body (not inside #view, so polling re-render doesn't destroy it)
@@ -97,9 +98,20 @@ export function openModal(title, rows) {
 
     const dl = document.createElement('dl');
     rows.forEach(row => {
+        if (row.block) {
+            const dd = document.createElement('dd');
+            dd.className = 'modal-block';
+            dd.appendChild(row.block);
+            dl.appendChild(dd);
+            return;
+        }
         const dt = document.createElement('dt');
-        dt.textContent = row.label;
+        dt.textContent = row.heading ?? row.label;
         dl.appendChild(dt);
+        if (row.heading) {
+            dt.className = 'modal-heading';
+            return;
+        }
 
         const dd = document.createElement('dd');
         if (row.value instanceof HTMLElement) {

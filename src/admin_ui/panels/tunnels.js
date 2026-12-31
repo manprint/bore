@@ -2,9 +2,10 @@
  * Tunnels panel: public tunnels table.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, badge, versionCell } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, flagBadges, badgeCell, pathBadge, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
-import { openModal, detailRows } from '../modal.js';
+import { openModal } from '../modal.js';
+import { tunnelDetail } from '../detail.js';
 
 /**
  * Flag badges for a public tunnel. Thin alias over the shared `flagBadges`
@@ -16,6 +17,7 @@ export const tunnelBadges = flagBadges;
 export default {
     id: 'tunnels',
     title: 'Public',
+    about: 'Ports of this server that lead to a program of a client: bore local. Click a row for all its details.',
     route: 'tunnels',
     endpoint: '/admin/api/v1/tunnels',
     refreshMs: DEFAULT_REFRESH_MS,
@@ -31,27 +33,14 @@ export default {
             return;
         }
 
-        const rows = data.map(tunnel => {
-            // Live data path, plus the fallback count when there is one to show.
-            // Identical rule to the Vhost panel (D5: one behaviour across
-            // sections): a `--udp` tunnel currently on the relay is the
-            // interesting state and gets a warning colour, a relay-only tunnel
-            // is simply "relay".
-            const path = tunnel.current_path ?? 'unknown';
-            const fallbacks = tunnel.direct_fallbacks ?? 0;
-            let pathKind = 'default';
-            if (path === 'direct') pathKind = 'success';
-            else if (path === 'relay') pathKind = tunnel.udp ? 'warning' : 'info';
-            const pathLabel = (path === 'relay' && tunnel.udp && fallbacks > 0)
-                ? `relay (${fallbacks} fallback${fallbacks === 1 ? '' : 's'})`
-                : path;
-
+        const byPort = [...data].sort((a, b) => (a.public_port ?? 0) - (b.public_port ?? 0));
+        const rows = byPort.map(tunnel => {
             const row = {
                 'Port': String(tunnel.public_port ?? 'N/A'),
                 'Peer': tunnel.peer ?? 'N/A',
                 'Client Version': versionCell(tunnel),
                 'Flags': badgeCell(flagBadges(tunnel)),
-                'Path': badge(pathLabel, pathKind),
+                'Path': pathBadge(tunnel),
                 'Connections': String(tunnel.active ?? 0),
                 'Uptime': fmtDuration(tunnel.uptime_secs),
                 'TX': fmtBytes(tunnel.relay_tx_bytes),
@@ -77,7 +66,7 @@ export default {
                     // Don't open modal if click was on a nested expander (notes cell)
                     if (e.target.closest('.notes-cell')) return;
                     const tunnel = rows[idx]._entry;
-                    openModal(`Tunnel ${tunnel.public_port}`, detailRows(tunnel));
+                    openModal(`Public tunnel on port ${tunnel.public_port}`, tunnelDetail('public', tunnel));
                 });
             });
         }

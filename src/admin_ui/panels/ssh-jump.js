@@ -3,13 +3,24 @@
  * intentionally absent from the API backing this panel.
  */
 
-import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell, shieldBadges, versionCell } from '../ui.js';
+import { table, notesCell, fmtBytes, fmtDuration, escapeHtml, badgeCell, pathBadge, shieldBadges, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
-import { openModal, detailRows } from '../modal.js';
+import { openModal } from '../modal.js';
+import { tunnelDetail } from '../detail.js';
+
+/** The same names that the other tunnels have for their path. */
+function asTunnel(entry) {
+    return {
+        ...entry,
+        udp: entry.udp_requested,
+        current_path: entry.udp_active ? 'direct' : 'relay',
+    };
+}
 
 export default {
     id: 'ssh-jump',
     title: 'Jump Hosts',
+    about: 'Machines reached with ssh -J through this server: bore sshjhost. Click a row for all its details.',
     route: 'ssh-jump',
     endpoint: '/admin/api/v1/ssh-jump',
     refreshMs: DEFAULT_REFRESH_MS,
@@ -29,19 +40,12 @@ export default {
             'Hostname': escapeHtml(entry.hostname ?? 'N/A'),
             'Port': String(entry.ssh_port ?? 'N/A'),
             'Provider': badgeCell([
-                { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'secondary' },
+                { label: entry.provider_type === 'ssh' ? 'OpenSSH' : 'Bore', kind: 'default' },
                 ...shieldBadges(entry)
             ]),
             'Peer': entry.peer ?? 'N/A',
             'Client Version': versionCell(entry),
-            'Path': badgeCell([
-                {
-                    label: entry.udp_active
-                        ? `Direct (${entry.direct_carriers ?? 0})`
-                        : (entry.udp_requested ? 'Relay fallback' : 'Relay'),
-                    kind: entry.udp_active ? 'success' : 'secondary'
-                }
-            ]),
+            'Path': pathBadge(asTunnel(entry)),
             'Carriers': `${entry.effective_carriers ?? 0}/${entry.requested_carriers ?? 0}`,
             'Connections': String(entry.active_connections ?? 0),
             'Uptime': fmtDuration(entry.uptime_secs),
@@ -62,7 +66,7 @@ export default {
                 tr.addEventListener('click', (event) => {
                     if (event.target.closest('.notes-cell')) return;
                     const entry = rows[index]._entry;
-                    openModal(`Jump Host ${entry.hostname}`, detailRows(entry));
+                    openModal(`Jump host ${entry.hostname}`, tunnelDetail('jump', asTunnel(entry)));
                 });
             });
         }

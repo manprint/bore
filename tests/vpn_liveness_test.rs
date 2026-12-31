@@ -154,6 +154,7 @@ async fn ctrl(to: SocketAddr) -> Result<Delimited<bore_cli::mux::Stream>> {
 
 fn hello(id: &str, max_clients: u16, ctrl_heartbeat_ms: u32) -> ClientMessage {
     ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         max_clients,
         id: id.to_string(),
@@ -175,6 +176,7 @@ fn hello(id: &str, max_clients: u16, ctrl_heartbeat_ms: u32) -> ClientMessage {
 
 fn connect(id: &str, ctrl_heartbeat_ms: u32) -> ClientMessage {
     ClientMessage::ConnectVpn {
+        options: None,
         id: id.to_string(),
         advertised: vec![],
         addr: VpnAddrRequest::Pool,

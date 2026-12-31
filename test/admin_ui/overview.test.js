@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './dom-stub.js';
+import { byTag, deepText, pairs } from './read.js';
 import overviewPanel from '../../src/admin_ui/panels/overview.js';
 
 test('T-OVR: overview renders the new summary field names', async () => {
@@ -47,11 +48,9 @@ test('T-OVR: overview renders the new summary field names', async () => {
     assert.ok(foundPublic && foundSecret && foundJump && foundVhost && foundVpn, 'all expected field names present in rendered HTML');
 
     // Check features flag section
-    const flagsCard = el.children[1];
-    assert.ok(flagsCard._html.includes('TLS'), 'TLS flag present');
-    assert.ok(flagsCard._html.includes('UDP'), 'UDP flag present');
-    assert.ok(flagsCard._html.includes('Vhost'), 'Vhost flag present');
-    assert.ok(flagsCard._html.includes('VPN'), 'VPN flag present');
+    const [features] = byTag(el, 'dl');
+    const flags = Object.fromEntries([...pairs(features)].map(([name, value]) => [name, value.split(/(?<=^on|^off)/)[0]]));
+    assert.deepEqual(flags, { TLS: 'on', UDP: 'on', Vhost: 'on', VPN: 'on', SSH: 'off' });
 });
 
 test('T-OVR: overview hides vpn_links card when vpn_enabled is false', async () => {
@@ -104,19 +103,12 @@ test('T-OVR2: overview Listeners & Ports card renders vhost ports when enabled',
     const el = document.createElement('div');
     await overviewPanel.render(el, data);
 
-    // Check that a card contains vhost port info
-    let foundPortsCard = false;
-    for (const child of el.children) {
-        if (child._html && child._html.includes('Listeners & Ports')) {
-            foundPortsCard = true;
-            assert.ok(child._html.includes('Vhost HTTP: 80'), 'Vhost HTTP port rendered');
-            assert.ok(child._html.includes('Vhost HTTPS: 443'), 'Vhost HTTPS port rendered');
-            assert.ok(child._html.includes('Vhost QUIC: 443'), 'Vhost QUIC port rendered');
-            assert.ok(child._html.includes('Port Range: 8000-8999'), 'Port range rendered');
-            assert.ok(child._html.includes('Tunnel Bind: 0.0.0.0:7835'), 'Tunnel bind rendered');
-        }
+    const ports = deepText(el);
+    for (const [name, value] of [
+        ['Vhost HTTP', '80'], ['Vhost HTTPS', '443'], ['Vhost QUIC', '443'], ['Port Range', '8000-8999'], ['Tunnel Bind', '0.0.0.0:7835'],
+    ]) {
+        assert.ok(ports.includes(`<dt>${name}</dt><dd>${value}<`), `${name} rendered`);
     }
-    assert.ok(foundPortsCard, 'Listeners & Ports card present when vhost enabled');
 });
 
 test('T-OVR2: overview Listeners & Ports card hidden when vhost disabled', async () => {
@@ -136,16 +128,9 @@ test('T-OVR2: overview Listeners & Ports card hidden when vhost disabled', async
     const el = document.createElement('div');
     await overviewPanel.render(el, data);
 
-    // Card should not have vhost port info if vhost is disabled and no port_range
-    let foundPortsCard = false;
-    for (const child of el.children) {
-        if (child._html && child._html.includes('Listeners & Ports')) {
-            foundPortsCard = true;
-        }
-    }
-    // Without port_range or bind_tunnels or vhost ports, the card may not render
-    // (depends on the condition in overview.js)
-    assert.ok(!foundPortsCard || !el._html?.includes('Vhost HTTP'), 'Vhost ports not shown when vhost disabled');
+    const text = deepText(el);
+    assert.ok(text.includes('<dt>Control</dt><dd>7835<'), 'the control port is there');
+    for (const name of ['Vhost HTTP', 'Port Range', 'Tunnel Bind']) assert.ok(!text.includes(name), `${name} not shown`);
 });
 
 test('T-OVR-SSH: overview renders SSH Gateway card when ssh_gateway=true', async () => {
@@ -196,4 +181,13 @@ test('T-OVR-SSH: overview omits SSH Gateway card when ssh_gateway=false', async 
 
     const text = el.textContent || '';
     assert.ok(!text.includes('SSH Gateway'), 'SSH Gateway card not shown when disabled');
+});
+
+test('T-OVR: a box leads to its section, and what a server says is escaped', async () => {
+    const el = document.createElement('div');
+    await overviewPanel.render(el, { version: '<b>1</b>', control_port: 7835, uptime_secs: 5, vpn_enabled: true, vpn_links: 2 });
+    const boxes = el.children[0].children;
+    const links = boxes.filter((box) => box.tagName === 'A').map((box) => box.href);
+    assert.deepEqual(links, ['#/tunnels', '#/secret', '#/ssh-jump', '#/vhost', '#/vpn']);
+    assert.ok(boxes[0]._html.includes('&lt;b&gt;1&lt;/b&gt;'));
 });

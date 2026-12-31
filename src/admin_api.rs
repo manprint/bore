@@ -15,23 +15,22 @@ pub fn summary(server: &Server) -> SummaryView {
     let vhost_reg = server.vhost_registry();
 
     let snapshot = admin.snapshot();
-    let (mut public_tunnels, mut secret_tunnels, mut ssh_tunnels, mut ssh_jump_hosts) =
-        (0, 0, 0, 0);
+    let (mut public_tunnels, mut ssh_tunnels, mut ssh_jump_hosts) = (0, 0, 0);
+    let mut secret_ids = std::collections::HashSet::new();
     // VPN link count must come from the long-lived admin registry: the provider
     // registry (`vpn_providers`) is consumed when a 1:1 link pairs, so its
     // `.len()` reads 0 for every established link. Count distinct shared ids.
     #[cfg(feature = "vpn")]
     let mut vpn_ids = std::collections::HashSet::new();
     for entry in &snapshot {
-        // Count SSH tunnels from secret provider/consumer.
-        if entry.transport == crate::admin::Transport::Ssh
-            && matches!(entry.role, Role::SecretProvider | Role::SecretConsumer)
-        {
+        if entry.transport == crate::admin::Transport::Ssh {
             ssh_tunnels += 1;
         }
         match entry.role {
             Role::Public => public_tunnels += 1,
-            Role::SecretProvider | Role::SecretConsumer => secret_tunnels += 1,
+            Role::SecretProvider | Role::SecretConsumer => {
+                secret_ids.insert(entry.secret_id.as_deref());
+            }
             Role::SshJumpHost => ssh_jump_hosts += 1,
             #[cfg(feature = "vpn")]
             Role::VpnListener | Role::VpnConnector => {
@@ -56,10 +55,10 @@ pub fn summary(server: &Server) -> SummaryView {
         tls: server.is_tls(),
         udp: server.is_udp(),
         vpn_enabled: server.is_vpn_enabled(),
-        vhost_enabled: !vhost_reg.is_empty(),
+        vhost_enabled: server.vhost_config().is_some(),
         uptime_secs: server.uptime_secs(),
         public_tunnels,
-        secret_tunnels,
+        secret_tunnels: secret_ids.len(),
         vhost_domains: vhost_reg.len(),
         ssh_jump_hosts,
         #[cfg(feature = "vpn")]
@@ -608,8 +607,11 @@ pub fn vpn(server: &Server) -> VpnSectionView {
                         // The spoke's own admin row carries everything the
                         // roster shows about the CLIENT (address, version).
                         let spoke = vpn_entries.iter().find(|e| {
+                            // The row says the overlay with its prefix: `10.99.1.2/32`.
+                            let overlay = e.overlay.as_deref().unwrap_or_default();
                             e.role == Role::VpnConnector
-                                && e.overlay.as_ref() == Some(&slot.overlay.to_string())
+                                && e.secret_id == entry.secret_id
+                                && overlay.split('/').next() == Some(&slot.overlay.to_string())
                         });
                         let peer_addr = spoke.map(|e| e.peer.clone()).unwrap_or_default();
 
@@ -617,13 +619,14 @@ pub fn vpn(server: &Server) -> VpnSectionView {
                             peer_id: *peer_id,
                             overlay: slot.overlay.to_string(),
                             peer: peer_addr,
-                            advertised: provider.advertised.iter().map(|n| n.to_string()).collect(),
+                            advertised: spoke.map(|e| e.vpn_advertised.clone()).unwrap_or_default(),
                             client_version: spoke.and_then(|e| e.client_version.clone()),
                             client_version_status: spoke
                                 .map(|e| e.client_version_status)
                                 .unwrap_or(crate::admin::ClientVersionStatus::Unknown),
                         });
                     }
+                    peer_list.sort_by_key(|peer| peer.peer_id);
                     peer_list
                 })
             })
@@ -635,6 +638,18 @@ pub fn vpn(server: &Server) -> VpnSectionView {
             "direct".to_string()
         } else {
             "relay".to_string()
+        };
+        // Only the row of a connector counts what is relayed: for the other side
+        // it is the same traffic, seen from there.
+        let (relay_tx_bytes, relay_rx_bytes) = if entry.role == Role::VpnListener {
+            vpn_entries
+                .iter()
+                .filter(|e| e.role == Role::VpnConnector && e.secret_id == entry.secret_id)
+                .fold((0, 0), |(tx, rx), e| {
+                    (tx + e.relay_rx_bytes, rx + e.relay_tx_bytes)
+                })
+        } else {
+            (entry.relay_tx_bytes, entry.relay_rx_bytes)
         };
         let mode = if is_hub {
             "hub".to_string()
@@ -652,11 +667,11 @@ pub fn vpn(server: &Server) -> VpnSectionView {
             carriers: entry.carriers,
             direct: entry.vpn_direct,
             path,
-            relay_tx_bytes: entry.relay_tx_bytes,
-            relay_rx_bytes: entry.relay_rx_bytes,
+            relay_tx_bytes,
+            relay_rx_bytes,
             uptime_secs: entry.uptime_secs,
             mode,
-            auto_reconnect: entry.auto_reconnect,
+            auto_reconnect: entry.vpn_options.as_ref().is_some_and(|o| o.auto_reconnect),
             relay_only: entry.vpn_relay_only,
             pin_mtu: entry.vpn_pin_mtu,
             mtu: entry.vpn_mtu,
@@ -665,6 +680,8 @@ pub fn vpn(server: &Server) -> VpnSectionView {
             route_policy: entry.vpn_route_policy.clone(),
             nat_udp_port: entry.vpn_nat_udp_port,
             hub_peers,
+            max_clients: entry.vpn_max_clients,
+            options: entry.vpn_options.clone(),
             client_version: entry.client_version.clone(),
             client_version_status: entry.client_version_status,
         });
@@ -945,35 +962,23 @@ pub fn metrics(server: &Server) -> MetricsView {
     let vhost_reg = server.vhost_registry();
 
     let snapshot = admin.snapshot();
-    let (
-        mut public_tunnels,
-        mut secret_tunnels,
-        mut active_connections,
-        mut ssh_tunnels,
-        mut ssh_jump_hosts,
-        mut transport_bore,
-        mut transport_ssh,
-    ) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut public_tunnels, mut ssh_jump_hosts, mut transport_bore, mut transport_ssh) =
+        (0, 0, 0, 0);
+    let mut secret_ids = std::collections::HashSet::new();
     // See `summary`: count VPN links from the admin registry, not the ephemeral
     // provider registry (which empties on pairing).
     #[cfg(feature = "vpn")]
     let mut vpn_ids = std::collections::HashSet::new();
     for entry in &snapshot {
-        active_connections += entry.active;
-        // Count transport types.
         match entry.transport {
             crate::admin::Transport::Bore => transport_bore += 1,
             crate::admin::Transport::Ssh => transport_ssh += 1,
         }
-        // Count SSH tunnels from secret provider/consumer.
-        if entry.transport == crate::admin::Transport::Ssh
-            && matches!(entry.role, Role::SecretProvider | Role::SecretConsumer)
-        {
-            ssh_tunnels += 1;
-        }
         match entry.role {
             Role::Public => public_tunnels += 1,
-            Role::SecretProvider | Role::SecretConsumer => secret_tunnels += 1,
+            Role::SecretProvider | Role::SecretConsumer => {
+                secret_ids.insert(entry.secret_id.as_deref());
+            }
             Role::SshJumpHost => ssh_jump_hosts += 1,
             #[cfg(feature = "vpn")]
             Role::VpnListener | Role::VpnConnector => {
@@ -982,6 +987,9 @@ pub fn metrics(server: &Server) -> MetricsView {
             _ => {}
         }
     }
+
+    let (udp_tunnels, udp_tunnels_direct) = udp_use(server, &snapshot);
+    let (conn_slots_used, conn_slots_total) = server.conn_slots();
 
     // Try to read process memory on Linux.
     let mem_rss_bytes = {
@@ -1012,14 +1020,18 @@ pub fn metrics(server: &Server) -> MetricsView {
         bandwidth_tx_bytes: server.total_tx_bytes(),
         bandwidth_rx_bytes: server.total_rx_bytes(),
         public_tunnels,
-        secret_tunnels,
+        secret_tunnels: secret_ids.len(),
         vhost_domains: vhost_reg.len(),
         ssh_jump_hosts,
         #[cfg(feature = "vpn")]
         vpn_links: vpn_ids.len(),
-        active_connections,
+        active_connections: server.active_connections(),
+        conn_slots_used,
+        conn_slots_total,
         auth_failures: server.auth_failures(),
         conn_rejections: server.conn_rejections(),
+        udp_tunnels,
+        udp_tunnels_direct,
         direct_fallbacks: server.direct_fallbacks(),
         direct_budget_refusals: server.direct_budget_refusals(),
         udp_direct_slots_available: server.udp_direct_slots_available().map(|n| n as u32),
@@ -1043,10 +1055,51 @@ pub fn metrics(server: &Server) -> MetricsView {
         web_transfer_cancelled_total: web_gauge(|r| r.cancelled_total()),
         web_transfer_rejected_total: web_gauge(|r| r.rejected_total()),
         fast_link: server.fast_link().map(|f| f.metrics_view()),
-        ssh_tunnels,
+        ssh_tunnels: transport_ssh,
         transport_bore,
         transport_ssh,
+        last_day: server.last_day(),
     }
+}
+
+/// How many tunnels asked for the direct UDP path, and how many are on it. A VPN
+/// asks for it unless told not to. Of a secret tunnel, or of a VPN, only the side
+/// that connects counts: it is one path.
+fn udp_use(server: &Server, snapshot: &[crate::admin::EntryView]) -> (usize, usize) {
+    let direct = crate::vhost::VHOST_PATH_DIRECT;
+    let vhosts = server.vhost_registry();
+    let vhosts = vhosts
+        .iter()
+        .filter(|vhost| vhost.udp)
+        .map(|vhost| vhost.last_path.load(std::sync::atomic::Ordering::Relaxed) == direct);
+    let jumps = ssh_jump(server).into_iter();
+    let jumps = jumps
+        .filter(|jump| jump.udp_requested)
+        .map(|jump| jump.udp_active);
+    let others = snapshot
+        .iter()
+        .filter(|entry| entry.udp)
+        .filter_map(|entry| match entry.role {
+            #[cfg(feature = "udp")]
+            Role::Public => Some(entry.public_port.is_some_and(|port| {
+                let stats = server.public_direct_stats(port);
+                stats.is_some_and(|stats| stats.last_path == direct)
+            })),
+            Role::SecretConsumer => Some(entry.secret_path == "direct"),
+            _ => None,
+        });
+    let vpns = snapshot.iter().filter_map(|entry| match entry.role {
+        #[cfg(feature = "vpn")]
+        Role::VpnConnector if !entry.vpn_relay_only => Some(entry.vpn_direct),
+        _ => None,
+    });
+    vhosts
+        .chain(jumps)
+        .chain(others)
+        .chain(vpns)
+        .fold((0, 0), |(all, on), is_direct| {
+            (all + 1, on + usize::from(is_direct))
+        })
 }
 
 #[cfg(test)]
@@ -1734,8 +1787,12 @@ reservations:
             #[cfg(feature = "vpn")]
             vpn_links: 0,
             active_connections: 0,
+            conn_slots_used: 0,
+            conn_slots_total: 0,
             auth_failures: 0,
             conn_rejections: 0,
+            udp_tunnels: 0,
+            udp_tunnels_direct: 0,
             direct_fallbacks: 0,
             direct_budget_refusals: 0,
             udp_direct_slots_available: None,
@@ -1759,6 +1816,7 @@ reservations:
             ssh_tunnels: 0,
             transport_bore: 0,
             transport_ssh: 0,
+            last_day: Vec::new(),
         };
         assert_eq!(view.public_tunnels, 0);
         assert_eq!(view.secret_tunnels, 0);

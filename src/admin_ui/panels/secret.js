@@ -7,17 +7,20 @@
  * way it can — the CONSUMER reports it (`ClientMessage::SecretPathReport`),
  * because a secret tunnel's direct path runs consumer↔provider and the server
  * is not one of its endpoints, unlike the vhost, public and ssh-jump paths
- * where the server is the far end and can simply look. A `--udp` PROVIDER
- * therefore reads `unknown` by construction; read the consumer row.
+ * where the server is the far end and can simply look. A provider has no path of
+ * its own: each of its consumers has one.
  */
 
-import { badge, fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, versionCell } from '../ui.js';
+import { fmtBytes, fmtDuration, escapeHtml, flagBadges, badgeCell, notesCell as notesOf, pathBadge, versionCell } from '../ui.js';
 import { DEFAULT_REFRESH_MS } from '../poller.js';
-import { openModal, detailRows } from '../modal.js';
+import { openModal } from '../modal.js';
+import { tunnelDetail } from '../detail.js';
+import { many, node, text } from '../firewall/pieces.js';
 
 export default {
     id: 'secret',
     title: 'Secret',
+    about: 'Tunnels reached only by those who know their id. The provider offers a service (bore local --tcp-secret-id), consumers use it (bore proxy). What goes over the direct path does not pass through the server and is not in TX and RX. Click a row for all its details.',
     route: 'secret',
     endpoint: '/admin/api/v1/secret',
     refreshMs: DEFAULT_REFRESH_MS,
@@ -47,14 +50,16 @@ export default {
 
         const container = document.createElement('div');
 
-        for (const group of groups.values()) {
+        for (const group of [...groups.values()].sort((a, b) => a.key.localeCompare(b.key))) {
             const card = document.createElement('div');
             card.className = 'secret-card';
 
             // Card header
             const header = document.createElement('div');
             header.className = 'secret-card-header';
-            header.innerHTML = `<strong>Secret: ${escapeHtml(group.key)}</strong>`;
+            const users = dedupeConsumers(group.consumers).length;
+            header.innerHTML = `<strong>${escapeHtml(group.key)}</strong>`;
+            header.appendChild(node('span', 'link-summary', users > 0 ? many(users, 'consumer') : 'nobody uses it now'));
             card.appendChild(header);
 
             // Card body
@@ -137,7 +142,8 @@ function renderEntryTable(entries) {
 
     const thead = document.createElement('thead');
     const headerRow = document.createElement('tr');
-    ['Peer', 'Client Version', 'Local', 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Path', 'Notes'].forEach(h => {
+    const local = entries[0]?.role === 'secretconsumer' ? 'Listens On' : 'Leads To';
+    ['Peer', 'Client Version', local, 'Flags', 'Connections', 'Uptime', 'TX', 'RX', 'Path', 'Notes'].forEach(h => {
         const th = document.createElement('th');
         th.textContent = h;
         headerRow.appendChild(th);
@@ -152,6 +158,7 @@ function renderEntryTable(entries) {
 
         // Peer
         const peerCell = document.createElement('td');
+        peerCell.className = 'one-line';
         peerCell.textContent = entry.peer ?? 'N/A';
         tr.appendChild(peerCell);
 
@@ -166,13 +173,13 @@ function renderEntryTable(entries) {
             if (entry.local_host && entry.local_port) {
                 localCell.textContent = `${entry.local_host}:${entry.local_port}`;
             } else {
-                localCell.textContent = 'N/A';
+                localCell.textContent = '—';
             }
         } else if (entry.role === 'secretconsumer') {
             if (entry.local_proxy_port) {
                 localCell.textContent = String(entry.local_proxy_port);
             } else {
-                localCell.textContent = 'N/A';
+                localCell.textContent = '—';
             }
         }
         tr.appendChild(localCell);
@@ -189,49 +196,46 @@ function renderEntryTable(entries) {
 
         // Uptime
         const uptimeCell = document.createElement('td');
+        uptimeCell.className = 'one-line';
         uptimeCell.textContent = fmtDuration(entry.uptime_secs);
         tr.appendChild(uptimeCell);
 
         // TX
         const txCell = document.createElement('td');
+        txCell.className = 'one-line';
         txCell.textContent = fmtBytes(entry.relay_tx_bytes);
         tr.appendChild(txCell);
 
         // RX
         const rxCell = document.createElement('td');
+        rxCell.className = 'one-line';
         rxCell.textContent = fmtBytes(entry.relay_rx_bytes);
         tr.appendChild(rxCell);
 
-        // Path. Same states, same colouring and the same label shape as the
-        // Vhost panel, so an operator reads one column the same way in every
-        // section. Absent fields are `??`-defaulted, never truthiness-tested:
-        // an older server omits `current_path` and `direct_fallbacks`
-        // entirely, and that must render "unknown" rather than throw.
+        // Path: the same badge as in every section. The REASON is what makes a
+        // relay row actionable ("udp egress blocked" vs "no udp-capable provider
+        // registered"), but it is a free sentence and would wreck the column, so
+        // it rides as the cell's tooltip and lives in full in the detail modal.
         const pathCell = document.createElement('td');
-        const path = entry.current_path ?? 'unknown';
-        const fallbacks = entry.direct_fallbacks ?? 0;
-        let pathKind = 'default';
-        if (path === 'direct') pathKind = 'success';
-        else if (path === 'relay') pathKind = entry.udp ? 'warning' : 'info';
-        const pathLabel = (path === 'relay' && entry.udp && fallbacks > 0)
-            ? `relay (${fallbacks} fallback${fallbacks === 1 ? '' : 's'})`
-            : path;
-        pathCell.appendChild(badge(pathLabel, pathKind));
-        // The REASON is what makes a relay row actionable ("udp egress
-        // blocked" vs "no udp-capable provider registered"), but it is a free
-        // sentence and would wreck the column, so it rides as the cell's
-        // tooltip and lives in full in the row's detail modal.
-        if (entry.path_reason) pathCell.title = entry.path_reason;
+        if (entry.role === 'secretprovider') {
+            pathCell.appendChild(text('—'));
+            pathCell.title = 'Each consumer has its own path.';
+        } else {
+            pathCell.appendChild(pathBadge(entry));
+            if (entry.path_reason) pathCell.title = entry.path_reason;
+        }
         tr.appendChild(pathCell);
 
         // Notes
         const notesCell = document.createElement('td');
-        notesCell.textContent = entry.notes ?? '—';
+        notesCell.appendChild(notesOf(entry.notes, 40));
         tr.appendChild(notesCell);
 
         // Click handler
-        tr.addEventListener('click', () => {
-            openModal(`Secret ${entry.secret_id || 'N/A'} — ${entry.peer}`, detailRows(entry));
+        tr.addEventListener('click', (event) => {
+            if (event.target?.closest?.('.notes-cell')) return;
+            const kind = entry.role === 'secretprovider' ? 'provider' : 'consumer';
+            openModal(`Secret ${entry.secret_id || 'N/A'} — ${kind} ${entry.peer}`, tunnelDetail(kind, entry));
         });
 
         tbody.appendChild(tr);

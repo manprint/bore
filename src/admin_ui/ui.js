@@ -17,8 +17,11 @@ export function escapeHtml(text) {
         .replace(/'/g, '&#39;');
 }
 
+/** The page is in English, wherever the browser is; the time is the one there. */
+export const LOCALE = 'en-GB';
+
 /**
- * Format bytes as human-readable.
+ * Format bytes as human-readable: `85 B`, `2.86 MB`.
  */
 export function fmtBytes(bytes) {
     if (bytes == null || bytes < 0) return 'N/A';
@@ -29,11 +32,11 @@ export function fmtBytes(bytes) {
         size /= 1024;
         unitIdx++;
     }
-    return `${size.toFixed(2)} ${units[unitIdx]}`;
+    return `${unitIdx === 0 ? size : size.toFixed(2)} ${units[unitIdx]}`;
 }
 
 /**
- * Format seconds as human-readable duration.
+ * Format seconds as human-readable duration. Seconds are left out of days.
  */
 export function fmtDuration(secs) {
     if (secs == null || secs < 0) return 'N/A';
@@ -45,18 +48,20 @@ export function fmtDuration(secs) {
     if (d > 0) parts.push(`${d}d`);
     if (h > 0) parts.push(`${h}h`);
     if (m > 0) parts.push(`${m}m`);
-    if (s > 0 || parts.length === 0) parts.push(`${s}s`);
+    if ((s > 0 && d === 0) || parts.length === 0) parts.push(`${s}s`);
     return parts.join(' ');
 }
 
 /**
- * Parse RFC3339 date and format as readable string.
+ * Parse RFC3339 date and format as readable string: `30 Mar 2027, 22:49`.
  */
 export function fmtDate(rfc3339) {
     if (!rfc3339) return 'N/A';
     try {
         const d = new Date(rfc3339);
-        return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
+        return d.toLocaleString(LOCALE, {
+            day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+        });
     } catch {
         return escapeHtml(rfc3339);
     }
@@ -98,11 +103,34 @@ export function flagBadges(e) {
     if (e.upnp === true) b.push({ label: 'UPnP', kind: 'default' });
     if (e.try_port_prediction === true) b.push({ label: 'Port-Pred', kind: 'default' });
     if (e.nat_udp_preferred_port > 0) b.push({ label: `NAT:${e.nat_udp_preferred_port}`, kind: 'default' });
-    if (e.max_conns && e.max_conns > 0) b.push({ label: `max-conns:${e.max_conns}`, kind: 'default' });
+    if (e.max_conns && e.max_conns !== DEFAULT_MAX_CONNS) b.push({ label: `max-conns:${e.max_conns}`, kind: 'default' });
     if (e.stun_server) b.push({ label: `stun:${e.stun_server}`, kind: 'default' });
     b.push(...shieldBadges(e));
     return b;
 }
+
+/** What a client allows when it is not told `--max-conns`: nothing worth a badge. */
+const DEFAULT_MAX_CONNS = 1024;
+
+/** What a badge means, for the pointer that stops on it. */
+const BADGE_HINTS = [
+    [/^SSH$/, 'Opened with a plain ssh command, through the SSH gateway.'],
+    [/^HTTPS$/, 'The server ends TLS here: visitors use https://.'],
+    [/^Force-HTTPS$/, 'A visitor on http:// is sent to https://.'],
+    [/^TLS$/, 'Visitors may use https://: the server has a certificate for it.'],
+    [/^Basic Auth$/, 'Visitors are asked for a user name and a password.'],
+    [/^UDP$/, 'It asked for the direct UDP path (--udp). Path says whether it is on it.'],
+    [/^x\d+ carriers$/, 'Parallel TCP connections between this client and the server (--carriers).'],
+    [/^Auto-reconnect$/, 'It comes back by itself when the connection drops.'],
+    [/^Weblog$/, 'Every HTTP request is written in the access log (--webserver-log).'],
+    [/^UPnP$/, 'It asks its router to open a port for the direct path.'],
+    [/^Port-Pred$/, 'It also tries the ports a difficult router is likely to use.'],
+    [/^NAT:/, 'The UDP port it uses for the direct path (--nat-udp-preferred-port).'],
+    [/^max-conns:/, 'The most connections open together that this tunnel accepts.'],
+    [/^stun:/, 'The server it asks for its own public address.'],
+    [/Firewall$/, 'A file of rules of the firewall protects it.'],
+    [/ monitor$/, 'It has a file of firewall rules, which only watches and refuses nobody.'],
+];
 
 const SHIELDS = {
     active: { label: '🛡 Firewall', kind: 'success' },
@@ -229,6 +257,28 @@ export function versionCell(entry, { inline = false } = {}) {
 }
 
 /**
+ * The path a tunnel is on, by one rule for every section. A `--udp` tunnel that is
+ * on the relay is the state to look at; one that never asked for UDP is simply on
+ * the relay. `relay` is the server in between, over TCP; `direct` is UDP.
+ */
+export function pathBadge(entry) {
+    const path = entry.current_path || 'unknown';
+    const fallbacks = entry.direct_fallbacks ?? 0;
+    const isMissed = path === 'relay' && !!entry.udp;
+    const label = isMissed && fallbacks > 0
+        ? `relay (${fallbacks} fallback${fallbacks === 1 ? '' : 's'})`
+        : path;
+    const el = badge(label, path === 'direct' ? 'success' : isMissed ? 'warning' : 'default');
+    el.setAttribute('title', {
+        direct: 'The last connection went over UDP.',
+        relay: isMissed
+            ? 'It asked for UDP, but the last connection went over TCP. It worked all the same.'
+            : 'Over TCP, through the server. It did not ask for UDP.',
+    }[path] ?? 'It asked for UDP and has not served a connection yet.');
+    return el;
+}
+
+/**
  * Render an array of badge specs ({label, kind}) into a single span of
  * space-separated badges (used for the "Flags" column in every section).
  */
@@ -236,10 +286,16 @@ export function badgeCell(specs) {
     const cell = document.createElement('span');
     specs.forEach((spec, i) => {
         if (i > 0) cell.appendChild(document.createTextNode(' '));
-        cell.appendChild(badge(spec.label, spec.kind));
+        const el = badge(spec.label, spec.kind);
+        const hint = BADGE_HINTS.find(([label]) => label.test(spec.label))?.[1];
+        if (hint) el.setAttribute('title', hint);
+        cell.appendChild(el);
     });
     return cell;
 }
+
+/** Columns of a quantity with its unit: `2.86 MB` stays on one line. */
+const ONE_LINE = new Set(['TX', 'RX', 'To It', 'From It', 'Uptime', 'Peer']);
 
 /**
  * Render a table from headers and rows.
@@ -262,6 +318,7 @@ export function table(headers, rows) {
         const tr = document.createElement('tr');
         headers.forEach(h => {
             const td = document.createElement('td');
+            if (ONE_LINE.has(h)) td.className = 'one-line';
             const val = row[h];
             if (val instanceof HTMLElement) {
                 td.appendChild(val);

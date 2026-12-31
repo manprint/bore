@@ -26,6 +26,7 @@ use crate::auth::Authenticator;
 use crate::edge;
 use crate::firewall::{self, Firewall, Kind, Pass, Target, Visit};
 use crate::holepunch;
+use crate::last_day::{LastDay, Quarter};
 use crate::limits::{Admission, ConnLimits};
 use crate::mux;
 use crate::pool::{self, Carrier, CarrierPool, PendingCarriers, TokenGuard};
@@ -124,6 +125,9 @@ pub const DEFAULT_CONTROL_HSTS: &str = "max-age=31536000; includeSubDomains";
 
 /// Interval at which the server sends heartbeats to detect a dead client.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the last 24 hours are written, with a `--firewall-log`.
+const LAST_DAY_SAVED_EVERY: Duration = Duration::from_secs(60);
 
 /// One registered public-tunnel UDP direct path: its QUIC connection pool.
 #[cfg(feature = "udp")]
@@ -716,6 +720,9 @@ pub struct Server {
     /// Server-side rate sampler: received bytes per second (EWMA over 1s ticks).
     rate_rx_bps: Arc<AtomicU64>,
 
+    /// What the same sampler saw in the last 24 hours.
+    last_day: Arc<LastDay>,
+
     /// Serializable snapshot of server startup configuration (sanitized, D11).
     config_view: Arc<crate::admin_views::ConfigView>,
 
@@ -769,13 +776,22 @@ pub struct Server {
     ssh_gateway: Option<Arc<crate::sshgw::SshGateway>>,
 }
 
+/// Seconds since 1970.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl Server {
     /// Create a new server with a specified minimum port number.
     pub fn new(port_range: RangeInclusive<u16>, secret: Option<&str>) -> Self {
         assert!(!port_range.is_empty(), "must provide at least one port");
         let port_range_str = format!("{}-{}", port_range.start(), port_range.end());
         let udp_defaults = UdpDirectTuning::default();
-        let conn_rejections = Arc::new(AtomicU64::new(0));
+        let admin = AdminRegistry::default();
+        let totals = admin.totals().clone();
         Server {
             port_range,
             conn_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNS)),
@@ -798,12 +814,12 @@ impl Server {
             auth: secret.map(Authenticator::new),
             bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             bind_tunnels: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            admin: AdminRegistry::default(),
+            admin,
             admin_token: None,
             control_hsts: Some(DEFAULT_CONTROL_HSTS.to_string()),
             require_tls: false,
             pre_auth: preauth::Gate::new(MAX_PENDING_BEFORE_LISTEN),
-            limits: ConnLimits::new(Arc::clone(&conn_rejections)),
+            limits: ConnLimits::new(Arc::clone(&totals.conn_rejections)),
             max_pending: None,
             vhost_registry: VhostRegistry::default(),
             ssh_jump_base_domain: None,
@@ -840,14 +856,15 @@ impl Server {
             total_tx_bytes: Arc::new(AtomicU64::new(0)),
             total_rx_bytes: Arc::new(AtomicU64::new(0)),
             auth_failures: Arc::new(AtomicU64::new(0)),
-            conn_rejections: Arc::clone(&conn_rejections),
-            direct_fallbacks: Arc::new(AtomicU64::new(0)),
+            conn_rejections: totals.conn_rejections,
+            direct_fallbacks: totals.direct_fallbacks,
             udp_direct_permits: None,
             udp_direct_slots_total: None,
             direct_budget_refusals: Arc::new(AtomicU64::new(0)),
 
             rate_tx_bps: Arc::new(AtomicU64::new(0)),
             rate_rx_bps: Arc::new(AtomicU64::new(0)),
+            last_day: Arc::default(),
 
             config_view: Arc::new(crate::admin_views::ConfigView {
                 server_version: crate::FULL_VERSION.to_string(),
@@ -1284,12 +1301,33 @@ impl Server {
         self.started_at.elapsed().as_secs()
     }
 
-    /// Cumulative bytes sent over all relay tunnels.
+    /// Connections open right now, in every tunnel and vhost.
+    pub(crate) fn active_connections(&self) -> usize {
+        let vhosts = self.vhost_registry.iter();
+        let vhosts: usize = vhosts
+            .map(|vhost| vhost.active.load(Ordering::Relaxed))
+            .sum();
+        self.admin.active_connections() + vhosts
+    }
+
+    /// The places of `--max-conns`: those taken now, and all of them.
+    pub(crate) fn conn_slots(&self) -> (usize, usize) {
+        let free = self.conn_permits.available_permits();
+        (self.max_conns.saturating_sub(free), self.max_conns)
+    }
+
+    /// The last 24 hours, a quarter of an hour at a time. Empty without the
+    /// admin page: nobody could look at it.
+    pub(crate) fn last_day(&self) -> Vec<Quarter> {
+        self.last_day.quarters()
+    }
+
+    /// Cumulative bytes sent to visitors by all tunnels.
     pub fn total_tx_bytes(&self) -> u64 {
         self.total_tx_bytes.load(Ordering::Relaxed)
     }
 
-    /// Cumulative bytes received over all relay tunnels.
+    /// Cumulative bytes received from visitors by all tunnels.
     pub fn total_rx_bytes(&self) -> u64 {
         self.total_rx_bytes.load(Ordering::Relaxed)
     }
@@ -1741,8 +1779,14 @@ impl Server {
             let rx_total = Arc::clone(&this.total_rx_bytes);
             let tx_rate = Arc::clone(&this.rate_tx_bps);
             let rx_rate = Arc::clone(&this.rate_rx_bps);
+            let server = Arc::downgrade(&this);
+            let firewall = this.firewall.as_ref();
+            if let Some(dir) = firewall.and_then(|firewall| firewall.log_dir()) {
+                this.last_day.keep_in(dir, unix_now());
+            }
             tokio::spawn(async move {
                 const TICK_MS: u64 = 1000;
+                let mut last_save = tokio::time::Instant::now();
                 let mut ticker = interval(std::time::Duration::from_millis(TICK_MS));
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 let mut prev_tx = tx_total.load(Ordering::Relaxed);
@@ -1756,10 +1800,24 @@ impl Server {
                 };
                 loop {
                     ticker.tick().await;
+                    let Some(server) = server.upgrade() else {
+                        return;
+                    };
                     let cur_tx = tx_total.load(Ordering::Relaxed);
                     let cur_rx = rx_total.load(Ordering::Relaxed);
                     smooth(compute_rate_bps(prev_tx, cur_tx, TICK_MS), &tx_rate);
                     smooth(compute_rate_bps(prev_rx, cur_rx, TICK_MS), &rx_rate);
+                    server.last_day.add(
+                        unix_now(),
+                        cur_tx.saturating_sub(prev_tx),
+                        cur_rx.saturating_sub(prev_rx),
+                        server.active_connections() as u64,
+                    );
+                    if last_save.elapsed() >= LAST_DAY_SAVED_EVERY {
+                        last_save = tokio::time::Instant::now();
+                        let last_day = Arc::clone(&server.last_day);
+                        tokio::task::spawn_blocking(move || last_day.save());
+                    }
                     prev_tx = cur_tx;
                     prev_rx = cur_rx;
                 }
@@ -3297,6 +3355,7 @@ impl Server {
                 .await
             }
             Some(ClientMessage::HelloVpn {
+                options,
                 quic_cert,
                 id,
                 advertised,
@@ -3343,6 +3402,7 @@ impl Server {
                         reaper(ctrl_heartbeat_ms),
                         crate::admin::sanitize_client_version(&client_version),
                         crate::holepunch::sanitize_cert_fingerprint(quic_cert),
+                        options,
                     )
                     .await;
                 }
@@ -3360,7 +3420,14 @@ impl Server {
                     nat_udp_preferred_port,
                 );
                 #[cfg(not(feature = "vpn"))]
-                let _ = (&advertised, &addr, &notes, &client_version, &quic_cert); // Suppress unused warnings when vpn feature is off
+                let _ = (
+                    &advertised,
+                    &addr,
+                    &notes,
+                    &client_version,
+                    &quic_cert,
+                    &options,
+                ); // Suppress unused warnings when vpn feature is off
                 warn!(%id, "vpn not enabled on this server");
                 let _ = control
                     .send(ServerMessage::VpnError(
@@ -3370,6 +3437,7 @@ impl Server {
                 Ok(())
             }
             Some(ClientMessage::ConnectVpn {
+                options,
                 id,
                 advertised,
                 addr,
@@ -3422,6 +3490,7 @@ impl Server {
                             nat_udp_preferred_port,
                             reaper(ctrl_heartbeat_ms),
                             crate::admin::sanitize_client_version(&client_version),
+                            options,
                         ),
                     );
                     return cut_unless_done(ended.await, &connection);
@@ -3439,7 +3508,7 @@ impl Server {
                     nat_udp_preferred_port,
                 );
                 #[cfg(not(feature = "vpn"))]
-                let _ = (&advertised, &addr, &notes, &client_version); // Suppress unused warnings when vpn feature is off
+                let _ = (&advertised, &addr, &notes, &client_version, &options); // Suppress unused warnings when vpn feature is off
                 warn!(%id, "vpn not enabled on this server");
                 let _ = control
                     .send(ServerMessage::VpnError(
@@ -3591,7 +3660,8 @@ impl Server {
             stun_server: None,
             upnp: false,
             try_port_prediction: false,
-            max_conns: (opts.max_conns != 0).then_some(opts.max_conns),
+            // The one in force: the server may allow less than what was asked.
+            max_conns: (tunnel_cap != 0).then(|| tunnel_cap.min(self.max_conns)),
             transport: crate::admin::Transport::Bore,
             identity: None,
             client_version: crate::admin::sanitize_client_version(&opts.client_version),

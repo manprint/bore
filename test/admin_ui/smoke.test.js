@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import { fmtBytes, fmtDuration, badge } from '../../src/admin_ui/ui.js';
 
 test('fmtBytes formats bytes human-readable', () => {
-    assert.equal(fmtBytes(0), '0.00 B');
+    assert.equal(fmtBytes(0), '0 B');
+    assert.equal(fmtBytes(76), '76 B', 'there is no half byte');
     assert.equal(fmtBytes(1024), '1.00 KB');
     assert.equal(fmtBytes(1536), '1.50 KB');
     assert.equal(fmtBytes(undefined), 'N/A');

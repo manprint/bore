@@ -83,38 +83,48 @@ export function ticks(all) {
         if (isNewDay) return day(date);
         // Not so close to the change of day that the two would meet.
         const hour = date.getHours();
-        return !long && hour % 3 === 0 && hour !== 0 ? clock(date) : '';
+        // With more bars in an hour, under the first of them.
+        const isWhole = date.getMinutes() === 0;
+        return !long && isWhole && hour % 3 === 0 && hour !== 0 ? clock(date) : '';
     });
 }
 
 /**
  * `series`: `[{ key, label, className, hint }]`, from the bottom of a bar. `unit`: what
  * is counted, one and many. `knownSince`: before that nobody was counting.
- * `open(from, to)`: a click on a bar. `size`: 24 when `hours` are days, and
- * `most` how many bars at most.
+ * `open(from, to)`: a click on a bar. `size`: how many hours each of `hours` is, 24
+ * when they are days, and `most` how many bars at most.
+ *
+ * `measure`: what is measured instead of counted, `{ write, top, sum }`: how a value
+ * is written, the top of the axis over the highest, and what the legend says of all
+ * the values of a series.
  */
-export function chart({ title, hint, hours, since, series, unit, knownSince = 0, open, size = 1, most }) {
+export function chart({ title, hint, hours, since, series, unit, knownSince = 0, open, size = 1, most, measure }) {
     const now = Math.floor(Date.now() / 1000);
     const all = bars(hours, since, now, most, size);
     const heights = all.map((bar) => series.reduce((sum, { key }) => sum + (bar.parts[key] ?? 0), 0));
     const sum = heights.reduce((a, b) => a + b, 0);
-    const top = roundTop(Math.max(...heights, 1));
+    const write = measure?.write ?? number;
+    const top = (measure?.top ?? roundTop)(Math.max(...heights, 1));
     const wide = (all[0]?.hours ?? size) / size;
-    const every = `Each bar is ${wide === 1 ? 'one' : wide} ${size === 24 ? 'day' : 'hour'}${wide === 1 ? '' : 's'}`;
+    const every = size < 1
+        ? `Each bar is ${Math.round((all[0]?.hours ?? size) * 60)} minutes`
+        : `Each bar is ${wide === 1 ? 'one' : wide} ${size === 24 ? 'day' : 'hour'}${wide === 1 ? '' : 's'}`;
     const zone = size === 24 ? 'days of UTC' : 'in your time zone';
     const name = size === 24 ? spanOfDays : span;
 
     const legend = node('div', 'fw-legend', ...series.map(({ key, label, className, hint: why }) => {
-        const count = all.reduce((n, bar) => n + (bar.parts[key] ?? 0), 0);
+        const values = all.map((bar) => bar.parts[key] ?? 0);
+        const count = measure ? measure.sum(values) : number(values.reduce((a, b) => a + b, 0));
         return hinted(node('span', 'fw-legend-item',
-            node('span', `fw-swatch ${className}`), `${label}: `, node('strong', '', number(count))), why);
+            node('span', `fw-swatch ${className}`), `${label}: `, node('strong', '', count)), why);
     }));
     const isBefore = (bar) => bar.at + bar.hours * HOUR <= knownSince;
     const hasUnknown = all.some((bar, i) => isBefore(bar) && heights[i] === 0);
     if (hasUnknown) {
         legend.appendChild(hinted(
             node('span', 'fw-legend-item', node('span', 'fw-swatch fw-unknown'), 'not known'),
-            'Nobody was counting who came yet.'));
+            'bore was not counting yet.'));
     }
 
     const frame = node('figure', 'card fw-chart',
@@ -130,10 +140,15 @@ export function chart({ title, hint, hours, since, series, unit, knownSince = 0,
     const rest = open ? 'Point at a bar to read it, click it to see its events.' : 'Point at a bar to read it.';
     const readout = node('div', 'fw-readout', rest);
     const labels = ticks(all);
+    // A label near the right edge is written towards the left, where the one before
+    // it may be.
+    const edge = all.length > 20 ? Math.floor(all.length * 0.92) : all.length;
+    const last = labels.findLastIndex(Boolean);
+    if (last >= edge) labels.fill('', Math.floor(last - all.length * 0.16), last);
     const columns = all.map((bar, i) => {
         const isUnknown = isBefore(bar) && heights[i] === 0;
         const said = series.filter(({ key }) => bar.parts[key])
-            .map(({ key, label }) => `${number(bar.parts[key])} ${label}`);
+            .map(({ key, label }) => `${write(bar.parts[key])} ${label}`);
         const what = isUnknown ? 'not known' : (said.join(', ') || `no ${unit[1]}`);
         const words = `${name(bar.at, bar.hours, now)}: ${what}`;
         const pile = node('div', 'fw-pile', ...series.filter(({ key }) => bar.parts[key]).map(({ key, className }) => {
@@ -142,7 +157,7 @@ export function chart({ title, hint, hours, since, series, unit, knownSince = 0,
             return part;
         }));
         const column = node('div', `fw-column${isUnknown ? ' fw-unknown' : ''}`, pile,
-            labels[i] ? node('span', 'fw-tick', labels[i]) : null);
+            labels[i] ? node('span', i >= edge ? 'fw-tick fw-tick-end' : 'fw-tick', labels[i]) : null);
         hinted(column, words);
         column.setAttribute('aria-label', words);
         column.addEventListener('mouseenter', () => replace(readout, node('strong', '', words)));
@@ -153,11 +168,11 @@ export function chart({ title, hint, hours, since, series, unit, knownSince = 0,
         }
         return column;
     });
-    const axis = node('div', 'fw-axis', ...[top, top / 2, 0].map((n) => node('span', '', number(n))));
+    const axis = node('div', 'fw-axis', ...[top, top / 2, 0].map((n) => node('span', '', write(n))));
     frame.appendChild(node('div', 'fw-axis-name', unit[1]));
     frame.appendChild(node('div', 'fw-plot', axis, node('div', 'fw-columns', ...columns)));
     frame.appendChild(readout);
-    frame.setAttribute('aria-label', `${title}: ${many(sum, ...unit)}`);
+    frame.setAttribute('aria-label', measure ? title : `${title}: ${many(sum, ...unit)}`);
     return frame;
 }
 

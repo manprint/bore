@@ -4,18 +4,39 @@
 
 Public, Secret and Vhost share a unified column layout and logic. The "Tunnels" section has been renamed "Public" for clarity (route slug `#/tunnels` unchanged for back-compat). Vhost is structurally identical to Public, with Subdomain replacing Port and vhost-only fields isolated in dedicated columns. These three sections display SSH transport visibility (`transport` badge and `identity` field). SSH Jump is intentionally separate: one logical alias row, sanitized ownership, path and carrier state.
 
+What each number means, for who uses the page: [`CONSOLE.md`](CONSOLE.md) (Italian).
+
 ## Column Layout
 
 | Section  | Columns |
 |----------|---------|
-| **Tunnels** | Port \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes (modal also: Local target, Max-conns) |
-| **Secret** | **Grouped by `secret_id` into cards** (mirrors VPN). Each card has a Provider block and a Consumer block; rows: Peer \| Client Version \| Local \| Flags \| Connections \| Uptime \| TX \| RX \| Notes |
-| **SSH Jump** | Hostname \| Port \| Provider \| Peer \| Client Version \| Path \| Connections \| Carriers \| Uptime \| Relay TX \| Relay RX \| Notes (modal: local target, limits, direct counters) |
-| **Vhost** | Subdomain \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Path \| Headers (modal also: Local target, Total Connections Over UDP) |
+| **Public** | Port \| Peer \| Client Version \| Flags \| Path \| Connections \| Uptime \| TX \| RX \| Notes — in order of port |
+| **Secret** | **Grouped by `secret_id` into cards**, in order of id. Each card has a Provider and a Consumers table with the same columns, whose widths are shared (CSS subgrid): Peer \| Client Version \| Leads To / Listens On \| Flags \| Connections \| Uptime \| TX \| RX \| Path \| Notes |
+| **Jump Hosts** | Hostname \| Port \| Provider \| Peer \| Client Version \| Path \| Carriers \| Connections \| Uptime \| TX \| RX \| Notes |
+| **Vhost** | Subdomain \| Peer \| Client Version \| Flags \| Connections \| Uptime \| TX \| RX \| Notes \| Path \| Headers |
+| **VPN** | One card for each link id. 1:1: the two sides, one beside the other. Hub: the hub's side, then a table of its clients (# \| Address \| Peer \| Client Version \| Path \| Takes \| Flags \| Uptime \| To It \| From It \| Notes) |
 
-Every row is clickable and opens a detail modal listing all fields—a catch-all for vhost-only data (direct_pool, request/response header pairs) and any field without a dedicated column.
+**TX/RX** of Public, Vhost and Jump Hosts are the bytes on either path, although the API fields are
+named `relay_tx_bytes`/`relay_rx_bytes` (Jump Hosts have the direct ones apart; the page adds them
+up). Those of Secret and VPN are only what crossed the server: the direct path does not.
 
-`direct_stream_opens` appears only in the modal, as **Total Connections Over UDP**. It is a running total since the client registered and never goes down, so as a Vhost table column ("Direct Opens") it read as a connection leak on idle tunnels. **Connections** is the live figure and **Path** says which transport is in use.
+**Path** has one rule and one renderer for every section, `pathBadge(entry)` in `ui.js`: green
+`direct`; orange `relay (N fallbacks)` when UDP was asked for and is not in use; grey `relay` when
+it was not. A provider row shows `—`: the path is of each consumer.
+
+### The detail
+
+Every row, and every side of a VPN, opens a modal with everything the API says, by topic and in
+words. `src/admin_ui/detail.js` has a table of fields (`ROWS`: label, fields it tells about, how it
+is shown) and one plan for each kind of tunnel (`PLANS`); `vpn.js` has its own. Rules:
+
+- What does not concern that tunnel is not shown: absent is not `0` nor `No`.
+- A field nobody gave words to ends up under **Other**, never lost. `T-TUNDETAIL` reads the structs
+  of `src/admin_views.rs` and fails when one does.
+- Headers are a table of name, value and *when* (`headers.js`): a leading `?` in the configuration
+  is a rule, not a part of the name, and is told as `if the site sends none`.
+- `direct_stream_opens` is there only, as **Total Connections Over UDP**: a running total since the
+  client registered. As a column ("Direct Opens") it read as a connection leak on idle tunnels.
 
 ### Client Version column
 
@@ -51,22 +72,19 @@ exceptions carry colour. The muted line is capped at `10rem` with an ellipsis in
 (a branch name or an SSH comment can be long); the tooltip and the modal show the full
 string. All text goes through `textContent` — the value is client-declared.
 
-**Layout budget.** The table gutter went from `1rem` to `0.625rem` when the column was
-added, so that Vhost (12 columns) still fits a 1440px window and Public a 1280px one with
-no horizontal scrollbar, as they did before. Adding another column means re-measuring that.
+**Layout budget.** Vhost (11 columns) fits a 1440px window and Public a 1280px one with no
+horizontal scrollbar. Adding a column means measuring that again. Below, the table scrolls inside
+the page (`.page-body`), never the page itself.
 
 Tests: `test/admin_ui/client-version.test.js` (rule, renderer, every surface),
 `admin::tests::client_version_*`, `shared::client_version_is_additive_on_every_registering_message`,
 `tests/admin_test.rs::t_client_version_reported_end_to_end`.
 
-### Secret grouping (flag-parity)
+### Secret grouping
 
-The Secret section groups entries by `--tcp-secret-id` into one card each
-(`src/admin_ui/panels/secret.js`, mirroring `panels/vpn.js`). Provider rows show
-the local target `local_host:local_port`; consumer rows show `--local-proxy-port`.
-Both roles now surface every applicable flag because the consumer wire message
-(`ConnectSecret`) and provider message (`HelloSecret`) carry them — see the
-flag table below and `docs/frontend/ADMIN_FLAG_PARITY_PLAN.md`.
+Provider rows show the local target `local_host:local_port`; consumer rows show
+`--local-proxy-port`. The provider's counters add up what all its consumers used, on every carrier
+(`CarrierPool::served`): see A-2 in `docs/INVARIANTS.md`.
 
 ## Flags
 
@@ -82,13 +100,16 @@ All three sections use a single shared helper `flagBadges(entry)` in `src/admin_
 | basic_auth | ✓ | ✓ | ✓ | Basic Auth |
 | udp | ✓ | ✓ | ✓ | UDP |
 | carriers > 1 | ✓ | ✓ | ✓ | x{N} carriers |
-| max_conns | ✓ | ✓ | — | max:{N} |
+| max_conns, when not the default 1024 | ✓ | ✓ | — | max-conns:{N} |
 | auto_reconnect | ✓ | ✓ | ✓ | Auto-reconnect |
 | webserver_log | ✓ | ✓ (provider) | ✓ | Weblog |
 | upnp | — | ✓ | — | UPnP |
 | try_port_prediction | — | ✓ | — | Port-Pred |
 | stun_server | — | ✓ | — | stun:{host} |
 | nat_udp_preferred_port > 0 | — | ✓ | — | NAT:{port} |
+| firewall | ✓ | ✓ | ✓ | 🛡 Firewall, 🛡 monitor, ... (`shieldBadges`) |
+
+Each badge explains itself in its tooltip (`BADGE_HINTS`).
 
 Non-badge display fields surfaced in the modal: `local_host`/`local_port`
 (provider local target), `local_proxy_port` (consumer), `max_conns`,
@@ -112,6 +133,12 @@ Phase 5 production acceptance uses these counters as proof: UDP-blocked sessions
 fallbacks, restored reachability replenishes direct carriers, and the next ProxyJump
 increments direct opens without creating another logical row.
 
-## Known Gap
+## Configuration and Metrics
 
-SSH Jump, VPN and Config have separate panels (`ssh-jump.js`, `vpn.js`, `config.js`) and are **not** part of the Public/Secret/Vhost parity refactor.
+`config.js` and `metrics.js` are tables: `SECTIONS`, one entry for each field with its label, the
+option that sets it (or whether the number is of *now* or *since start*), one line of explanation
+and how it is written. Nothing is lost here either: a setting without words goes under **Other**.
+`T-CFG-WORDS` and `T-MET-WORDS` compare both tables with `ConfigView` and `MetricsView`.
+
+The charts of the last 24 hours are `firewall/chart.js`, the same as in the Firewall section, over
+`last_day` of `/admin/api/v1/metrics`.

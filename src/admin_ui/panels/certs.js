@@ -2,11 +2,33 @@
  * Certs panel: TLS certificate expiry tracking.
  */
 
-import { badge, fmtDate, escapeHtml } from '../ui.js';
+import { badge, fmtDate } from '../ui.js';
+import { many, node } from '../firewall/pieces.js';
+
+/** What each certificate is for: the labels of the server. */
+const USES = {
+    control: 'clients, this dashboard and jump hosts',
+    vhost: 'the sites of the vhosts',
+};
+
+/** `control+vhost`: one file for both. */
+function usesOf(label) {
+    return String(label ?? '').split('+').map((use) => USES[use] ?? use).join('; ');
+}
+
+function field(label, value) {
+    return [node('dt', '', label), node('dd', '', value)];
+}
+
+function left(days) {
+    if (days === undefined) return 'N/A';
+    return days < 0 ? `${many(-days, 'day')} ago` : `in ${many(days, 'day')}`;
+}
 
 export default {
     id: 'certs',
     title: 'Certificates',
+    about: 'The TLS certificates that visitors and clients see. bore reads a renewed file by itself: nothing to restart.',
     route: 'certs',
     endpoint: '/admin/api/v1/certs',
     refreshMs: 60000,
@@ -44,35 +66,15 @@ export default {
 
             const statusBadge = badge(statusText, statusKind);
 
-            const header = document.createElement('div');
-            header.className = 'cert-header';
-            header.innerHTML = `
-                <strong>${escapeHtml(cert.label)}</strong>
-                — ${statusBadge.outerHTML}
-            `;
-
-            const details = document.createElement('div');
-            details.className = 'cert-details';
-
-            if (cert.error) {
-                details.innerHTML = `<div class="error-message">${escapeHtml(cert.error)}</div>`;
-            } else {
-                const subject = cert.subject ? escapeHtml(cert.subject) : 'N/A';
-                const sans = cert.sans && cert.sans.length > 0
-                    ? escapeHtml(cert.sans.join(', '))
-                    : 'None';
-                const notAfter = cert.not_after ? escapeHtml(fmtDate(cert.not_after)) : 'N/A';
-                const daysRemaining = cert.days_remaining !== undefined
-                    ? escapeHtml(String(cert.days_remaining))
-                    : 'N/A';
-
-                details.innerHTML = `
-                    <div><strong>Subject:</strong> ${subject}</div>
-                    <div><strong>SANs:</strong> ${sans}</div>
-                    <div><strong>Expires:</strong> ${notAfter}</div>
-                    <div><strong>Days Remaining:</strong> ${daysRemaining}</div>
-                `;
-            }
+            const header = node('div', 'cert-header', node('strong', '', cert.subject ?? cert.label), statusBadge);
+            const details = cert.error
+                ? node('div', 'error-message', cert.error)
+                : node('dl', 'fields',
+                    ...field('Used For', usesOf(cert.label)),
+                    ...field('Names It Covers', (cert.sans ?? []).join(', ') || 'none'),
+                    ...field('Valid From', fmtDate(cert.not_before)),
+                    ...field('Expires', `${fmtDate(cert.not_after)}, ${left(cert.days_remaining)}`),
+                    ...field('File', cert.path ?? 'N/A'));
 
             card.appendChild(header);
             card.appendChild(details);

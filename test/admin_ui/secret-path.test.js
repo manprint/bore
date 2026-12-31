@@ -119,7 +119,7 @@ test('T-SECPATH: an old server without the field renders unknown, never crashes'
     assert.equal(deepText(pathCell(el)).trim(), 'unknown');
 });
 
-test('T-SECPATH: a --udp provider row is unknown — it is not the side that reports', async () => {
+test('T-SECPATH: a --udp provider row has no path — it is not the side that reports', async () => {
     const el = document.createElement('div');
     await secretPanel.render(el, [{
         ...BASE,
@@ -131,5 +131,6 @@ test('T-SECPATH: a --udp provider row is unknown — it is not the side that rep
         udp: true,
         current_path: 'unknown',
     }]);
-    assert.equal(deepText(pathCell(el)).trim(), 'unknown');
+    assert.equal(deepText(pathCell(el)).trim(), '\u2014');
+    assert.match(pathCell(el).title, /consumer/, 'and says where to look');
 });

@@ -61,6 +61,9 @@ pub(crate) struct CountingStream<S> {
     /// schedule (currently the vhost relay); `None` everywhere else, so those
     /// splices are byte-for-byte unchanged.
     pub(crate) bulk: Option<std::sync::Arc<crate::pool::BulkTicket>>,
+    /// A second place where the same bytes are counted: the provider of a secret
+    /// tunnel, beside its consumer.
+    pub(crate) served: Option<crate::pool::Served>,
 }
 
 impl<S> CountingStream<S> {
@@ -79,7 +82,14 @@ impl<S> CountingStream<S> {
             grx,
             gtx,
             bulk: None,
+            served: None,
         }
+    }
+
+    /// Also count every byte in `served`.
+    pub(crate) fn served_by(mut self, served: &crate::pool::Served) -> Self {
+        self.served = Some(served.clone());
+        self
     }
 
     /// Also feed every byte moved to `bulk`, so this connection classifies
@@ -106,6 +116,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
             if let Some(bulk) = &self.bulk {
                 bulk.record(n);
             }
+            if let Some(served) = &self.served {
+                served
+                    .rx_bytes
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         res
     }
@@ -126,6 +141,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
             if let Some(bulk) = &self.bulk {
                 bulk.record(*n as u64);
             }
+            if let Some(served) = &self.served {
+                served
+                    .tx_bytes
+                    .fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         res
     }
@@ -142,6 +162,43 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// What a VPN client was started with, beside what the link itself needs to know.
+/// The server only shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnOptions {
+    /// `--auto-reconnect`.
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    /// `--tun-queues`.
+    #[serde(default)]
+    pub tun_queues: u16,
+    /// `--no-route-manage`: routes and NAT are left to who runs it.
+    #[serde(default)]
+    pub no_route_manage: bool,
+    /// `--stun-server`.
+    #[serde(default)]
+    pub stun_server: Option<String>,
+    /// `--upnp`.
+    #[serde(default)]
+    pub upnp: bool,
+    /// `--try-port-prediction`.
+    #[serde(default)]
+    pub try_port_prediction: bool,
+    /// `--nat-udp-release-timeout`, in seconds.
+    #[serde(default)]
+    pub nat_udp_release_timeout: u64,
+}
+
+impl VpnOptions {
+    /// As it is kept: the text is of whoever wrote the client.
+    #[cfg(feature = "vpn")]
+    pub(crate) fn bounded(mut self) -> Self {
+        let kept = |text: String| text.chars().filter(|c| !c.is_control()).take(100).collect();
+        self.stun_server = self.stun_server.map(kept);
+        self
     }
 }
 
@@ -1727,6 +1784,10 @@ pub enum ClientMessage {
     HelloVpn {
         /// VPN link identifier to register under.
         id: String,
+        /// What else this side was started with. Display-only. `None` from a client
+        /// older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<VpnOptions>,
         /// CIDRs this side exposes (empty = host-only).
         advertised: Vec<Ipv4Net>,
         /// How this side wants its overlay address assigned.
@@ -1786,6 +1847,10 @@ pub enum ClientMessage {
     ConnectVpn {
         /// VPN link identifier to connect to.
         id: String,
+        /// What else this side was started with. Display-only. `None` from a client
+        /// older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<VpnOptions>,
         /// CIDRs this side exposes (empty = host-only).
         advertised: Vec<Ipv4Net>,
         /// How this side wants its overlay address assigned.
@@ -4070,6 +4135,7 @@ fn vhost_ready_round_trips() {
 #[test]
 fn serde_roundtrip_vpn_messages() {
     let msg = ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         id: "test".into(),
         advertised: vec![Ipv4Net {
@@ -4157,6 +4223,7 @@ fn t_vpnwire_old_hello_deserializes_with_defaults() {
 fn t_vpnwire_hello_roundtrip_with_flags() {
     // New client sends HelloVpn with all display flags set; roundtrip preserves them.
     let msg = ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         id: "test".to_string(),
         advertised: vec![],
@@ -4339,6 +4406,7 @@ fn vpn_liveness_fields_default_and_roundtrip() {
         other => panic!("unexpected {other:?}"),
     }
     let hello = ClientMessage::ConnectVpn {
+        options: None,
         id: "l".into(),
         advertised: vec![],
         addr: VpnAddrRequest::Pool,
@@ -4378,6 +4446,7 @@ fn hello_vpn_serde_roundtrip_with_and_without_max_clients() {
 
     // Test roundtrip with max_clients set
     let msg = ClientMessage::HelloVpn {
+        options: None,
         quic_cert: None,
         id: "hub1".to_string(),
         advertised: vec!["192.168.0.0/24".parse().unwrap()],

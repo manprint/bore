@@ -46,6 +46,8 @@ const OP_LATENCY: u8 = 1;
 const OP_BANDWIDTH: u8 = 2;
 const OP_METRICS: u8 = 3;
 const METRICS_MAX_JSON: usize = 16 * 1024;
+/// How long to wait for the peer to have read the metrics sent to it.
+const METRICS_READ_WITHIN: Duration = Duration::from_secs(5);
 const DEFAULT_CHUNK: usize = 64 * 1024;
 
 /// Pending `test-udp` sessions, keyed by `tcp-secret-id`.
@@ -1390,6 +1392,9 @@ async fn send_metrics(path: &mut TestPath, local: &PeerMetrics) -> Result<()> {
     stream.write_all(&json).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
+    // The peer closes its half once it has read them. Without waiting for that,
+    // the one that speaks last ends its program with them still on their way.
+    let _ = timeout(METRICS_READ_WITHIN, read_u8(&mut stream)).await;
     Ok(())
 }
 
@@ -3528,5 +3533,64 @@ mod tests {
         let encoded = serde_json::to_string(&peer).expect("serialize telemetry");
         let decoded: PeerMetrics = serde_json::from_str(&encoded).expect("deserialize telemetry");
         assert_eq!(decoded, peer);
+    }
+
+    /// The listener speaks last, and then its program ends: what it had just
+    /// written stayed behind, and the other side waited 30 s for nothing ("Peer
+    /// metrics: unavailable (timed out)").
+    #[test]
+    fn metrics_arrive_although_who_sent_them_ends_right_after() {
+        fn metrics(rss: u64) -> PeerMetrics {
+            let mut metrics = PeerMetrics::default();
+            metrics.host.process_rss_bytes = Some(rss);
+            metrics
+        }
+        /// `task` in a runtime that ends with it, as in `main`.
+        fn program<T: Send + 'static>(
+            task: impl std::future::Future<Output = T> + Send + 'static,
+        ) -> std::thread::JoinHandle<T> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            std::thread::spawn(move || runtime.block_on(task))
+        }
+        /// What the server does with the streams of one side.
+        async fn relay(mut from: mux::Acceptor, to: mux::Opener) {
+            while let Some(mut stream) = from.accept().await {
+                let mut other = to.open().await.unwrap();
+                other.write_all(&[mux::STREAM_READY]).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut other).await;
+                });
+            }
+        }
+
+        for _ in 0..50 {
+            let (dialer, listener) = (tokio::io::duplex(65536), tokio::io::duplex(65536));
+            let peer = |socket, role, rss| {
+                program(async move {
+                    let (opener, acceptor) = mux::client(socket);
+                    let mut path = TestPath::Tcp { opener, acceptor };
+                    exchange_metrics(&mut path, role, &metrics(rss)).await
+                })
+            };
+            let _server = program(async move {
+                let (to_dialer, from_dialer) = mux::server(dialer.1);
+                let (to_listener, from_listener) = mux::server(listener.1);
+                let limit = Duration::from_secs(10);
+                let relays = async {
+                    tokio::join!(
+                        relay(from_dialer, to_listener),
+                        relay(from_listener, to_dialer)
+                    )
+                };
+                let _ = timeout(limit, relays).await;
+            });
+            let listener = peer(listener.0, UdpTestRole::Listener, 2);
+            let dialer = peer(dialer.0, UdpTestRole::Dialer, 1);
+            assert_eq!(listener.join().unwrap().unwrap(), metrics(1));
+            assert_eq!(dialer.join().unwrap().unwrap(), metrics(2));
+        }
     }
 }

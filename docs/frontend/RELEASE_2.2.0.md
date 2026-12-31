@@ -40,6 +40,8 @@ in words what it is.
   is optional, and it is not what protects from a DDoS.
 - With `--udp`, a request in flight when the UDP path goes dark gets `502` in place of a closed
   connection. Those that follow go over TCP, as before.
+- `bore test-udp --tcp-secret-id`: one of the two sides could wait 30 s and end with *Peer metrics:
+  unavailable (timed out)*, because the other had already gone. This one is in the client.
 
 ## Cost
 

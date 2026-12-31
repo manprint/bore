@@ -1205,7 +1205,7 @@ reputation/scanners.txt: 24107 networks from Maltrail
 # docker-compose.yml
 services:
   bore-firewall-update:
-    image: ghcr.io/manprint/bore:v2.1.0
+    image: ghcr.io/manprint/bore:v2.2.0
     command: ["firewall", "update", "/firewall", "--every", "1d"]
     volumes:
       - ./firewall:/firewall

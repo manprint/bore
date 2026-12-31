@@ -10,6 +10,7 @@ import registry from '../../src/admin_ui/registry.js';
 import panel, {
     bars, country, createFirewallView, gist, target, verdictText,
 } from '../../src/admin_ui/panels/firewall.js';
+import { countryRow } from '../../src/admin_ui/firewall/pieces.js';
 import { flagBadges } from '../../src/admin_ui/ui.js';
 import jumpPanel from '../../src/admin_ui/panels/ssh-jump.js';
 import vpnPanel from '../../src/admin_ui/panels/vpn.js';
@@ -333,6 +334,9 @@ test('verdicts, targets and rules read like sentences', () => {
     assert.equal(gist({ rate_limit: '10 per 1m', ban: 'for 1h' }), 'everyone · rate limit · ban');
     assert.equal(country(null), '—');
     assert.match(country('IT'), /^IT/);
+    // In a list of countries a dash would read as a fault.
+    assert.equal(countryRow({ what: null }), 'local or unknown');
+    assert.equal(countryRow({ what: 'IT' }), country('IT'));
 });
 
 test('bars cover the whole period and lose nothing', () => {

@@ -295,8 +295,8 @@ export function badgeCell(specs) {
     return cell;
 }
 
-/** Columns of a quantity with its unit: `2.86 MB` stays on one line. */
-const ONE_LINE = new Set(['TX', 'RX', 'To It', 'From It', 'Uptime', 'Peer', 'Hostname']);
+/** Columns of a quantity with its unit, or of a name: `2.86 MB` stays on one line. */
+const ONE_LINE = new Set(['TX', 'RX', 'To It', 'From It', 'Uptime', 'Peer', 'Hostname', 'Last', 'Refused']);
 
 /**
  * Render a table from headers and rows.

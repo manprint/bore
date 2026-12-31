@@ -15,7 +15,7 @@ const count = (value) => number(value);
 const limit = (value) => (value === 0 ? 'no limit' : number(value));
 const bytes = (value) => fmtBytes(value).replace('.00', '');
 const seconds = (value) => fmtDuration(value);
-const millis = (value) => `${number(value / 1000)} s`;
+const millis = (value) => `${number(value / 1000)}s`;
 /** `8MiB`, as the server writes it. */
 const size = (value) => String(value).replace(/(\d)([KMGT]iB)$/, '$1 $2');
 const socket = (value) => (value === null ? 'auto (OS default)' : fmtMiB(value));

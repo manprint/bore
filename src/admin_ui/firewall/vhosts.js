@@ -6,7 +6,7 @@
 import { detailRows } from '../modal.js';
 import { fmtDuration } from '../ui.js';
 import {
-    API, PERIODS, badge, button, cards, clickable, country, countsText, hinted, many,
+    API, PERIODS, badge, button, cards, clickable, country, countryRow, countsText, hinted, many,
     node, number, pager, percent, replace, select, stateBadge, STATES, table, text, topList, when,
     ago, wide,
 } from './pieces.js';
@@ -178,7 +178,7 @@ function overview(view, { openHours, search }) {
             (entry) => `${entry.what ?? 'many'}${entry.country ? ` · ${country(entry.country)}` : ''}`,
             { open: (entry) => entry.what && search(entry.what) }),
         topList('Where they came from', view.countries.slice(0, 10).map(({ country: code, came }) => ({ what: code, count: came })),
-            (entry) => country(entry.what), { hint: 'Every request, refused or not.' })));
+            countryRow, { hint: 'Every request, refused or not.' })));
     return parts;
 }
 

@@ -7,7 +7,7 @@
 import { closeModal, openModal } from '../modal.js';
 import { apiGet } from '../api.js';
 import {
-    API, PERIODS, STATES, ago, badge, button, cards, clickable, country, countsText, hinted, lines,
+    API, PERIODS, STATES, ago, badge, button, cards, clickable, country, countryRow, countsText, hinted, lines,
     many, node, number, replace, select, stateBadge, table, target, text, topList, when, wide,
 } from '../firewall/pieces.js';
 import { createEvents } from '../firewall/events.js';
@@ -195,7 +195,7 @@ function summaryTab(view, { openHours, search }) {
         ...bansTable(view.bans),
         node('div', 'fw-tops',
             topList('Addresses', view.ips, address, { open: (entry) => entry.what && search(entry.what) }),
-            topList('Countries', view.countries, (entry) => country(entry.what)),
+            topList('Countries', view.countries, countryRow),
             topList('Targets', view.targets, (entry) => target(entry.what.kind, entry.what.name)),
             purposes(view.requests),
             topList('Rules', view.rules, (entry) => entry.what, { open: (entry) => search(entry.what) })),

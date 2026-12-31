@@ -4,7 +4,7 @@
  */
 
 import {
-    API, KINDS, cards, country, hinted, input, many, node, number, percent, replace, select, table,
+    API, KINDS, cards, countryRow, hinted, input, many, node, number, percent, replace, select, table,
     target, text, topList, when, wide, LOCALE,
 } from './pieces.js';
 import { cameChart, metChart } from './chart.js';
@@ -59,11 +59,11 @@ function shown(view, days, isAboutOne) {
         monthsTable(view.days),
         node('div', 'fw-tops',
             topList('Countries', view.countries.slice(0, 15).map(({ country: code, came }) => ({ what: code, count: came })),
-                (entry) => country(entry.what), { hint: 'Everything that arrived.' }),
+                countryRow, { hint: 'Everything that arrived.' }),
             topList('Countries of who was refused, or would be', view.countries.filter(({ refused }) => refused > 0)
                 .map(({ country: code, refused }) => ({ what: code, count: refused }))
                 .sort((a, b) => b.count - a.count).slice(0, 15),
-            (entry) => country(entry.what)),
+            countryRow),
             topList('Rules met', view.rules, (entry) => entry.what),
             isAboutOne ? null : topList('Where they went', view.targets.slice(0, 15).map(({ what, came }) => ({ what, count: came }))
                 .sort((a, b) => b.count - a.count),

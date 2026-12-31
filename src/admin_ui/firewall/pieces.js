@@ -176,6 +176,11 @@ export function country(code) {
     }
 }
 
+/** A row of a list of countries. A private address has none, and neither has one the database does not know. */
+export function countryRow({ what }) {
+    return what ? country(what) : 'local or unknown';
+}
+
 /** What a file, or an event, is about. `name` is null for a `_default.yml`. */
 export function target(kind, name) {
     const known = KINDS[kind];

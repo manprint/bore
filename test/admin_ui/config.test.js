@@ -146,7 +146,7 @@ test('T-CFG-UNITS: zero is no limit, and sizes and times have their unit', async
     assert.equal(said['Connections Per Address'], '60');
     assert.equal(said['Places In The Memory Budget'], 'no budget set');
     assert.equal(said['Window Of A Transfer'], '16 MiB');
-    assert.equal(said['Sign Of Life Every'], '3 s');
+    assert.equal(said['Sign Of Life Every'], '3s');
     assert.equal(said['Direct Path Within'], '10s');
     assert.equal(said['Size Of A Hub'], '/24');
     assert.equal(said['Speed Of Those'], 'no limit');

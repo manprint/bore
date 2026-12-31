@@ -162,6 +162,19 @@ ricavano dalle ore già ricordate, quindi non costano nulla per richiesta.
 soltanto. `scripts/firewall/monitor.py` conserva 60 giorni di dati per decidere quali regole mettere in
 `block` (manuale, §10.4). La produzione intera è descritta in `docs/deploy/deploy-prod-bore.md`.
 
+**2.2.0, pubblicata e in produzione il 2026-12-31** (tag su `68fc0bb`): la console rifatta. Non è del
+firewall; le note sono in `docs/frontend/RELEASE_2.2.0.md`, la guida in `docs/frontend/CONSOLE.md`.
+Provata in produzione con tunnel di ogni tipo, poi tolti. Che cosa ha insegnato:
+
+- I posti UDP della produzione sono 8 (`--udp-memory-budget 512MiB`): con le prove erano finiti, e la
+  console diceva solo `relay`. Ora dice perché.
+- I file `jump/` e `vpn/` risultavano senza niente da proteggere: si cercava la porta SSH, e il nome
+  con `vpn:` davanti.
+- La prima esecuzione del rilascio è fallita su `outage_netns_test`: `transfer listener` non ha mai
+  risposto, 60 prove da 19,4 s l'una anche se ognuna ha un limite di 6. In locale 25 esecuzioni su 25
+  e 720 trasferimenti senza un errore; rilanciata, è passata. L'ipotesi è un disco fermo su quella
+  macchina (ogni trasferimento fa `fsync`), **non dimostrata**: ora lo script stampa i log.
+
 ## Per il futuro
 
 - Una richiesta rifiutata per il suo **contenuto** ha già aperto una connessione verso

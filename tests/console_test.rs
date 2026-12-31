@@ -433,7 +433,13 @@ async fn a_vpn_hub_shows_its_clients_and_the_options_of_each_side() -> Result<()
         clients.push((client, opener, acceptor));
     }
 
-    let view = api(control, "vpn").await;
+    // The server answers a client first, and writes its row right after.
+    let view = until(control, "vpn", |view| {
+        let links = view["links"].as_array().unwrap();
+        let mut spokes = links.iter().filter(|link| link["role"] == "vpnconnector");
+        links.len() == 3 && spokes.all(|spoke| spoke["overlay"].is_string())
+    })
+    .await;
     let links = view["links"].as_array().unwrap();
     let hub = links
         .iter()

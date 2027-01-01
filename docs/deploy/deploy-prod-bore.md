@@ -483,7 +483,7 @@ visitatori non sono creduti.
 |---|---|---|
 | Console e API | Italia | `admin.yml` |
 | Aprire e usare tunnel (bore e SSH) | Italia, le tre VM, i container di questa macchina | `control.yml` |
-| Siti, anche quelli nuovi | Italia; il WAF conta soltanto | `vhosts/*.yml` |
+| Siti, anche quelli nuovi | Italia; il WAF blocca sui cinque siti, conta su quelli nuovi | `vhosts/*.yml` |
 | Porte pubbliche, link veloci, web transfer | Italia | `ports/`, `fastlink.yml`, `webtransfer.yml` |
 | Tunnel segreti, VPN, jump host | in `monitor`: chi li usa passa già da `control.yml` | `secret/`, `vpn/`, `jump/` |
 
@@ -555,8 +555,13 @@ allow: [country:IT, country:ES, private, list:server]
 ```
 
 **I siti.** Un file **sostituisce** `_default.yml`, non lo completa: chi aggiunge un file deve
-ripetere `allow`. Il WAF è in `count` finché i dati del §12 non dicono quali regole si possono
-mettere in `block`; le eccezioni sono già quelle giuste per ogni applicazione.
+ripetere `allow`. Dal 2027-01-01 il WAF **blocca** sui cinque siti: provato su 896.737 richieste vere di
+tre mesi, non ne avrebbe fermata una onesta. Restano in `count`, finché i dati del §12 non bastano:
+
+- le regole sul contenuto inviato (`…_BODY`), tranne che su `<SITO_RUSTDESK>`: nei giorni osservati quasi nessuno
+  ha caricato file. `SizeRestrictions_BODY` ci resta sempre: fermerebbe ogni caricamento sopra 8 KB;
+- `ip-reputation`: un indirizzo mobile italiano condiviso può finire in una lista;
+- i nomi di file (`RestrictedExtensions_…`, `ExploitablePaths_URIPATH`) dove si tengono file qualsiasi.
 
 ```yaml
 # app/firewall/vhosts/_default.yml
@@ -568,64 +573,93 @@ waf: count
 ```yaml
 # app/firewall/vhosts/<SITO_VIDEO>.yml
 # <SITO_VIDEO> (av1webconverter)
-# Solo dall'Italia, dal 2026-12-30. Il WAF per ora conta soltanto: per farlo bloccare, `block` al
-# posto di `count` in ip-reputation, known-bad-inputs e `action` di core.
+# Solo dall'Italia, dal 2026-12-30. Il WAF blocca dal 2027-01-01, ma sul contenuto inviato (_BODY)
+# e sulla reputazione conta soltanto: mancano ancora i dati
 allow: [country:<COUNTRY>]
 waf:
   ip-reputation: count
-  known-bad-inputs: count
-  core: { action: count, rules: { SizeRestrictions_BODY: count } }
+  known-bad-inputs:
+    action: block
+    rules:
+      JavaDeserializationRCE_BODY: count
+      Log4JRCE_BODY: count
+      ReactJSRCE_BODY: count
+  core:
+    action: block
+    rules:
+      SizeRestrictions_BODY: count
+      EC2MetaDataSSRF_BODY: count
+      GenericLFI_BODY: count
+      GenericRFI_BODY: count
+      CrossSiteScripting_BODY: count
 ```
 
 ```yaml
 # app/firewall/vhosts/<SITO_FILE>.yml
 # dufs, con WebDAV: file grandi, contenuti di ogni tipo
-# Solo dall'Italia, dal 2026-12-30. Il WAF per ora conta soltanto: per farlo bloccare, `block` al
-# posto di `count` in ip-reputation, known-bad-inputs e `action` di core.
+# Solo dall'Italia, dal 2026-12-30. Il WAF blocca dal 2027-01-01, ma sul contenuto inviato (_BODY)
+# e sulla reputazione conta soltanto: mancano ancora i dati
 allow: [country:<COUNTRY>]
 waf:
   ip-reputation: count
-  known-bad-inputs: { action: count, rules: { PROPFIND_METHOD: disabled, ExploitablePaths_URIPATH: count } }
-  core:
-    action: count
+  known-bad-inputs:
+    action: block
     rules:
-      SizeRestrictions_BODY: count
+      PROPFIND_METHOD: disabled
+      ExploitablePaths_URIPATH: count
+      JavaDeserializationRCE_BODY: count
+      Log4JRCE_BODY: count
+      ReactJSRCE_BODY: count
+  core:
+    action: block
+    rules:
       RestrictedExtensions_URIPATH: count
       RestrictedExtensions_QUERYARGUMENTS: count
+      SizeRestrictions_BODY: count
+      EC2MetaDataSSRF_BODY: count
       GenericLFI_BODY: count
+      GenericRFI_BODY: count
       CrossSiteScripting_BODY: count
 ```
 
 ```yaml
 # app/firewall/vhosts/<SITO_NOTE>.yml
 # Joplin Server: file grandi, contenuti di ogni tipo
-# Solo dall'Italia, dal 2026-12-30. Il WAF per ora conta soltanto: per farlo bloccare, `block` al
-# posto di `count` in ip-reputation, known-bad-inputs e `action` di core.
+# Solo dall'Italia, dal 2026-12-30. Il WAF blocca dal 2027-01-01, ma sul contenuto inviato (_BODY)
+# e sulla reputazione conta soltanto: mancano ancora i dati
 allow: [country:<COUNTRY>]
 waf:
   ip-reputation: count
-  known-bad-inputs: { action: count, rules: { ExploitablePaths_URIPATH: count } }
-  core:
-    action: count
+  known-bad-inputs:
+    action: block
     rules:
-      SizeRestrictions_BODY: count
+      ExploitablePaths_URIPATH: count
+      JavaDeserializationRCE_BODY: count
+      Log4JRCE_BODY: count
+      ReactJSRCE_BODY: count
+  core:
+    action: block
+    rules:
       RestrictedExtensions_URIPATH: count
       RestrictedExtensions_QUERYARGUMENTS: count
+      SizeRestrictions_BODY: count
+      EC2MetaDataSSRF_BODY: count
       GenericLFI_BODY: count
+      GenericRFI_BODY: count
       CrossSiteScripting_BODY: count
 ```
 
 ```yaml
 # app/firewall/vhosts/<SITO_RUSTDESK>.yml
 # RustDesk: i client chiamano /api/heartbeat di continuo e senza User-Agent
-# Solo dall'Italia, dal 2026-12-30. Il WAF per ora conta soltanto: per farlo bloccare, `block` al
-# posto di `count` in ip-reputation, known-bad-inputs e `action` di core.
+# Solo dall'Italia, dal 2026-12-30. Il WAF blocca dal 2027-01-01, anche sul contenuto inviato: 33.000
+# invii senza un falso allarme. Sulla reputazione conta soltanto: mancano ancora i dati
 allow: [country:<COUNTRY>]
 waf:
   ip-reputation: count
-  known-bad-inputs: count
+  known-bad-inputs: block
   core:
-    action: count
+    action: block
     rules:
       NoUserAgent_HEADER: disabled
       SizeRestrictions_BODY: count
@@ -634,19 +668,28 @@ waf:
 ```yaml
 # app/firewall/vhosts/<SITO_CLOUD>.yml
 # Seafile: file grandi, contenuti di ogni tipo
-# Solo dall'Italia, dal 2026-12-30. Il WAF per ora conta soltanto: per farlo bloccare, `block` al
-# posto di `count` in ip-reputation, known-bad-inputs e `action` di core.
+# Solo dall'Italia, dal 2026-12-30. Il WAF blocca dal 2027-01-01, ma sul contenuto inviato (_BODY)
+# e sulla reputazione conta soltanto: mancano ancora i dati
 allow: [country:<COUNTRY>]
 waf:
   ip-reputation: count
-  known-bad-inputs: { action: count, rules: { PROPFIND_METHOD: disabled, ExploitablePaths_URIPATH: count } }
-  core:
-    action: count
+  known-bad-inputs:
+    action: block
     rules:
-      SizeRestrictions_BODY: count
+      PROPFIND_METHOD: disabled
+      ExploitablePaths_URIPATH: count
+      JavaDeserializationRCE_BODY: count
+      Log4JRCE_BODY: count
+      ReactJSRCE_BODY: count
+  core:
+    action: block
+    rules:
       RestrictedExtensions_URIPATH: count
       RestrictedExtensions_QUERYARGUMENTS: count
+      SizeRestrictions_BODY: count
+      EC2MetaDataSSRF_BODY: count
       GenericLFI_BODY: count
+      GenericRFI_BODY: count
       CrossSiteScripting_BODY: count
 ```
 

@@ -157,6 +157,23 @@ net.ipv4.tcp_congestion_control=bbr
 tcp_bbr
 ```
 
+**La prima raffica.** Una connessione TCP nuova manda 10 segmenti e poi aspetta un giro di rete. Con
+30 una pagina arriva un giro prima: 100 KB a 35 ms in 122 ms invece di 184 (misura del 2027-01-01).
+Conta solo per le connessioni nuove, non per la banda. La cartella porta il nome del file di
+netplan: `networkctl status <interfaccia>` lo dice alla riga `Network File`.
+
+```ini
+# /etc/systemd/network/10-netplan-all-en.network.d/bore-initcwnd.conf
+# First burst of a new TCP connection: 30 segments instead of 10. Measured 2027-01-01 at 35 ms:
+# a new visitor gets 100 KB in 122 ms instead of 184. Runtime: ip route show default
+[DHCPv4]
+InitialCongestionWindow=30
+```
+
+Vale dal riavvio della macchina. Subito, senza toccare la rete: `ip route show default`, poi
+`sudo ip route prepend <quella riga> initcwnd 30`. Fino al riavvio le rotte possono essere due, con
+quella giusta per prima.
+
 **La 443.** In host mode Docker non pubblica porte, quindi la deviazione la fa il kernel. Vale solo
 per i pacchetti diretti alla macchina, mai per quelli dei container verso altri server.
 

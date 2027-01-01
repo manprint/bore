@@ -104,6 +104,25 @@ Authoritative detailed invariants (rationale, field measurements, gates, red-che
   acceptor's task was busy with something slow (a DNS lookup, a broker round). Past the
   backlog the substream is dropped (`debug`); an acceptor that is gone clears it. Gate:
   `a_full_accept_queue_does_not_stall_open_substreams`.
+- **A substream dropped after its FIN resets the peer (N-7, `crates/yamux`).** yamux 0.14.1
+  drops a `SendClosed` substream in silence, so a peer that is still writing waits for ever. That
+  is every aborted download on a relay: the visitor closes (FIN), the write to it fails, the relay
+  drops the substream. MEASURED 2027-01-01 on public, vhost and secret: one origin socket per
+  aborted download, stuck with 16 MiB unread until the provider exits; sixteen of them took the
+  host past `tcp_mem`, and the kernel clamped every TCP window to 6 KiB (an upload from 3000 to
+  255 Mbit/s, for good). The vendored crate sends the RST, AFTER the data and the FIN. The side that
+  drops must carry it: the server for public and vhost, also the consumer for secret. QUIC is not
+  concerned. RULES: never go back to the registry's crate without checking this upstream; never
+  replace the RST by draining the substream (an origin would be downloaded for nobody). Gates:
+  `dropping_a_half_closed_substream_releases_the_peer_writer` (times out on the registry's crate),
+  `a_reset_after_fin_loses_no_data`. Details: `crates/yamux/PATCH.md`.
+- **Window auto-tuning never reasons with less than 1 ms of round trip (N-8, `crates/yamux`).**
+  yamux doubles a window when half of it is gone in two round trips; at 0.3 ms that needs a rate the
+  initial 256 KiB window does not allow, so a fresh carrier stayed at 1.85 Gbit/s until a ping, one
+  every 10 s, measured a loaded link. `MIN_TUNING_RTT` 1 ms bounds a window to what its reader
+  consumes in 4 ms. MEASURED: one download 1853 → 2969 Mbit/s, uploads unchanged. Cutting the frames
+  to 128 KiB also lifts the download but costs the upload 19 %: rejected. Gate:
+  `the_window_grows_on_a_sub_millisecond_link`.
 - **Every rustls/QUIC config takes its provider from `transport::ring_provider()` (T-1).**
   rustls 0.23.48 deprecated `crypto::ring::default_provider` (ring has no post-quantum key
   exchange); the provider is unchanged. The single `#[allow(deprecated)]` lives in that
@@ -295,6 +314,18 @@ Authoritative detailed invariants (rationale, field measurements, gates, red-che
 - TUN MTU default 1350: clamps QUIC datagram size; gateway MSS-clamp keeps forwarded TCP healthy.
 - `--pin-mtu` (BW-F4): PMTU monitor OBSERVE-ONLY — `warn!`s when path max_datagram drops below the pinned TUN MTU (full-size packets TooLarge-dropped) + `info!`s on recovery, but NEVER calls `ip link set`. For tests/benchmarks needing a fixed MTU. Default off = dynamic auto-tune (`pmtu_monitor` resize path). `pmtu_monitor(.., pin)` carries the flag.
 - VPN direct path: a `TooLarge` datagram send is a per-packet DROP, never link death. TUN MTU runs ahead of the QUIC path MTU right after every direct switch → full-size packets exceed `max_datagram_size()` until the PMTU monitor narrows the TUN. `DirectConn::send_datagram` returns typed `DatagramSend::{Sent,TooLarge}` (NOT a stringly error — quinn's `Display` for `SendDatagramError::TooLarge` is `"datagram too large"`, so substring-matching `"TooLarge"` silently never fired + killed the link). `send_batch` returns the drop count; only genuine link death returns `Err`. PMTU monitor shrinks immediately on one below-current sample (`pmtu_shrink_now`, fast recovery), grows only on 3 stable samples (`pmtu_decision`, anti-flap). Black-hole hysteresis (Fix #2): a grow then shrink back within 30s marks the grown size as a ceiling (`pmtu_decision`'s `ceiling` arg blocks GROWING into it again — shrinks never blocked) → TUN stops chasing quinn's doomed re-probe of an MTU the WAN path can't carry (the ~70s 1162↔1414 oscillation + periodic `TooLarge` drop bursts). Ceiling clears after 5 min of a stable MTU → a genuinely improved path is rediscovered.
+- **The TUN fits the smallest direct connection, at once (F-MTU1, 2027-01-01).** quinn's black-hole
+  detector takes a burst of congestion losses for an MTU black hole (its own documentation says so)
+  and falls back to 1200 bytes. Each carrier does it alone. The monitor looked at carrier 0 only and
+  every 5 s, so all the full-size packets of the flows pinned to the others were dropped. MEASURED
+  from a home line, 35 ms, 2–4 % losses at the start of four downloads: 3–5 s at zero, in about one
+  run out of four, on direct only; the log showed `quic_mtu=1452` on carrier 0 and `1200`,
+  `black_holes=1` on two others. RULES: (a) the sample is the MINIMUM over the carriers
+  (`min_datagram`); (b) a dropped packet wakes the monitor (`BridgeCounters::dropped`), at most ten
+  times a second, and only to shrink: growth still needs three 5 s ticks; (c) a hub runs one monitor
+  over all its spokes (`HubPathGauge::fitting_mtu`), never above the configured MTU, and shrinks
+  BEFORE the first packet of a new direct path; (d) `DIRECT_MTU_RETRY` 5 s replaces quinn's 60 s, for
+  every direct connection. Gate: `the_tun_follows_a_path_mtu_that_falls_between_two_ticks`.
 - VPN direct-path candidates must NEVER include an address routed into the TUN. A peer candidate inside a locally-tunneled subnet (`peer_routes`, e.g. connector routes `10.10.0.0/19 → bore0`, peer offers `10.10.16.138`) makes the QUIC handshake loop through the relay: it succeeds, bridge switches to direct + drops relay halves, then the looped path dies at the QUIC idle timeout (`read_datagram: timed out` ~10s; provider sees peer as *overlay* IP `10.99.x.x`). `filter_tunneled_candidates` drops these before punching → fall back to relay, never a fake-direct path that silently dies. Conservative by design (drops even if a more-specific connected route would reach it off-tunnel). The overlay addresses count as tunneled as well (`tunneled_with_overlay` on 1:1, the spoke's `/32` in the hub): a candidate inside the overlay is by definition reached through the TUN.
 - VPN direct upgrade is NOT one-shot: `direct_upgrade_task` retries on a fixed 30s grid (`DIRECT_RETRY_INTERVAL`, `should_retry_direct`) while on relay → a link that came up on a UDP-hostile network upgrades to direct in-place (no reconnect) once the path opens. Relay stays stable through every failed attempt. Stops on success or upgrade-channel close. Both peers stay aligned: grid anchored at pairing, interval > worst-case attempt (`DIRECT_PUNCH_WAIT` 15s). Server broker MUST re-arm per round (reset deadline + clear `punched` on each repeated `UdpCandidateOffer`) or retries never re-punch, AND clear the listener's stored candidates right after each punch (else round N+1 re-punches round N's dead socket → connector times out against a closed port). `--relay-only` skips it entirely. Also: netns harness (`vpn_netns_test.sh`) refuses to run against a release binary older than `src/` — rebuild `cargo build --release --features vpn` (as your user, not root) before `sudo`-running it.
 - **VPN review 2026-11-19 (`docs/vpn/VPN_DEEP_REVIEW_2026-11-19.md`) — rules that came out of it:**
@@ -302,7 +333,7 @@ Authoritative detailed invariants (rationale, field measurements, gates, red-che
   - **F-ZOMBIE, a direct connection is closed by whoever stops using it.** `DirectConn` is a refcounted handle and the PMTU/diag monitors hold clones, so dropping the link halves never closed it: a local-only fallback left the peer sending into a black hole, and every reconnect leaked a QUIC connection, a UDP socket and two tasks (the stale PMTU monitor could then resize the NEW TUN of the same name). Every fallback, every path replacement and the end of the link call `close_direct()` on all carriers; `direct_task` is aborted AND awaited (M-3, else `EADDRINUSE` on `--nat-udp-preferred-port`).
   - **F-D, a punch is only ever the answer to the offer that preceded it.** `try_direct_upgrade` drains the control channel BEFORE offering (`drain_stale_ctrl_events`), and between rounds `wait_next_direct_round` consumes every event and re-anchors the 30 s grid on a punch that arrives while idle (the peer is offering NOW). Without both, one misaligned round left a stale punch queued and every later round paired a fresh socket with the previous round's candidates: relay forever. Client-side only; the server still keeps the listener's offer without a TTL.
   - **F-TUNERR, a TUN I/O error is a per-packet drop.** `TunFaults` ends a pump only on a failure RUN (`TUN_FAULT_MIN_RUN` 16 consecutive failures spanning `TUN_FAULT_WINDOW` 3 s, no success and no quiet gap in between); a failed read pauses 20 ms so a dead device cannot spin a core. One `EINVAL`/`EIO`/`ENOBUFS` used to tear the whole link down.
-  - **F-H, the configured MTU comes back when the direct path closes.** The PMTU monitor's changes die with the path it measured. The hub has no PMTU monitor (open).
+  - **F-H, the configured MTU comes back when the direct path closes.** The PMTU monitor's changes die with the path it measured. The hub has its own monitor since F-MTU1.
   - **F-Z5, multi-carrier receive rotates its starting carrier** per batch and takes what is already queued on every carrier first; draining from carrier 0 starved the others under load.
   - **F-RV, a revert is registered the moment its step succeeds** (`NetConfig::apply` → `apply_into` on an already-built `cfg`, `push_revert`): nft table right after `add table`, iptables chains and the forward-accept chain step by step. A failure halfway used to leave `bore_vpn_<id>` behind until the next start with the same id.
   - **Host commands are bounded** (`run_host_cmd`, tokio process, `kill_on_drop`, 30 s `HOST_CMD_TIMEOUT`): a hung `ip`/`nft` no longer parks a runtime worker, and its error names the argv. `NetConfig`'s `Drop` keeps blocking `std::process` (no async in `Drop`).
@@ -310,7 +341,7 @@ Authoritative detailed invariants (rationale, field measurements, gates, red-che
   - **F-SIG, SIGHUP unwinds like SIGTERM on Linux** — unless it is already ignored (`SigIgn` bit 0 in `/proc/self/status`, i.e. `nohup`): installing a handler there would undo `nohup`. Unreadable status ⇒ left alone.
   - **F-B6, a fallback reports `relay`.** `park_on_direct` sends `VpnPathReport{path:"relay"}` when the 1:1 link leaves direct; the admin row used to say `direct` forever.
   - **M-2:** the hub router's dead-peer warning is rate-limited (`WarnGate`), one line per window with the suppressed count.
-  - STILL OPEN after the review: control reconnect make-before-break (R-1); client contribution to the session nonce; server-side TTL on a stored offer; LAN interface deduced from `advertised[0]` only; hub PMTU monitor; host-only hub isolation on macOS/Windows.
+  - STILL OPEN after the review: control reconnect make-before-break (R-1); client contribution to the session nonce; server-side TTL on a stored offer; LAN interface deduced from `advertised[0]` only; host-only hub isolation on macOS/Windows.
 
 ## Access logging
 
@@ -348,6 +379,13 @@ What users are promised is in `docs/firewall/MANUALE.md`; the reasons behind the
 - Hub data plane: ONE TUN; a shared **router uplink** routes by dst IPv4 → per-peer swappable `Mutex<LinkSender>`; one downlink per peer writes the shared TUN (writes packet-atomic). Router NEVER restarts on a path switch — per-peer direct upgrade swaps the sender IN PLACE, keeps relay downlink WARM for seamless fallback (I-MC5/DEC-2), per-peer.
 - Each peer derives its OWN keys from its OWN `session_nonce` (passed RAW, UDP_NONCE_LEN bytes — never padded/resized, else HKDF inputs diverge + AEAD keys won't match) with its OWN shared nonce counter (I-MC4 — never shared across peers).
 - Spoke isolation (D2): `iifname bore0 oifname bore0 drop`, installed by `NetConfig::apply(.., hub=true)` on EVERY Linux hub — gateway or host-only (F-S). A host-only hub gets a table holding only the forward chain + that rule (no NAT, no `ip_forward` write). iptables fallback = own chain `bore_<id>_iso` (`-N`, `-A … -i tun -o tun -j DROP`, `-I FORWARD -j`), reverted and reclaimed by `stale_reclaim`; the previous bare `-I FORWARD … DROP` was never matched by its own delete. `--no-route-manage` prints the commands instead. Neither backend ⇒ WARN. macOS/Windows host-only hub: still not isolated.
+- **The hub takes every direct carrier of a spoke, or none (F-HUBCARR, 2027-01-01).** The spoke opens
+  the negotiated `--carriers` QUIC connections and stays on the relay if one is missing. The hub
+  accepted ONE and moved the spoke's downlink there: with `--carriers` > 1 everything the hub sent
+  was lost until the spoke gave up (`DIRECT_CARRIER_WAIT`, 8 s), and again at every 30 s round.
+  MEASURED: a spoke at home, 4 downloads, 837 → 25 Mbit/s. `accept_carriers` takes the
+  negotiated count and closes them all if one fails; one closed connection ends the direct stay.
+  Gates: `the_hub_takes_every_carrier_of_a_spoke_or_none`, netns `T-HUBD1C`.
 - Hub coordinator never blocks on one spoke (F-HUBDEAD): the per-peer task consumes its punch channel for its whole stay on DIRECT, the coordinator hands punches over with `try_send`, and a joining peer's streams are prepared off the coordinator (`PreparedPeer`) — that read used to hold Join/Leave handling for every spoke for up to 10 s.
 - `Leave` removes a peer only when its `peer_id` still owns the overlay (F-OVL): the server reuses a freed overlay at once, so an unconditional remove let a late `Leave` evict the NEW spoke. A `Join` on an occupied overlay evicts the previous holder explicitly.
 - Hub `current_path` is the AGGREGATE (F-B6, `HubPathGauge`): `direct` while at least one spoke is on direct, `relay` when the last one falls back; only the 0→1 and 1→0 transitions are reported. A spoke leaving on direct releases its mark through `DirectMark`'s `Drop`.
@@ -373,6 +411,13 @@ What users are promised is in `docs/firewall/MANUALE.md`; the reasons behind the
 
 - On a **default-deny FORWARD** host (Docker daemon `-P FORWARD DROP`, ufw, hardened) a gateway reaches ONLY itself; every host BEHIND it is stranded. bore's nft NAT rules live in a SEPARATE table and **cannot override a terminal FORWARD `DROP`** from another chain (accept not terminal across base chains; drop is). Docker DAEMON's rule persists on the host even when bore runs natively (not in a container) — `docker0`/`br-*` in `ip route` is the tell.
 - `--forward-accept` (gateway/listen side) punches an `ACCEPT` for the tun↔LAN pair into the iptables `filter` FORWARD chain via per-link custom chain `bore_<id>_fwd` (F3/F4 pattern: `-N` + `-I FORWARD -j` at TOP + two `-A ... ACCEPT`), torn down by id alone (SIGKILL `stale_reclaim` safe). **iptables, NOT nft** — the real-world deny lives in `ip filter FORWARD` regardless of bore's NAT backend; a hand-rolled `nft inet filter forward` policy-drop is NOT covered (out of scope, v1). Off (default) ⇒ bore PROBES `iptables -S FORWARD` + `warn!`s exact remediation when policy is DROP/REJECT (`forward_policy_is_deny`). Detection-vs-install mutually exclusive (no probe when punching). RAII-reverted. Covered by T-FWD in `vpn_netns_test.sh` + `apply_*` unit tests.
+- **The LAN interface is never the loopback (F-LAN1, 2027-01-01).** `ip route get <first host>` answers
+  `dev lo` when the gateway IS the first host (`.1`, the usual LAN router or Docker bridge): the
+  ACCEPT and the masquerade were written for `lo`, and nothing crossed a default-deny FORWARD.
+  `NetConfig::apply` asks for the next hosts (`lan_probe_hosts`, at most four) until an interface
+  answers; the first answer stands if all are local. Linux only: the macOS and Windows twins still
+  ask for the first host alone. Gate:
+  `a_gateway_that_is_the_first_host_of_its_lan_finds_the_lan_interface`.
 - NOTE: `--forward-accept` only fixes the FORWARD hop. NAT'd (`real@virtual`) subnets ALSO need `--nat-masquerade` for the return path when the gateway is not the LAN router (I-NAT5) — orthogonal; the field repro needed BOTH.
 
 ## VPN macOS port (runtime LANDED 2026-06-29; VALIDATED on macos-14 CI)

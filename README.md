@@ -662,6 +662,14 @@ TLS, two records; with the buffer a burst leaves in one write. Each side sizes o
 touched only as data arrives: an idle connection costs a few pages, a connection that has
 moved bulk data up to twice the buffer.
 
+**Aborted downloads and the relay's window:** the yamux that bore ships (`crates/yamux`) carries two
+fixes, described in [`crates/yamux/PATCH.md`](crates/yamux/PATCH.md). When a visitor aborts a
+download, the connection to the origin is closed at once; before, it stayed open on the provider's
+machine with up to 16 MiB of kernel memory each, until the provider exited. And one download on a
+link of a fraction of a millisecond no longer stays at ~1.9 Gbit/s for its first seconds. Updating
+the server is enough for public tunnels and vhosts; for a secret tunnel update the consumer
+(`bore proxy`) too.
+
 **Allocator:** the static `x86_64`/`aarch64` musl builds — the release binaries and the
 Docker image — use [mimalloc](https://github.com/microsoft/mimalloc) (Cargo feature
 `mimalloc`, on by default) instead of musl's `malloc`, which serializes every thread on one
@@ -4158,7 +4166,7 @@ bore server \
 | `--refuse-all-routes` | `BORE_VPN_REFUSE_ALL_ROUTES` | — | Install no peer-advertised route |
 | `--skip-split-tunneling` | — | — | Route ALL traffic through the tunnel, not just accept-listed routes (`connect` only) |
 | `--nat-masquerade` | — | — | Masquerade NAT'd (`real@exposed`) subnets toward the LAN |
-| `--forward-accept` | — | — | Punch an ACCEPT rule for the tun↔LAN pair into a default-deny FORWARD chain |
+| `--forward-accept` | — | — | Punch an ACCEPT rule for the tun↔LAN pair into a default-deny FORWARD chain (also when the gateway is the LAN's `.1`; up to 2.2.0 it had no effect there) |
 
 **NAT traversal flags (shared with `local`/`proxy`):**
 
@@ -4221,6 +4229,10 @@ route and the reason, and the rest of the link comes up normally:
   drop.
 - **The admin `current_path` of a hub is an aggregate:** `direct` while at least one spoke
   is on the direct path, `relay` when none is.
+- **A hub takes all the direct carriers of a spoke, or stays on its relay.** Update a 2.2.0 hub
+  whose spokes use `--carriers` above 1: it took one connection of the N the spoke opens, and its
+  traffic toward that spoke was lost for 8 s at every attempt. On 2.2.0 use `--carriers 1` on the
+  spokes, or `--relay-only`.
 
 ### Performance
 
@@ -4228,7 +4240,9 @@ TUN I/O uses batch read/write with GSO/GRO offload when the kernel supports `IFF
 Auto-detects on startup; falls back to single-packet if unavailable. Measured iperf3
 baseline over loopback: **~13,500 Mbps** (single-packet) → **~14,000 Mbps** (GSO/GRO).
 `--tun-queues N` (Linux multi-queue TUN) adds an uplink pump per queue on high-pps links. The
-direct path raises the TUN MTU automatically (dynamic PMTU) once QUIC MTU discovery settles.
+direct path raises the TUN MTU automatically (dynamic PMTU) once QUIC MTU discovery settles. It
+lowers it at once when a direct connection falls back to 1200 bytes, which QUIC does after a burst
+of losses; up to 2.2.0 that stopped large transfers on the direct path for a few seconds at a time.
 
 ### Tuning VPN throughput
 

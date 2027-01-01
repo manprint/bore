@@ -4229,6 +4229,11 @@ fn into_std(socket: UdpSocket) -> Result<StdUdpSocket> {
     Ok(socket)
 }
 
+/// How long a direct connection keeps the 1200-byte MTU of a black hole, real or
+/// mistaken, before it looks for a larger one again.
+#[cfg(feature = "udp")]
+const DIRECT_MTU_RETRY: Duration = Duration::from_secs(5);
+
 #[cfg(feature = "udp")]
 fn transport_config(tuning: &UdpDirectTuning) -> quinn::TransportConfig {
     let mut cfg = quinn::TransportConfig::default();
@@ -4301,6 +4306,14 @@ fn transport_config(tuning: &UdpDirectTuning) -> quinn::TransportConfig {
             );
         }
     }
+
+    // Quinn takes a burst of congestion losses for an MTU black hole, drops to
+    // 1200 bytes and by default stays there for a minute: 20 % more packets on a
+    // stream, and on a VPN a TUN that no longer fits (F-MTU1). Looking again
+    // costs one probe per round trip, for four or five of them.
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.black_hole_cooldown(DIRECT_MTU_RETRY);
+    cfg.mtu_discovery_config(Some(mtud));
 
     // Left at quinn's own default unless an operator disables it: GSO is what
     // makes this path cheap, so turning it off is a deliberate trade.

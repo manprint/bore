@@ -125,6 +125,10 @@ The field repro needed **both** flags: NAT mapping + `--nat-masquerade` (return 
 
 ## Limitations
 
+- The LAN interface is found with `ip route get` on the first hosts of the advertised subnet. Up to
+  2.2.0 only the first was asked: on a gateway that is itself the LAN's `.1` the rules were written
+  for `lo` and had no effect. On those versions advertise the same LAN and add by hand
+  `iptables -I FORWARD -i <tun> -o <lan_if> -j ACCEPT` and its reverse.
 - Only the **iptables** `filter FORWARD` chain is punched. A hand-rolled `nft inet filter forward`
   base chain with policy `drop` (rare; not what Docker/ufw do) is **not** overridden — add an `nft`
   accept rule yourself. (v1 scope.)

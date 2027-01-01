@@ -1858,6 +1858,34 @@ kill "$BORE_HUB_CONN2" "$BORE_HUB_CONN3" "$BORE_LISTEN_PID" 2>/dev/null
 BORE_LISTEN_PID=""; BORE_HUB_CONN2=""; BORE_HUB_CONN3=""
 sleep 0.5
 
+# ── Test T-HUBD1C: a hub takes ALL the direct carriers of a spoke (F-HUBCARR) ──
+# Up to 2.2.0 it took one: the spoke saw the others die, lost the direct path
+# after 8 s and started again, and the flows pinned to them never arrived.
+echo "=== T-HUBD1C: hub + spoke with --carriers 2 stays on direct ==="
+ip netns exec ns1 "$BORE" vpn listen \
+    --to "$SERVER_IP_NS0_A" --secret "$SECRET" --id hubd1c \
+    --max-clients 4 --carriers 2 --stun-server "$STUN" \
+    >"$BORE_LOG.hubd1c_listen" 2>&1 &
+BORE_LISTEN_PID=$!
+sleep 1
+ip netns exec ns2 "$BORE" vpn connect \
+    --to "$SERVER_IP_NS0_A" --secret "$SECRET" --id hubd1c --carriers 2 --stun-server "$STUN" \
+    >"$BORE_LOG.hubd1c_conn2" 2>&1 &
+BORE_HUB_CONN2=$!
+if wait_for_log "$BORE_LOG.hubd1c_conn2" "upgraded to direct" 45; then
+    sleep 12
+    if grep -q "direct path lost" "$BORE_LOG.hubd1c_conn2"; then
+        fail "T-HUBD1C: the spoke lost its direct path: $(grep -m1 "direct path lost" "$BORE_LOG.hubd1c_conn2")"
+    else
+        pass "T-HUBD1C: both carriers of the spoke stay on direct"
+    fi
+else
+    fail "T-HUBD1C: the spoke did not upgrade to direct"
+fi
+kill "$BORE_HUB_CONN2" "$BORE_LISTEN_PID" 2>/dev/null
+BORE_LISTEN_PID=""; BORE_HUB_CONN2=""
+sleep 0.5
+
 # ── Test T-HUBD2: mixed paths — one spoke direct, one forced relay ─────────────
 echo "=== T-HUBD2: mixed paths (ns3 UDP blocked stays relay, ns2 direct) ==="
 # Block ONLY ns3's UDP (its egress source IP), so ns2 still upgrades.

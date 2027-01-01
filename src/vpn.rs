@@ -2140,10 +2140,9 @@ async fn try_direct_upgrade(
     }
 
     // 7. Hand the Direct link halves to the bridge (DEC-1: controlled restart)
-    //    and start the dynamic-PMTU monitor (C2) on the live connection. All
-    //    carriers share one punched socket/path, so the first carrier's MTU is
-    //    representative for the monitor.
-    let monitor_conn = conns[0].clone();
+    //    and start the dynamic-PMTU monitor (C2) on the live connections. They
+    //    share one punched socket/path but each discovers its MTU on its own,
+    //    and loses it on its own (F-MTU1): the monitor follows the smallest.
     // Clone every carrier handle for the read-only diagnostics task BEFORE the
     // conns vec is moved into the link. `DirectConn` is Arc-backed, so this is a
     // refcount bump, not a connection copy.
@@ -2152,8 +2151,13 @@ async fn try_direct_upgrade(
         .send(link::make_direct_multi(conns))
         .await
         .map_err(|_| anyhow!("bridge closed before the direct upgrade"))?;
+    let monitor_conns = diag_conns.clone();
+    let first = diag_conns[0].clone();
     tokio::spawn(pmtu_monitor(
-        monitor_conn,
+        hostcfg::RealRunner,
+        move || min_datagram(&monitor_conns),
+        async move { first.closed().await },
+        Arc::clone(counters),
         ctx.tun_name.clone(),
         ctx.mtu,
         ctx.pin_mtu,
@@ -2280,19 +2284,39 @@ fn pmtu_restore_target(current: u16, initial: u16, pin: bool) -> Option<u16> {
     (!pin && current != initial).then_some(initial)
 }
 
+/// The largest packet that EVERY carrier of a direct path takes. Flows are pinned
+/// to a carrier, and one that fell back to 1200 bytes alone drops all the
+/// full-size packets of its flows while the others look healthy.
+fn min_datagram(conns: &[crate::holepunch::DirectConn]) -> Option<usize> {
+    conns.iter().filter_map(|c| c.max_datagram_size()).min()
+}
+
 /// Background task: track the direct path's QUIC datagram limit and follow it
 /// with the per-OS "set TUN MTU" command (C2; see `pmtu_link_set_mtu_argv`).
 /// Started only after the switch to direct; exits when the QUIC connection
 /// closes (link teardown or path death), restoring the configured MTU on the
 /// way out: after a fallback the SAME TUN keeps serving the relay path, which
 /// has no such limit. The nft MSS clamp uses `rt mtu`, adapting on its own.
+///
+/// `sample` reads the limit, `closed` resolves when the path is gone. A packet
+/// that did not fit (`counters.oversized`) is looked at once, not at the next
+/// tick: quinn takes a burst of congestion losses for an MTU black hole and
+/// falls back to 1200 bytes, and until the TUN follows EVERY full-size packet is
+/// dropped (F-MTU1; measured as 3-5 s at zero on a 35 ms path).
 async fn pmtu_monitor(
-    conn: crate::holepunch::DirectConn,
+    runner: impl hostcfg::CommandRunner,
+    sample: impl Fn() -> Option<usize>,
+    closed: impl std::future::Future<Output = ()>,
+    counters: Arc<bridge::BridgeCounters>,
     tun_name: String,
     initial_mtu: u16,
     pin: bool,
 ) {
     use futures_util::FutureExt;
+    tokio::pin!(closed);
+    /// Shortest time between two samples asked by oversized packets.
+    const URGENT_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut next_urgent = tokio::time::Instant::now();
     // Anti-flap (Fix #2): a grow followed by a shrink back within this many
     // ticks marks the grown size as a black hole — quinn re-probed an MTU the
     // path cannot carry. The ceiling then blocks growing into it again. After
@@ -2309,7 +2333,6 @@ async fn pmtu_monitor(
             "PMTU monitor OBSERVE-ONLY (--pin-mtu): warns on a path-MTU shortfall but never resizes the TUN"
         );
     }
-    let runner = hostcfg::RealRunner;
     let mut current = initial_mtu;
     let mut samples: Vec<usize> = Vec::new();
     let mut ceiling: Option<u16> = None;
@@ -2319,9 +2342,16 @@ async fn pmtu_monitor(
     let mut warned_small = false;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = conn.closed() => {
+        let urgent = tokio::select! {
+            _ = ticker.tick() => false,
+            _ = async {
+                tokio::time::sleep_until(next_urgent).await;
+                counters.oversized.notified().await;
+            } => {
+                next_urgent = tokio::time::Instant::now() + URGENT_GAP;
+                true
+            }
+            _ = &mut closed => {
                 // Back on relay (or tearing down): the relay carries the
                 // configured MTU, so undo whatever this path made us shrink to.
                 // Best-effort — at teardown the TUN is already gone.
@@ -2334,11 +2364,13 @@ async fn pmtu_monitor(
                 }
                 return;
             }
+        };
+        if !urgent {
+            ticks_since_grow = ticks_since_grow.saturating_add(1);
         }
-        ticks_since_grow = ticks_since_grow.saturating_add(1);
         // The QUIC datagram limit minus AEAD-free overhead IS the usable IP
         // packet size on the direct path.
-        let Some(max_datagram) = conn.max_datagram_size() else {
+        let Some(max_datagram) = sample() else {
             continue;
         };
         // Pinned (--pin-mtu): never resize the TUN. Only WARN when the path MTU
@@ -2366,15 +2398,19 @@ async fn pmtu_monitor(
             }
             continue;
         }
+        // Shrink immediately on one below-current sample (fast recovery after a
+        // direct switch); otherwise use the stable 3-sample growth/shrink path
+        // (ceiling-guarded against re-growing into a known black hole). Only the
+        // ticks count as samples there: stable means stable over time.
+        let shrink = pmtu_shrink_now(current, max_datagram);
+        if urgent && shrink.is_none() {
+            continue;
+        }
         samples.push(max_datagram);
         if samples.len() > 3 {
             samples.remove(0);
         }
-        // Shrink immediately on one below-current sample (fast recovery after a
-        // direct switch); otherwise use the stable 3-sample growth/shrink path
-        // (ceiling-guarded against re-growing into a known black hole).
-        let decision = pmtu_shrink_now(current, max_datagram)
-            .or_else(|| pmtu_decision(current, &samples, ceiling));
+        let decision = shrink.or_else(|| pmtu_decision(current, &samples, ceiling));
         let Some(new_mtu) = decision else {
             // MTU held this tick: count toward ceiling decay.
             stable_ticks = stable_ticks.saturating_add(1);
@@ -2418,8 +2454,9 @@ async fn pmtu_monitor(
                     // between the decision and the `ip link` call) is benign:
                     // the device is gone anyway. Demote to debug so it does not
                     // spam warnings; keep WARN for genuine failures.
-                    if conn.closed().now_or_never().is_some() {
+                    if closed.as_mut().now_or_never().is_some() {
                         tracing::debug!(error = %e, new_mtu, "tun MTU adjust skipped; link closing");
+                        return;
                     } else {
                         tracing::warn!(error = %e, new_mtu, "failed to adjust tun MTU; keeping current");
                     }
@@ -3610,6 +3647,19 @@ pub mod hostcfg_cmd {
     /// Build `ip route get <host>` argv.
     pub fn cmd_route_get(host: &str) -> Vec<String> {
         vec!["ip".into(), "route".into(), "get".into(), host.into()]
+    }
+
+    /// The hosts to ask [`cmd_route_get`] about, to learn which interface leads to
+    /// `net`: its first ones, never its broadcast address. A /31 or /32 has no
+    /// "first host" above the network address, and `base + 1` overflows on
+    /// 255.255.255.255/32.
+    pub fn lan_probe_hosts(net: &crate::shared::Ipv4Net) -> Vec<std::net::Ipv4Addr> {
+        let base = u32::from(net.network());
+        if net.prefix >= 31 {
+            return vec![base.into()];
+        }
+        let hosts = (1u32 << (32 - net.prefix).min(31)) - 2;
+        (1..=hosts.min(4)).map(|i| (base + i).into()).collect()
     }
 
     /// Parse the output of `ip route get <host>` to extract the `dev <iface>` field.
@@ -5614,8 +5664,11 @@ pub mod hostcfg {
 
     /// Test runner: records all calls in memory.
     #[cfg(test)]
+    #[derive(Clone)]
     pub struct TestRunner {
         calls: std::sync::Arc<tokio::sync::Mutex<Vec<Vec<String>>>>,
+        /// An address this machine holds: the route to it is the loopback.
+        own_address: Option<String>,
     }
 
     #[cfg(test)]
@@ -5625,7 +5678,15 @@ pub mod hostcfg {
         pub fn new() -> Self {
             Self {
                 calls: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                own_address: None,
             }
+        }
+
+        /// This machine holds `address`.
+        #[cfg(target_os = "linux")]
+        pub fn with_own_address(mut self, address: &str) -> Self {
+            self.own_address = Some(address.to_string());
+            self
         }
 
         /// Get the list of commands that were run.
@@ -5643,6 +5704,7 @@ pub mod hostcfg {
         {
             let calls = std::sync::Arc::clone(&self.calls);
             let argv_owned = argv.to_vec();
+            let own = self.own_address.is_some() && argv.last() == self.own_address.as_ref();
             Box::pin(async move {
                 calls.lock().await.push(argv_owned.clone());
                 // Canned `ip route get` reply so the gateway path can resolve a LAN
@@ -5652,6 +5714,12 @@ pub mod hostcfg {
                     && argv_owned[1] == "route"
                     && argv_owned[2] == "get"
                 {
+                    if own {
+                        let ip = &argv_owned[3];
+                        return Ok(format!(
+                            "local {ip} dev lo src {ip} uid 0\n    cache <local>"
+                        ));
+                    }
                     return Ok("10.0.0.1 dev eth0 src 10.0.0.2".to_string());
                 }
                 Ok(String::new())
@@ -7189,21 +7257,27 @@ pub mod hostcfg {
                 cfg.applied_ops
                     .push(AppliedOp::IpForward { saved_value: saved });
 
-                // Determine LAN egress interface
-                let sample_host: std::net::Ipv4Addr = {
-                    let net = &advertised[0];
-                    let base = u32::from(net.network());
-                    // A /31 or /32 has no "first host" above the network
-                    // address, and `base + 1` overflows on 255.255.255.255/32.
-                    std::net::Ipv4Addr::from(if net.prefix >= 31 { base } else { base + 1 })
-                };
-                let route_out = runner
-                    .run(&cmd_route_get(&sample_host.to_string()))
-                    .await
-                    .context("ip route get to find LAN iface")?;
-                let lan_if = super::hostcfg_cmd::parse_lan_iface(&route_out).ok_or_else(|| {
-                    anyhow!("could not determine LAN egress interface from: {route_out}")
-                })?;
+                // Determine LAN egress interface. The first host of the LAN is often
+                // THIS machine (its router is `.1`), and the route to itself is the
+                // loopback: ask for the next ones until an interface answers.
+                let mut lan_if = None;
+                for host in lan_probe_hosts(&advertised[0]) {
+                    let route_out = runner
+                        .run(&cmd_route_get(&host.to_string()))
+                        .await
+                        .context("ip route get to find LAN iface")?;
+                    let found =
+                        super::hostcfg_cmd::parse_lan_iface(&route_out).ok_or_else(|| {
+                            anyhow!("could not determine LAN egress interface from: {route_out}")
+                        })?;
+                    let loopback = found == "lo";
+                    lan_if.get_or_insert_with(|| found.clone());
+                    if !loopback {
+                        lan_if = Some(found);
+                        break;
+                    }
+                }
+                let lan_if = lan_if.context("the advertised subnet has no host")?;
 
                 // Try nft first, fall back to iptables. Test hook: BORE_VPN_FORCE_IPTABLES
                 // env var forces the iptables fallback on nft-available systems.
@@ -8494,6 +8568,57 @@ pub mod hostcfg {
                 ]
             ));
             assert!(!calls.iter().any(|c| c.contains(&"10.50.1.1".to_string())));
+        }
+
+        #[tokio::test]
+        async fn a_gateway_that_is_the_first_host_of_its_lan_finds_the_lan_interface() {
+            // The LAN's router advertises the LAN: `.1` is this very machine, and
+            // `ip route get` answers with the loopback. MEASURED between two Docker
+            // hosts: `-i bp0 -o lo -j ACCEPT`, and no packet reached the LAN.
+            let runner = TestRunner::new().with_own_address("192.168.1.1");
+            let advertised = vec![net("192.168.1.0/24")];
+            let _cfg = NetConfig::apply(
+                &runner,
+                "t",
+                "listen",
+                "tun0",
+                "10.0.0.1".parse().unwrap(),
+                30,
+                &[],
+                &advertised,
+                &[],
+                false,
+                false,
+                false,
+                true,
+            )
+            .await
+            .expect("apply ok");
+            let calls = runner.get_calls().await;
+            assert!(calls.iter().any(|c| c.contains(&"192.168.1.2".to_string())));
+            assert!(
+                !calls.iter().any(|c| c.iter().any(|a| a == "lo")),
+                "a rule was written for the loopback: {calls:?}"
+            );
+            for cmd in crate::vpn::hostcfg_cmd::forward_accept_cmds("t", "tun0", "eth0") {
+                assert!(has(&calls, &cmd), "missing {cmd:?}");
+            }
+        }
+
+        #[test]
+        fn lan_probe_hosts_stay_inside_the_subnet() {
+            let hosts = |n: &str| {
+                crate::vpn::hostcfg_cmd::lan_probe_hosts(&net(n))
+                    .iter()
+                    .map(|h| h.to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(hosts("10.0.0.0/8").len(), 4);
+            assert_eq!(hosts("192.168.1.0/24")[0], "192.168.1.1");
+            assert_eq!(hosts("192.168.1.8/30"), ["192.168.1.9", "192.168.1.10"]);
+            assert_eq!(hosts("192.168.1.8/31"), ["192.168.1.8"]);
+            assert_eq!(hosts("255.255.255.255/32"), ["255.255.255.255"]);
+            assert_eq!(hosts("0.0.0.0/0").len(), 4);
         }
 
         #[tokio::test]
@@ -10509,6 +10634,8 @@ pub mod bridge {
         pub tx_drops: AtomicU64,
         /// Packets lost to a TUN read/write error (F-TUNERR).
         pub tun_errors: AtomicU64,
+        /// Wakes the PMTU monitor when packets were dropped (F-MTU1).
+        pub oversized: tokio::sync::Notify,
     }
 
     impl BridgeCounters {
@@ -10521,7 +10648,16 @@ pub mod bridge {
                 rx_bytes: AtomicU64::new(0),
                 tx_drops: AtomicU64::new(0),
                 tun_errors: AtomicU64::new(0),
+                oversized: tokio::sync::Notify::new(),
             })
+        }
+
+        /// Count `n` dropped packets, and have the path's MTU looked at now.
+        pub fn dropped(&self, n: u64) {
+            if n > 0 {
+                self.tx_drops.fetch_add(n, Ordering::Relaxed);
+                self.oversized.notify_one();
+            }
         }
     }
 
@@ -11059,7 +11195,7 @@ pub mod bridge {
                 counters.tx_pkts.fetch_add(1, Ordering::Relaxed);
                 counters.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
             } else {
-                counters.tx_drops.fetch_add(1, Ordering::Relaxed);
+                counters.dropped(1);
             }
         }
     }
@@ -11125,9 +11261,7 @@ pub mod bridge {
             // tx_bytes counts the whole batch; during the brief MTU-discovery
             // drop window this slightly over-counts, which is immaterial.
             counters.tx_bytes.fetch_add(total_bytes, Ordering::Relaxed);
-            counters
-                .tx_drops
-                .fetch_add(dropped as u64, Ordering::Relaxed);
+            counters.dropped(dropped as u64);
         }
     }
 
@@ -12257,6 +12391,55 @@ mod tests {
         assert_eq!(pmtu_restore_target(1280, 1350, true), None);
     }
 
+    /// F-MTU1: quinn falls back to 1200 bytes at any moment (a burst of losses is
+    /// enough); until the TUN follows, every full-size packet is dropped.
+    /// RED-CHECK: without the wake-up the TUN waits for the next 5 s tick.
+    #[tokio::test(start_paused = true)]
+    async fn the_tun_follows_a_path_mtu_that_falls_between_two_ticks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let limit = Arc::new(AtomicUsize::new(1350));
+        let counters = bridge::BridgeCounters::new();
+        let runner = hostcfg::TestRunner::new();
+        let (gone, path_gone) = tokio::sync::oneshot::channel::<()>();
+        let monitor = tokio::spawn(pmtu_monitor(
+            runner.clone(),
+            {
+                let limit = Arc::clone(&limit);
+                move || Some(limit.load(Ordering::Relaxed))
+            },
+            async move { drop(path_gone.await) },
+            Arc::clone(&counters),
+            "tun0".into(),
+            1350,
+            false,
+        ));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(runner.get_calls().await.is_empty());
+
+        limit.store(1162, Ordering::Relaxed);
+        counters.dropped(40);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let set = |mtu| pmtu_link_set_mtu_argv("tun0", mtu);
+        assert_eq!(runner.get_calls().await, [set(1162)]);
+
+        // Drops for another reason (a full relay queue, in a hub) change nothing,
+        // and do not count as proof that the path is stable.
+        for _ in 0..100 {
+            counters.dropped(1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(runner.get_calls().await.len(), 1);
+
+        limit.store(1350, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(21)).await;
+        assert_eq!(runner.get_calls().await, [set(1162), set(1350)]);
+
+        drop(gone);
+        monitor.await.unwrap();
+        assert_eq!(runner.get_calls().await.len(), 2, "nothing left to restore");
+    }
+
     /// §4.3 — urgent one-sample shrink (fast recovery after a direct switch).
     #[test]
     fn pmtu_shrink_now_cases() {
@@ -12470,7 +12653,7 @@ mod tests {
 #[allow(clippy::doc_lazy_continuation, clippy::mixed_attributes_style)]
 pub mod hub {
 
-    use anyhow::{anyhow, Result};
+    use anyhow::{anyhow, Context as _, Result};
     use bytes::Bytes;
     use dashmap::DashMap;
     use std::net::Ipv4Addr;
@@ -12613,6 +12796,30 @@ pub mod hub {
         fn drop(&mut self) {
             self.0.close();
         }
+    }
+
+    /// Accept the spoke's `carriers` direct connections, all or none: the spoke
+    /// opens the negotiated count and rides the direct path only with every one
+    /// of them. Taking the first alone sent its traffic where nobody listened,
+    /// until the spoke gave up (8 s) and again at every retry.
+    async fn accept_carriers<C, F, Fut>(carriers: u16, mut accept: F) -> Result<Vec<C>>
+    where
+        F: FnMut(std::time::Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<C>>,
+    {
+        let n = carriers.max(1);
+        let mut conns = Vec::with_capacity(n.into());
+        for i in 0..n {
+            let wait = match i {
+                0 => super::DIRECT_ACCEPT_WAIT,
+                _ => super::DIRECT_CARRIER_WAIT,
+            };
+            let conn = accept(wait)
+                .await
+                .with_context(|| format!("direct carrier {}/{n}", i + 1))?;
+            conns.push(conn);
+        }
+        Ok(conns)
     }
 
     /// Event from the server-facing control stream (hub ctrl actor output).
@@ -12809,7 +13016,7 @@ pub mod hub {
                         Ok(_dropped) => {
                             // Oversized (direct) or the peer's relay queue is
                             // full (F-HUB-HOL): dropped for this peer only.
-                            counters.tx_drops.fetch_add(1, Ordering::Relaxed);
+                            counters.dropped(1);
                         }
                         Err(e) => {
                             // Per-packet error: drop and continue (downlink will also fail).
@@ -12896,11 +13103,7 @@ pub mod hub {
                             counters.tx_pkts.fetch_add(pkt_count, Ordering::Relaxed);
                             counters.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
                         }
-                        Ok(dropped) => {
-                            counters
-                                .tx_drops
-                                .fetch_add(dropped as u64, Ordering::Relaxed);
-                        }
+                        Ok(dropped) => counters.dropped(dropped as u64),
                         Err(e) => {
                             if let Some(suppressed) = send_warn.allow(tokio::time::Instant::now()) {
                                 warn!(peer_id = peer.peer_id, error = %e, suppressed, "peer send failed; dropping group");
@@ -12940,7 +13143,7 @@ pub mod hub {
         event_tx: mpsc::Sender<HubEvent>,
         peer_table: PeerTable,
         args: super::VpnListenArgs,
-        admin_v2: bool,
+        path: Arc<HubPathGauge>,
         out_tx: tokio::sync::mpsc::Sender<crate::shared::ClientMessage>,
     ) {
         let mut pending: std::collections::HashMap<u32, PendingPeer> =
@@ -12951,7 +13154,6 @@ pub mod hub {
         let mut building: std::collections::HashMap<u32, PeerMeta> =
             std::collections::HashMap::new();
         let (prep_tx, mut prep_rx) = mpsc::channel::<PreparedPeer>(64);
-        let path = HubPathGauge::new(admin_v2, out_tx.clone());
         let ctx = BuildCtx {
             devs: &devs,
             secret: &secret,
@@ -13105,6 +13307,8 @@ pub mod hub {
         admin_v2: bool,
         out_tx: tokio::sync::mpsc::Sender<crate::shared::ClientMessage>,
         direct_peers: std::sync::Mutex<usize>,
+        /// The direct connections in use, by spoke: the one TUN must fit them all.
+        conns: std::sync::Mutex<std::collections::HashMap<u32, Vec<crate::holepunch::DirectConn>>>,
     }
 
     impl HubPathGauge {
@@ -13116,14 +13320,42 @@ pub mod hub {
                 admin_v2,
                 out_tx,
                 direct_peers: std::sync::Mutex::new(0),
+                conns: std::sync::Mutex::default(),
             })
         }
 
         /// Count one spoke as direct until the returned mark is dropped — on
         /// a fallback, on the peer's removal, or on an abort of its task.
-        fn enter(self: &Arc<Self>) -> DirectMark {
+        fn enter(
+            self: &Arc<Self>,
+            peer_id: u32,
+            conns: Vec<crate::holepunch::DirectConn>,
+        ) -> DirectMark {
+            self.direct_conns().insert(peer_id, conns);
             self.shift(true);
-            DirectMark(Arc::clone(self))
+            DirectMark(Arc::clone(self), peer_id)
+        }
+
+        fn direct_conns(
+            &self,
+        ) -> std::sync::MutexGuard<
+            '_,
+            std::collections::HashMap<u32, Vec<crate::holepunch::DirectConn>>,
+        > {
+            self.conns
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+
+        /// The TUN MTU every spoke can be served with: what the smallest direct
+        /// connection takes, never more than the configured `mtu` — the spokes
+        /// on the relay share the interface.
+        fn fitting_mtu(&self, mtu: u16) -> usize {
+            self.direct_conns()
+                .values()
+                .filter_map(|conns| super::min_datagram(conns))
+                .min()
+                .map_or(mtu.into(), |fits| fits.min(mtu.into()))
         }
 
         fn shift(&self, up: bool) {
@@ -13152,10 +13384,11 @@ pub mod hub {
     }
 
     /// One spoke on a direct path; dropping it takes the spoke off the count.
-    struct DirectMark(Arc<HubPathGauge>);
+    struct DirectMark(Arc<HubPathGauge>, u32);
 
     impl Drop for DirectMark {
         fn drop(&mut self) {
+            self.0.direct_conns().remove(&self.1);
             self.0.shift(false);
         }
     }
@@ -13298,6 +13531,7 @@ pub mod hub {
             AbortOnDrop(tokio::spawn(async move {
                 per_peer_direct_upgrade_task(
                     peer_id,
+                    carriers,
                     peer_clone,
                     punch_rx,
                     args_clone,
@@ -13331,6 +13565,7 @@ pub mod hub {
     #[allow(clippy::too_many_arguments)]
     async fn per_peer_direct_upgrade_task(
         peer_id: u32,
+        carriers: u16,
         peer: Arc<PeerHandle>,
         mut punch_rx: tokio::sync::mpsc::Receiver<HubEvent>,
         args: super::VpnListenArgs,
@@ -13367,6 +13602,7 @@ pub mod hub {
             }
             match try_hub_peer_direct(
                 peer_id,
+                carriers,
                 generation,
                 &peer,
                 &mut punch_rx,
@@ -13411,6 +13647,9 @@ pub mod hub {
     #[allow(clippy::too_many_arguments)]
     async fn try_hub_peer_direct(
         peer_id: u32,
+        // The negotiated count: the spoke opens exactly this many connections,
+        // and stays on the relay if one is missing.
+        carriers: u16,
         // Which retry-grid round this is. Rides the offer so the broker can
         // normalize it across both riders: check frames carry the generation
         // and a mismatch is silent mutual rejection.
@@ -13592,28 +13831,28 @@ pub mod hub {
                 }
             },
         };
-        let conn = match tokio::time::timeout(super::DIRECT_ACCEPT_WAIT, dl.accept(token)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                debug!(%peer_id, error=%e, "hub direct: accept failed");
-                return HubDirectOutcome::NoDirect;
-            }
-            Err(_) => {
-                debug!(%peer_id, "hub direct: accept timed out");
-                return HubDirectOutcome::NoDirect;
-            }
+        let Some(conns) = accept_carriers(carriers, |wait| {
+            let accepted = tokio::time::timeout(wait, dl.accept(token));
+            async move { Ok(CloseOnDrop(accepted.await.context("accept timed out")??)) }
+        })
+        .await
+        .inspect_err(|e| debug!(%peer_id, error = %format!("{e:#}"), "hub direct: accept failed"))
+        .ok() else {
+            return HubDirectOutcome::NoDirect;
         };
 
         // 6. Swap the sender to Direct IN PLACE (router follows; no restart). The
         //    relay downlink stays WARM (untouched). Spawn the direct downlink.
-        //    v1 limitation: no per-peer PMTU monitor (the TUN MTU is shared across
-        //    peers); oversized direct packets are dropped per-packet (TooLarge),
-        //    never link death.
+        //    The TUN MTU is shared across peers: the hub's one PMTU monitor fits it
+        //    to all of them, and is woken before the first packet (F-MTU1).
+        //    Oversized packets are dropped per-packet, never link death.
         // Both guards cover every way out, an abort of this task included: the
-        // QUIC connection is closed explicitly and the direct downlink (which
+        // QUIC connections are closed explicitly and the direct downlink (which
         // owns an `Arc<TunDevice>`) is aborted (F-ZOMBIE, O-1).
-        let conn = CloseOnDrop(conn);
-        let (dsender, drecver) = super::link::make_direct(conn.0.clone());
+        let handles: Vec<_> = conns.iter().map(|c| c.0.clone()).collect();
+        let direct_mark = path.enter(peer_id, handles.clone());
+        counters.oversized.notify_one();
+        let (dsender, drecver) = super::link::make_direct_multi(handles);
         {
             let mut s = peer.sender.lock().await;
             *s = dsender;
@@ -13625,12 +13864,15 @@ pub mod hub {
                 let _ = super::bridge::run_downlink(dev0, drecver, counters, offload).await;
             }))
         };
-        let direct_mark = path.enter();
         info!(%peer_id, path = "direct", "hub peer upgraded to direct path");
 
-        // 7. Stay direct until the QUIC connection dies OR the peer is removed.
+        // 7. Stay direct until ONE of the QUIC connections dies (flows are pinned
+        //    to them, so the others cannot stand in) OR the peer is removed.
         //    Stray punches are consumed throughout (F-HUBDEAD).
-        let peer_gone = hold_direct(conn.0.closed(), punch_rx).await;
+        let any_closed = async {
+            futures_util::future::select_all(conns.iter().map(|c| Box::pin(c.0.closed()))).await;
+        };
+        let peer_gone = hold_direct(any_closed, punch_rx).await;
 
         // 8. Swap back to the warm relay sender IN PLACE (seamless, no
         //    reconnect, TUN preserved, relay nonce counter preserved), close
@@ -13639,7 +13881,7 @@ pub mod hub {
             let mut s = peer.sender.lock().await;
             *s = relay_sender.clone();
         }
-        drop(conn);
+        drop(conns);
         drop(direct_dl);
         drop(direct_mark);
         if peer_gone {
@@ -13875,6 +14117,8 @@ pub mod hub {
             router_tasks.push(task);
         }
 
+        let path = HubPathGauge::new(admin_v2, out_tx.clone());
+
         // Spawn coordinator (guarded, see accept task above).
         let devs_clone = devs.clone();
         let secret = args.secret.clone();
@@ -13890,8 +14134,19 @@ pub mod hub {
             coord_event_tx,
             table_clone,
             args.clone(),
-            admin_v2,
+            Arc::clone(&path),
             out_tx.clone(),
+        )));
+
+        let mtu = args.mtu;
+        let _pmtu_guard = AbortOnDrop(tokio::spawn(super::pmtu_monitor(
+            super::hostcfg::RealRunner,
+            move || Some(path.fitting_mtu(mtu)),
+            std::future::pending(),
+            Arc::clone(&counters),
+            tun_name.clone(),
+            mtu,
+            args.pin_mtu,
         )));
 
         // Wait for any critical task to die.
@@ -13993,6 +14248,26 @@ pub mod hub {
         /// F-HUBDEAD — on the direct path the per-peer task keeps consuming its
         /// punch queue: the server's prods no longer pile up in it.
         #[tokio::test]
+        async fn the_hub_takes_every_carrier_of_a_spoke_or_none() {
+            let accept = |left: u16| {
+                let left = std::cell::Cell::new(left);
+                move |_wait| {
+                    let n = left.get();
+                    left.set(n.saturating_sub(1));
+                    async move {
+                        anyhow::ensure!(n > 0, "timed out");
+                        Ok(n)
+                    }
+                }
+            };
+            assert_eq!(accept_carriers(4, accept(4)).await.unwrap().len(), 4);
+            assert_eq!(accept_carriers(1, accept(9)).await.unwrap().len(), 1);
+            assert_eq!(accept_carriers(0, accept(9)).await.unwrap().len(), 1);
+            let err = accept_carriers(4, accept(3)).await.unwrap_err();
+            assert_eq!(format!("{err:#}"), "direct carrier 4/4: timed out");
+        }
+
+        #[tokio::test]
         async fn hold_direct_consumes_punches_until_the_peer_or_the_path_goes() {
             let (tx, mut rx) = mpsc::channel::<HubEvent>(16);
             let hold =
@@ -14061,9 +14336,9 @@ pub mod hub {
             let (out_tx, mut out_rx) = mpsc::channel(8);
             let gauge = HubPathGauge::new(true, out_tx);
 
-            let first = gauge.enter();
+            let first = gauge.enter(0, Vec::new());
             assert_eq!(path(&mut out_rx).as_deref(), Some("direct"));
-            let second = gauge.enter();
+            let second = gauge.enter(0, Vec::new());
             assert_eq!(path(&mut out_rx), None, "already direct");
             drop(first);
             assert_eq!(path(&mut out_rx), None, "one spoke is still direct");
@@ -14071,13 +14346,13 @@ pub mod hub {
             assert_eq!(path(&mut out_rx).as_deref(), Some("relay"));
 
             // A spoke coming back flips the hub again.
-            let _third = gauge.enter();
+            let _third = gauge.enter(0, Vec::new());
             assert_eq!(path(&mut out_rx).as_deref(), Some("direct"));
 
             // Old server: counted, never reported.
             let (out_tx, mut out_rx) = mpsc::channel(8);
             let silent = HubPathGauge::new(false, out_tx);
-            drop(silent.enter());
+            drop(silent.enter(0, Vec::new()));
             assert_eq!(path(&mut out_rx), None);
         }
 

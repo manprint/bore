@@ -1385,6 +1385,10 @@ async fn send_chunked_files(
                     let count = sent.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(limit) = injected_limit {
                         if count >= limit {
+                            // Chunks on their way are lost with the connection: without
+                            // this pause the test that counts what survived measured how
+                            // fast the relay is (12 failures in 100 runs).
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                             bail!("forced transfer interruption after {limit} chunks sent");
                         }
                     }

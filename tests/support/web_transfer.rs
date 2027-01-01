@@ -38,8 +38,16 @@ pub async fn free_port() -> Result<u16> {
     for _ in 0..SPAN {
         let step = CURSOR.fetch_add(1, Ordering::Relaxed);
         let port = BASE + start.wrapping_add(step) % SPAN;
-        if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            drop(listener);
+        // Bound and never listening: a process spawned by another test holds a
+        // copy of every socket until its `exec`, and a copy of a LISTENER would
+        // keep the port busy after this one is closed (see `spawn_proxy`).
+        let probe = tokio::net::TcpSocket::new_v4()?;
+        #[cfg(not(windows))] // there it would share the port of a live listener
+        probe.set_reuseaddr(true)?;
+        if probe
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .is_ok()
+        {
             return Ok(port);
         }
     }
@@ -150,7 +158,23 @@ impl ProxyReset {
 /// race between two reserved ports).
 pub async fn spawn_proxy(listen_port: u16, target_port: u16) -> Result<ProxyReset> {
     use tokio::net::{TcpListener, TcpStream};
-    let listener = TcpListener::bind(("127.0.0.1", listen_port)).await?;
+    // A port that was just closed can stay busy for a moment: every process that
+    // a parallel test spawns holds a copy of the old listener between its fork
+    // and its exec. MEASURED: 168 rebinds of 3000 refused with four threads
+    // spawning, none without, all free again within 1 ms.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let listener = loop {
+        match TcpListener::bind(("127.0.0.1", listen_port)).await {
+            Err(err)
+                if listen_port != 0
+                    && err.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            bound => break bound?,
+        }
+    };
     let port = listener.local_addr()?.port();
     let conns = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let accept = tokio::spawn({

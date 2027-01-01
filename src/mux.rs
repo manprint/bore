@@ -1278,6 +1278,112 @@ mod tests {
         assert_eq!(&buf, b"hello");
     }
 
+    /// A visitor that aborts a download closes first (FIN) and goes away: the
+    /// relay half-closes the substream, fails to write to the visitor, and drops
+    /// the substream while the far end is still writing.
+    ///
+    /// RED-CHECK: with the registry's `yamux` 0.14.1 (no `crates/yamux` patch)
+    /// this times out. The far writer spends its credit and then waits for ever,
+    /// holding the origin's socket with its receive buffer full: MEASURED 16 MiB
+    /// of kernel memory per aborted download, until the host's TCP stack clamped
+    /// every window to 6 KiB (`crates/yamux/PATCH.md`).
+    #[tokio::test]
+    async fn dropping_a_half_closed_substream_releases_the_peer_writer() {
+        let ((opener, _acceptor), (_peer_opener, mut peer_acceptor)) = activity_pair().await;
+        let peer = tokio::spawn(async move {
+            let mut s = peer_acceptor.accept().await.expect("inbound substream");
+            let mut head = Vec::new();
+            s.read_to_end(&mut head).await.unwrap(); // up to the FIN
+            let chunk = vec![0u8; 64 * 1024];
+            loop {
+                if let Err(err) = s.write_all(&chunk).await {
+                    return (head, err);
+                }
+            }
+        });
+
+        let mut s = opener.open().await.unwrap();
+        s.write_all(b"GET").await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut some = [0u8; 1024];
+        s.read_exact(&mut some).await.unwrap(); // the download has begun
+        drop(s);
+
+        let (head, _err) = timeout(Duration::from_secs(5), peer)
+            .await
+            .expect("the peer is still writing to a substream nobody reads")
+            .unwrap();
+        assert_eq!(head, b"GET");
+    }
+
+    /// A substream's window follows its reader on a link of a fraction of a
+    /// millisecond too. Credit is taken when the writer is accepted, so what the
+    /// writer got in beyond what was read IS the window.
+    ///
+    /// RED-CHECK: with the registry's `yamux` 0.14.1 the window stays at its
+    /// initial 256 KiB here. MEASURED between two VMs 0.3 ms apart, one download:
+    /// 1.85 Gbit/s for the first ten seconds of a carrier, 3.0 with the patch.
+    #[tokio::test]
+    async fn the_window_grows_on_a_sub_millisecond_link() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const HALF: usize = yamux::DEFAULT_CREDIT as usize / 2;
+        let ((opener, _acceptor), (_peer_opener, mut peer_acceptor)) = activity_pair().await;
+        let written = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&written);
+        let writer = tokio::spawn(async move {
+            let mut s = peer_acceptor.accept().await.expect("inbound substream");
+            let chunk = vec![0u8; 64 * 1024];
+            while let Ok(n) = s.write(&chunk).await {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        });
+        let mut s = opener.open().await.unwrap();
+        s.write_all(b"x").await.unwrap();
+        s.flush().await.unwrap();
+
+        // ~1 Gbit/s: half a window per millisecond, which is many round trips of
+        // the loopback. A slow machine misses some rounds; it needs only one.
+        let mut half = vec![0u8; HALF];
+        let mut read = 0;
+        for _ in 0..200 {
+            let next = std::time::Instant::now() + Duration::from_millis(1);
+            s.read_exact(&mut half).await.unwrap();
+            read += HALF;
+            while std::time::Instant::now() < next {
+                tokio::task::yield_now().await;
+            }
+        }
+        // The credit for what was read travels with the next read.
+        s.read_exact(&mut half[..1]).await.unwrap();
+        read += 1;
+        tokio::time::sleep(Duration::from_millis(300)).await; // the writer fills the window
+        let window = written.load(Ordering::Relaxed) - read;
+        assert!(window > 2 * HALF, "the window is still {window} bytes");
+        writer.abort();
+    }
+
+    /// The other side of the patch above: the reset travels AFTER the data and
+    /// the FIN, so a substream written, half-closed and dropped at once is still
+    /// read to the last byte, however late the peer starts reading.
+    #[tokio::test]
+    async fn a_reset_after_fin_loses_no_data() {
+        let ((opener, _acceptor), (_peer_opener, mut peer_acceptor)) = activity_pair().await;
+        let mut s = opener.open().await.unwrap();
+        let payload: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+
+        let mut peer = peer_acceptor.accept().await.expect("inbound substream");
+        tokio::time::sleep(Duration::from_millis(200)).await; // the reset is in by now
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(5), peer.read_to_end(&mut got))
+            .await
+            .expect("no end of stream")
+            .unwrap();
+        assert!(got == payload, "{} of {} bytes", got.len(), payload.len());
+    }
+
     /// A consumer that stops accepting NEW substreams must not freeze the ones
     /// already open on the same connection.
     ///

@@ -205,3 +205,6 @@ strip = true
 # channel. See crates/russh/HOL_FIX.md.
 [patch.crates-io]
 russh = { path = "crates/russh" }
+# Vendored yamux 0.14.1: a substream dropped after its FIN now resets the peer,
+# whose writer used to wait for ever. See crates/yamux/PATCH.md.
+yamux = { path = "crates/yamux" }

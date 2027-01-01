@@ -1,6 +1,6 @@
 # Analisi delle prestazioni di bore — 1 gennaio 2027
 
-Versione provata: **2.2.0** (`68fc0bbd`), lo stesso binario che è in produzione.
+Versione provata: **2.2.0** (`68fc0bbd`), lo stesso binario che era in produzione.
 Modalità provate: Public, Vhost, Secret, Jump Host, VPN, Transfer e gateway `ssh -R`, sul relay e sul
 percorso diretto QUIC/UDP. In tutto 998 misure, circa 0,8 TB di traffico.
 
@@ -12,8 +12,8 @@ percorso diretto QUIC/UDP. In tutto 998 misure, circa 0,8 TB di traffico.
 - **Ho trovato 5 difetti e li ho corretti nel codice.** I due più gravi: i download interrotti
   lasciavano memoria occupata fino a far crollare il tunnel (da circa 3000 a 255 Mbit/s), e la VPN
   multi-client con `--carriers 2` o più restava a zero sul percorso diretto.
-- **Le correzioni sono nella versione 2.2.1.** La produzione, durante e dopo queste prove, è sulla
-  2.2.0 (§7).
+- **Le correzioni sono nella versione 2.2.1**, pubblicata e in produzione dalla sera dello stesso
+  giorno. I client vanno ancora aggiornati, dove serve (§7).
 - **In produzione ho cambiato una sola cosa**, la prima raffica TCP (`initcwnd` da 10 a 30): un
   visitatore nuovo riceve 100 KB in 122 ms invece di 184. Le altre regolazioni provate non davano
   nulla e le ho tolte.
@@ -293,7 +293,7 @@ venivano scartati.
 
 ## 7. Che cosa fare adesso
 
-1. **Portare la 2.2.1 in produzione**, prima il server.
+1. **Aggiornare i client alla 2.2.1.** Il server è già aggiornato.
    - Per Public e Vhost, per i difetti 1 e 2, basta il server.
    - Per Secret va aggiornato anche chi usa il tunnel.
    - Per la VPN vanno aggiornate le due parti.
@@ -326,4 +326,5 @@ venivano scartati.
 - **A:** tolti l'istanza di prova, i file e le righe di log delle mie prove. Resta solo `initcwnd`.
   I dati del firewall contengono ancora il traffico di oggi: l'orario da escludere è annotato nella
   parte privata della guida.
-- **Produzione:** sempre la 2.2.0, mai riavviata; i 5 siti rispondono come prima.
+- **Produzione:** durante le prove sempre la 2.2.0, mai riavviata. Poi aggiornata alla 2.2.1: il
+  server ha ripreso a rispondere dopo 1,3 secondi e i 5 siti funzionano come prima.

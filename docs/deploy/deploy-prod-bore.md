@@ -1,6 +1,6 @@
 # Il server bore di produzione, da ricostruire
 
-Com'è fatto il server in produzione al **2026-12-31** (bore 2.2.0), con tutto ciò che serve per
+Com'è fatto il server in produzione al **2027-01-01** (bore 2.2.1), con tutto ciò che serve per
 rifarlo uguale su un'altra macchina: sistema, file, firewall, client, controlli, e il perché delle
 scelte che non si capiscono da sole.
 
@@ -88,7 +88,7 @@ console, link veloci e web transfer. La 443 è la stessa porta: il kernel la dev
 
 | Container | Immagine | Rete | Utente | Memoria al massimo |
 |---|---|---|---|---|
-| `bore-server` | `ghcr.io/manprint/bore:v2.2.0` | host | root, con due sole capability | 768 MB |
+| `bore-server` | `ghcr.io/manprint/bore:v2.2.1` | host | root, con due sole capability | 768 MB |
 | `bore-firewall-update` | la stessa | bridge | 1000 | 128 MB |
 | `bore-firewall-monitor` | `python:3.14-alpine`, fissata per digest | nessuna | 1000 | 128 MB |
 
@@ -297,7 +297,7 @@ echo | openssl s_client -connect <BASE_DOMAIN>:443 -servername <BASE_DOMAIN> 2>/
 # app/compose.yml
 services:
   bore-server:
-    image: ${BORE_IMAGE:-ghcr.io/manprint/bore:v2.2.0}
+    image: ${BORE_IMAGE:-ghcr.io/manprint/bore:v2.2.1}
     pull_policy: always
     container_name: bore-server
     command: ["server"]
@@ -372,7 +372,7 @@ services:
   # Tiene aggiornati paesi (DB-IP) e indirizzi malevoli (IPsum, Spamhaus, Maltrail)
   # in ./firewall: bore li prende da solo, senza riavvio. Una volta al giorno.
   bore-firewall-update:
-    image: ${BORE_IMAGE:-ghcr.io/manprint/bore:v2.2.0}
+    image: ${BORE_IMAGE:-ghcr.io/manprint/bore:v2.2.1}
     container_name: bore-firewall-update
     command: ["firewall", "update", "/firewall", "--every", "1d"]
     restart: always
@@ -670,7 +670,7 @@ docker exec bore-firewall-monitor python /app/monitor.py report --days 15
 ```bash
 cd ~/docker/bore/app
 docker compose config -q                                                   # il file è valido?
-docker run --rm -v ./firewall:/firewall:ro ghcr.io/manprint/bore:v2.2.0 firewall check /firewall
+docker run --rm -v ./firewall:/firewall:ro ghcr.io/manprint/bore:v2.2.1 firewall check /firewall
 docker compose up -d && sleep 5 && docker ps
 docker logs bore-server 2>&1 | grep -E "ERROR|Error|WARN"
 ```
@@ -703,7 +703,7 @@ docker exec bore-server /bore firewall check /firewall --vhost <SITO_CLOUD> --ip
 ## 14. I client
 
 Ogni sito è un client bore, avviato dove sta l'applicazione. Le opzioni di oggi, lette dalla
-console; tutti sono `client-v1.7.1` (compatibile con il server 2.2.0) e con `--auto-reconnect`:
+console; tutti sono `client-v1.7.1` (compatibile con il server 2.2.1) e con `--auto-reconnect`:
 
 | Sito | Applicazione | Dove gira il client | Porta sul posto | UDP |
 |---|---|---|---|---|
@@ -747,7 +747,7 @@ Con SSH, senza installare nulla: `ssh -p 443 -R nome:80:localhost:8080 <BASE_DOM
 ```bash
 cd ~/docker/bore/app
 docker inspect bore-server --format '{{range .Mounts}}{{.Destination}} {{end}}' > /tmp/mounts.before
-sed -i 's#bore:v2.2.0#bore:v2.3.0#' compose.yml
+sed -i 's#bore:v2.2.1#bore:v2.3.0#' compose.yml
 docker compose config -q && docker compose pull -q && docker compose up -d
 docker inspect bore-server --format '{{range .Mounts}}{{.Destination}} {{end}}' | diff /tmp/mounts.before - && echo mounts ok
 ```
